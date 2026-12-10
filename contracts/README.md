@@ -95,3 +95,24 @@ committed offset stays at the conflicting record, and neither later record
 changes the stored rows. The runner prints topic and log details and stops
 the Light processes it started. Kafka and SlateDB fixtures are retained for
 inspection.
+
+## Conversation reads
+
+Set `LIGHT_CONVERSATION_REDIS_URI` and the SlateDB/AWS environment for the test
+services. The runner seeds an isolated Redis Stream prefix and SlateDB path
+using the test-only `SeedConversation.java`, then starts the Light listener.
+No HTTP write operation is used to create the fixtures.
+
+```sh
+export LIGHT_CONVERSATION_REDIS_URI=redis://127.0.0.1:16379
+python3 -B contracts/conversation_read.py
+"${JAVA_HOME}/bin/java" --class-path 'light-server/build/install/actionbase-light/lib/*' \
+    contracts/ConversationReadDeadline.java
+```
+
+The HTTP contract covers full contiguous windows, reader overlap and
+deduplication, Redis-only and SlateDB-only windows, member isolation, query
+validation, and retryable failures for gaps and conflicts. The deadline
+contract uses latch-controlled readers to verify concurrent reads and the
+50 ms SlateDB fallback. A complete Redis window succeeds after the SlateDB
+reader is cancelled, and a partial Redis window returns 503.

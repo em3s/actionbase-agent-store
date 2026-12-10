@@ -17,10 +17,16 @@ internal class HttpFailure(val status: Int, message: String) : RuntimeException(
 fun main() {
     val mode = System.getenv("LIGHT_STORAGE") ?: "memory"
     val relaySettings = RelaySettings.fromEnvironment(mode)
+    val conversationRedis = System.getenv("LIGHT_CONVERSATION_REDIS_URI")
+    if (conversationRedis != null) {
+        require(mode == "slatedb") { "Conversation reads require LIGHT_STORAGE=slatedb" }
+        require(conversationRedis.isNotBlank()) { "LIGHT_CONVERSATION_REDIS_URI must be nonblank" }
+    }
     val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
     val api = ImmutableEdgeApi(storage)
+    val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
     val relayFailed = AtomicBoolean(false)
     val relay = relaySettings?.let {
         startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }, apply = api::apply)
@@ -29,9 +35,10 @@ fun main() {
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, relayFailed.get())
+                val response = route(exchange, api, relayFailed.get(), conversationRead)
                 exchange.respond(200, response)
             } catch (failure: HttpFailure) {
+                if (failure.status == 503) exchange.responseHeaders.set("Retry-After", "1")
                 exchange.respond(failure.status, mapOf("message" to failure.message))
             } catch (failure: JsonProcessingException) {
                 exchange.respond(400, mapOf("message" to "Invalid JSON"))
@@ -49,7 +56,11 @@ fun main() {
         try {
             relay?.close()
         } finally {
-            storage.close()
+            try {
+                conversationRead?.close()
+            } finally {
+                storage.close()
+            }
         }
     })
     server.start()
@@ -71,12 +82,21 @@ private data class RelaySettings(val bootstrapServers: String, val topic: String
     }
 }
 
-private fun route(exchange: HttpExchange, api: ImmutableEdgeApi, relayFailed: Boolean): Any {
+private fun route(
+    exchange: HttpExchange,
+    api: ImmutableEdgeApi,
+    relayFailed: Boolean,
+    conversationRead: ConversationRead?,
+): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
     if (method == "GET" && path == listOf("health")) {
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
+    }
+    if (method == "GET" && path.size == 5 && path.take(3) == listOf("light", "v1", "conversations") && path[4] == "turns") {
+        val reader = conversationRead ?: throw HttpFailure(404, "Unknown route")
+        return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true))
     }
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
     if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
@@ -100,12 +120,14 @@ private fun route(exchange: HttpExchange, api: ImmutableEdgeApi, relayFailed: Bo
     throw HttpFailure(404, "Unknown route")
 }
 
-private fun HttpExchange.queryParameters(): Map<String, String> =
-    requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).associate {
-        val key = URLDecoder.decode(it.substringBefore('='), UTF_8)
-        val value = URLDecoder.decode(it.substringAfter('=', missingDelimiterValue = ""), UTF_8)
-        key to value
+private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map<String, String> = buildMap {
+    for (item in requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty)) {
+        val key = URLDecoder.decode(item.substringBefore('='), UTF_8)
+        val value = URLDecoder.decode(item.substringAfter('=', missingDelimiterValue = ""), UTF_8)
+        require(!rejectDuplicates || !containsKey(key)) { "Duplicate query parameter" }
+        put(key, value)
     }
+}
 
 private fun HttpExchange.body(): JsonNode =
     requestBody.use {
