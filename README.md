@@ -10,7 +10,7 @@ Actionbase Agent Store packages that plumbing behind one tested API, built on Ac
 
 ```mermaid
 flowchart TB
-    Runtime["Agent runtime<br/>nanobot or your own"]
+    Runtime["Agent runtimes<br/>OpenClaw · nanobot · ZeroClaw<br/>NanoClaw · PicoClaw · Hermes Agent<br/>or your own"]
     Chat["Chat UI"]
     subgraph Loop["Agent conversation loop"]
         Context["Load context"]
