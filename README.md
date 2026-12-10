@@ -23,28 +23,34 @@ flowchart TB
     Context -->|Read recent turns| Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
     Save -.->|Append turn| Store
     Chat -->|Read history| Store
-    Store -.->|Publish turn| Kafka[("Kafka")]
+    Store -.->|Publish turn| Kafka[("Kafka<br/>Buffers write bursts")]
     Store -->|Read recent turns| Redis[("Hot tier · Redis<br/>Recent-turn cache")]
     Store -.->|Cache after ack| Redis
     Store -->|Read history| Slate[("Durable tier · SlateDB<br/>History on object storage")]
     Store -.->|Persist turn| Slate
-    Kafka -.->|Consume turns| Worker["Streaming worker"]
+    Kafka -.->|Consume turns| Worker["Async streaming worker"]
     Worker -.->|Apply turn| Store
-    Kafka -.-> Consumers["Optional downstream consumers"]
-    Consumers -.->|OTLP traces| Langfuse["Langfuse"]
-    Consumers -.->|Kafka sink| ClickHouse[("ClickHouse")]
+    subgraph Downstream["Downstream sinks"]
+        Olap[("OLAP")]
+        Search[("Full-text search")]
+        Iceberg[("Iceberg tables<br/>Event archive")]
+    end
+    Kafka -.-> Olap
+    Kafka -.-> Search
+    Kafka -.-> Iceberg
 ```
 
-- **Write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. A streaming worker consumes the event and hands it back to Agent Store to persist in SlateDB. The worker commits its Kafka offset after the write is durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
+**Arrow legend** · `──▶` Read or loop step · `┄┄▶` Write or asynchronous event
+
+- **Async write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. Kafka buffers write bursts so the async worker can apply turns independently of the request rate. The worker sends each turn back to Agent Store, which persists it in SlateDB. The worker commits its offset after the write is durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
 - **Hot tier.** Redis keeps a bounded window of recent turns, so the agent loop reads its next context from memory when Redis has the requested window.
 - **Durable tier.** SlateDB on object storage keeps full history for the chat UI and for recovery after a cache miss. Long-term growth stays off the in-memory tier.
 - **One read contract.** Reads query both tiers in parallel and merge them into one window. If SlateDB misses its 50 ms budget, Redis answers alone when it covers every requested turn. Otherwise the read returns HTTP 503.
 
-Solid arrows show reads and loop steps. Dashed arrows show writes and the event pipeline. The write path follows the [Actionbase async processing pattern](https://kakao.github.io/actionbase/stories/use-cases/kakaotalk-gift-recent-views/). The worker currently runs in the server process. The [HTTP contracts](contracts/README.md) cover restart and Kafka replay.
+The write path follows the [Actionbase async processing pattern](https://kakao.github.io/actionbase/stories/use-cases/kakaotalk-gift-recent-views/). The streaming worker can run in the server process or [as a separate process](contracts/README.md#external-kafka-worker).
 
-Other consumer groups can process the same Kafka topic. A separate exporter
-can map turn metadata to [OpenTelemetry spans for Langfuse](https://langfuse.com/integrations/native/opentelemetry).
-Analytics can use a separate [Kafka sink for ClickHouse](https://clickhouse.com/integrations/kafka).
+Separate Kafka consumers can feed OLAP, full-text search indexes, and
+[Iceberg tables](https://iceberg.apache.org/docs/nightly/kafka-connect/).
 
 ## Example: save a nanobot turn
 

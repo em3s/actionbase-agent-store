@@ -7,7 +7,7 @@ Usage: .agents/verify.sh [--local | --storage | --all]
 
   --local    Build the distribution and run the local deadline contract.
   --storage  Also run Redis and SlateDB HTTP and restart contracts (default).
-  --all      Also run Kafka relay and conversation read/write contracts.
+  --all      Also run Kafka relay, external worker, and conversation contracts.
 
 See .agents/README.md for test services and environment settings.
 TEXT
@@ -60,6 +60,7 @@ fi
 # Each contract sets only the runtime configuration it needs.
 unset ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED
 unset ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS ACTIONBASE_AGENT_STORE_KAFKA_TOPIC ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID
+unset ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE ACTIONBASE_AGENT_STORE_APPLY_URL ACTIONBASE_AGENT_STORE_APPLY_TOKEN
 ACTIONBASE_AGENT_STORE_HOST=127.0.0.1 bash contracts/run_first_slice.sh "$server"
 
 if [[ "$mode" == --all ]]; then
@@ -69,5 +70,8 @@ if [[ "$mode" == --all ]]; then
         python3 -B contracts/conversation_read.py --server "$server"
     ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
         python3 -B contracts/conversation_write.py --server "$server" \
+            --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
+    ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
+        python3 -B contracts/external_worker.py --server "$server" \
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
 fi

@@ -237,3 +237,36 @@ this slice. Run the shared behavior against the reference baseline with
 ```sh
 python3 -B contracts/mutable_edge.py check --reference --base-url http://127.0.0.1:18731
 ```
+
+## External Kafka worker
+
+To run the Kafka worker separately, set
+`ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE=external` on the SlateDB server
+and supply `ACTIONBASE_AGENT_STORE_APPLY_TOKEN` in both processes. Use the
+same Kafka bootstrap servers, topic, and consumer group in both shells.
+Start the worker against the running server.
+
+```sh
+export ACTIONBASE_AGENT_STORE_APPLY_URL=http://127.0.0.1:8080
+agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store worker
+```
+
+For a worker on another host, use an HTTPS apply URL.
+
+`external_worker.py` starts Agent Store with the Kafka relay in external
+mode, then starts a separate worker process to apply events through the
+authenticated internal HTTP endpoint. It uses an isolated Kafka topic,
+consumer group, Redis prefix, and SlateDB path. Configure the same test
+services as the [conversation write contract](#conversation-writes):
+
+```sh
+python3 -B contracts/external_worker.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+The contract verifies that a public POST is acknowledged and cached before
+the worker starts. A cold read has no durable turn at that point. An
+unauthorized worker exits without committing its Kafka offset. A worker
+with the correct token retries using the same group, commits only after
+a durable HTTP acknowledgment, and leaves the Kafka topic unchanged.
+The contract also checks authenticated replay and a cold SlateDB read
+after restarting Agent Store.

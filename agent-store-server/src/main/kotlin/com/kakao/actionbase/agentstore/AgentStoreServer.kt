@@ -16,9 +16,24 @@ internal val json = ObjectMapper()
 private val edgePointParameter = Regex("(source|target)(?:\\[\\d*\\])?")
 internal class HttpFailure(val status: Int, message: String) : RuntimeException(message)
 
-fun main() {
+fun main(args: Array<String>) {
+    if (args.contentEquals(arrayOf("worker"))) {
+        runAgentStoreWorker()
+        return
+    }
+    require(args.isEmpty()) { "Expected no arguments, or worker" }
     val mode = System.getenv("ACTIONBASE_AGENT_STORE_STORAGE") ?: "memory"
-    val relaySettings = RelaySettings.fromEnvironment(mode)
+    val externalRelay = when (System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE")) {
+        null, "embedded" -> false
+        "external" -> true
+        else -> throw IllegalArgumentException("ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE must be embedded or external")
+    }
+    val relaySettings = RelaySettings.fromEnvironment(mode, required = externalRelay)
+    val applyToken = if (externalRelay) {
+        requireNotNull(System.getenv("ACTIONBASE_AGENT_STORE_APPLY_TOKEN")?.takeIf(String::isNotBlank)) {
+            "ACTIONBASE_AGENT_STORE_APPLY_TOKEN is required in external relay mode"
+        }
+    } else null
     val conversationRedis = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI")
     if (conversationRedis != null) {
         require(mode == "slatedb") { "Conversation reads require ACTIONBASE_AGENT_STORE_STORAGE=slatedb" }
@@ -49,16 +64,16 @@ fun main() {
         createConversationCache(checkNotNull(conversationRedis), maxCachedTurns),
     ) else null
     val relayFailed = AtomicBoolean(false)
-    val relay = relaySettings?.let {
-        startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }) { bytes ->
-            applyRelayEvent(bytes, storage, api::apply)
-        }
+    val apply: (ByteArray) -> Unit = { bytes -> applyRelayEvent(bytes, storage, api::apply) }
+    val relay = relaySettings?.takeUnless { externalRelay }?.let {
+        startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }, apply = apply)
     }
+    val externalApply = applyToken?.let { ExternalRelayApply(it, apply) }
     server.executor = executor
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead, ingress)
+                val response = route(exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead, ingress, externalApply)
                 if (response is StatusResponse) {
                     val body = response.body
                     if (body == null) exchange.sendResponseHeaders(response.status, -1)
@@ -101,11 +116,11 @@ fun main() {
 
 private data class RelaySettings(val bootstrapServers: String, val topic: String, val groupId: String) {
     companion object {
-        fun fromEnvironment(mode: String): RelaySettings? {
+        fun fromEnvironment(mode: String, required: Boolean): RelaySettings? {
             val bootstrap = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS")
             val topic = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_TOPIC")
             val group = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID")
-            if (bootstrap == null && topic == null && group == null) return null
+            if (!required && bootstrap == null && topic == null && group == null) return null
             require(mode == "slatedb") { "Kafka relay requires ACTIONBASE_AGENT_STORE_STORAGE=slatedb" }
             require(!bootstrap.isNullOrBlank()) { "ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS is required" }
             require(!topic.isNullOrBlank()) { "ACTIONBASE_AGENT_STORE_KAFKA_TOPIC is required" }
@@ -126,12 +141,22 @@ private fun route(
     relayFailed: Boolean,
     conversationRead: ConversationRead?,
     ingress: ConversationIngress?,
+    externalApply: ExternalRelayApply?,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
     if (method == "GET" && path == listOf("health")) {
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
+    }
+    if (method == "POST" && path == listOf("agent-store", "internal", "v1", "apply")) {
+        val endpoint = externalApply ?: throw HttpFailure(404, "Unknown route")
+        if (!endpoint.authorized(exchange.requestHeaders["Authorization"]?.singleOrNull())) {
+            exchange.responseHeaders.set("WWW-Authenticate", "Bearer")
+            throw HttpFailure(401, "Authentication required")
+        }
+        endpoint.apply(exchange.bodyBytes())
+        return StatusResponse(204)
     }
     if (path.size == 5 && path.take(3) == listOf("agent-store", "v1", "conversations") && path[4] == "turns") {
         if (method == "GET") {
@@ -304,11 +329,13 @@ private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map
 }
 
 private fun HttpExchange.body(reader: ObjectReader = json.reader()): JsonNode =
-    requestBody.use {
-        val bytes = it.readNBytes(1_048_577)
-        if (bytes.size > 1_048_576) throw HttpFailure(413, "Request body is too large")
-        requireNotNull(reader.readTree(bytes)) { "Request body is required" }
-    }
+    requireNotNull(reader.readTree(bodyBytes())) { "Request body is required" }
+
+private fun HttpExchange.bodyBytes(): ByteArray = requestBody.use {
+    val bytes = it.readNBytes(1_048_577)
+    if (bytes.size > 1_048_576) throw HttpFailure(413, "Request body is too large")
+    bytes
+}
 
 private fun HttpExchange.respond(status: Int, payload: Any) {
     val bytes = json.writeValueAsBytes(payload)

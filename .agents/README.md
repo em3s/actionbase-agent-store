@@ -36,7 +36,7 @@ export ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:19092
 
 Set `ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI` if conversation tests should use a separate
 disposable Redis instance. The integration runners use loopback ports
-18882 through 18884 by default.
+18882, 18883, 18884, and 18886 by default.
 
 ## Test ownership
 

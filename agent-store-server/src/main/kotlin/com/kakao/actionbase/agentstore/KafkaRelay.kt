@@ -48,7 +48,7 @@ fun startKafkaRelay(
                     }
                 }
             }
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             if (!stopping.get() || failure !is WakeupException) {
                 System.err.println("Kafka relay stopped: ${failure.message}")
                 onFailure(failure)
