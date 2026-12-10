@@ -41,6 +41,7 @@ fun main() {
     val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
     val catalog = MetadataCatalog(storage)
     val api = ImmutableEdgeApi(storage, catalog)
+    val mutable = MutableEdgeApi(storage, catalog)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
     val ingress = if (conversationWrite) ConversationIngress(
         checkNotNull(relaySettings).bootstrapServers,
@@ -57,7 +58,7 @@ fun main() {
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, catalog, mode, relayFailed.get(), conversationRead, ingress)
+                val response = route(exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead, ingress)
                 if (response is StatusResponse) {
                     val body = response.body
                     if (body == null) exchange.sendResponseHeaders(response.status, -1)
@@ -119,6 +120,7 @@ private data class StatusResponse(val status: Int, val body: Any? = null)
 private fun route(
     exchange: HttpExchange,
     api: ImmutableEdgeApi,
+    mutable: MutableEdgeApi,
     catalog: MetadataCatalog,
     storageMode: String,
     relayFailed: Boolean,
@@ -173,12 +175,16 @@ private fun route(
         return StatusResponse(204)
     }
     if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
-    if (path.size == 7 && method == "POST") return api.append(database, table, exchange.body())
-    if (path.size == 8 && path[7] == "sync" && method == "POST") {
-        val parameters = exchange.queryParts().groupBy({ it.first }, { it.second })
-        parameters.validateOptionalBoolean("lock")
-        parameters.validateOptionalBoolean("force")
-        return api.append(database, table, exchange.body())
+    val sync = path.size == 8 && path[7] == "sync"
+    if ((path.size == 7 || sync) && method == "POST") {
+        if (sync) {
+            val parameters = exchange.queryParts().groupBy({ it.first }, { it.second })
+            parameters.validateOptionalBoolean("lock")
+            parameters.validateOptionalBoolean("force")
+        }
+        val body = exchange.body()
+        val descriptor = catalog.activeTable(database, table)
+        return if (descriptor.text("type") == "edge") mutable.insert(descriptor, body) else api.append(descriptor, body)
     }
     if (path.size == 8 && path[7] == "get" && (method == "GET" || method == "POST")) {
         if (method == "GET") {
@@ -187,7 +193,11 @@ private fun route(
             }
             require("source" in names && "target" in names) { "source and target are required" }
         }
-        catalog.activeTable(database, table)
+        val descriptor = catalog.activeTable(database, table)
+        if (descriptor.text("type") == "edge") {
+            val query = if (method == "GET") exchange.edgePointQuery() else exchange.body()
+            return mutable.get(descriptor, query)
+        }
         throw HttpFailure(400, "point get is not supported on immutable edge tables; use scan")
     }
     if (path.size == 9 && path[7] == "scan") {
@@ -224,6 +234,43 @@ private fun HttpExchange.queryParts(): List<Pair<String, String?>> =
         }
         key to value
     }
+
+private fun HttpExchange.edgePointQuery(): JsonNode {
+    val parts = queryParts()
+    val grouped = parts.groupBy({ it.first }, { it.second })
+    fun strings(name: String): List<String>? {
+        grouped[name]?.let { values ->
+            require(values.all { it != null }) { "Missing $name value" }
+            val concrete = values.filterNotNull()
+            return if (concrete.size == 1) concrete[0].splitPointValues() else concrete
+        }
+        grouped["$name[]"]?.let { values ->
+            require(values.all { it != null }) { "Missing $name value" }
+            return listOf(values.filterNotNull().joinToString(","))
+        }
+        val indexed = parts.mapNotNull { (key, value) ->
+            val position = key.takeIf { it.startsWith("$name[") && it.endsWith("]") }
+                ?.substring(name.length + 1, key.length - 1)?.toIntOrNull()
+                ?: return@mapNotNull null
+            position to requireNotNull(value) { "Missing $name value" }
+        }.toMap().toSortedMap()
+        if (indexed.isEmpty()) return null
+        require(indexed.keys.toList() == (0 until indexed.size).toList()) { "Invalid $name array indexes" }
+        return indexed.values.toList()
+    }
+
+    return json.createObjectNode().apply {
+        for (field in listOf("source", "target", "features")) {
+            strings(field)?.let { values -> putArray(field).also { array -> values.forEach { array.add(it) } } }
+        }
+        for (field in listOf("ranges", "filters")) {
+            grouped[field]?.firstOrNull()?.let { put(field, it) }
+        }
+    }
+}
+
+private fun String.splitPointValues(): List<String> =
+    if (isEmpty()) emptyList() else split(',').map { it.trim() }
 
 private fun HttpExchange.scanDeleteParameters(): Map<String, String> {
     val arguments = queryParts().groupBy({ it.first }, { it.second })

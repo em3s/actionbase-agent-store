@@ -116,7 +116,7 @@ internal class MetadataCatalog(
         val mode = body.path("mode").asText("SYNC")
         require(mode == "SYNC") { "Only synchronous storage is supported" }
         val descriptor = descriptor(body)
-            .put("type", "immutableEdge")
+            .put("type", schema.text("type"))
             .put("database", database)
             .put("table", name)
             .put("mode", mode)
@@ -132,14 +132,31 @@ internal class MetadataCatalog(
     }
 
     private fun normalizeSchema(schema: JsonNode): ObjectNode {
-        require(schema.text("type").uppercase() in setOf("IMMUTABLE_EDGE", "IMMUTABLEEDGE")) { "Only immutable edges are supported" }
-        require(schema.text("direction") in setOf("OUT", "IN")) { "Immutable edges require OUT or IN" }
+        val type = when (schema.text("type").uppercase()) {
+            "IMMUTABLE_EDGE", "IMMUTABLEEDGE" -> "immutableEdge"
+            "EDGE" -> "edge"
+            else -> throw IllegalArgumentException("Unsupported edge schema")
+        }
+        val direction = schema.text("direction")
         val indexes = schema.optionalArray("indexes")
-        require(indexes.size <= 1) { "Immutable edges support at most one index" }
+        if (type == "immutableEdge") {
+            require(direction == "OUT" || direction == "IN") { "Immutable edges require OUT or IN" }
+            require(indexes.size <= 1) { "Immutable edges support at most one index" }
+        } else {
+            require(direction in setOf("OUT", "IN", "BOTH")) { "Invalid edge direction" }
+            require(indexes.isEmpty() && schema.optionalArray("caches").isEmpty()) {
+                "Mutable edge indexes and caches are unavailable"
+            }
+        }
         val properties = schema.optionalArray("properties").associateBy { it.name("name") }
         require(properties.size == schema.optionalArray("properties").size) { "Duplicate property name" }
-        schema.path("source").scalarType()
-        schema.path("target").scalarType()
+        val sourceType = schema.path("source").scalarType()
+        val targetType = schema.path("target").scalarType()
+        if (type == "edge") {
+            require(sourceType in setOf("long", "string") && targetType in setOf("long", "string")) {
+                "Mutable edge endpoints must be long or string"
+            }
+        }
         properties.values.forEach { it.scalarType() }
         for (index in indexes) {
             index.name("index")
@@ -152,7 +169,7 @@ internal class MetadataCatalog(
             }
         }
         require(schema.optionalArray("groups").isEmpty()) { "Aggregation is unavailable" }
-        val normalizedSchema = (schema as ObjectNode).deepCopy().put("type", "immutableEdge")
+        val normalizedSchema = (schema as ObjectNode).deepCopy().put("type", type)
         val normalizedIndexes = normalizedSchema.putArray("indexes")
         for (index in indexes) {
             normalizedIndexes.add(
@@ -164,6 +181,7 @@ internal class MetadataCatalog(
         }
         if (!normalizedSchema.has("properties")) normalizedSchema.putArray("properties")
         if (!normalizedSchema.has("groups")) normalizedSchema.putArray("groups")
+        if (type == "edge" && !normalizedSchema.has("caches")) normalizedSchema.putArray("caches")
         return normalizedSchema
     }
 

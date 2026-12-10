@@ -15,8 +15,8 @@ internal class ImmutableEdgeApi(
 ) {
     private data class MutationResult(val source: JsonNode, val target: JsonNode, val status: String, val count: Int)
     private data class AppendBatch(val rows: List<StorageRow>, val results: List<MutationResult>)
-    fun append(database: String, table: String, body: JsonNode): Any {
-        val batch = prepareAppend(catalog.activeTable(database, table), body.requiredArray("mutations"))
+    fun append(descriptor: JsonNode, body: JsonNode): Any {
+        val batch = prepareAppend(descriptor, body.requiredArray("mutations"))
         storage.write(batch.rows)
         return mapOf("results" to batch.results.sortedBy { "${it.source.asText()}:${it.target.asText()}" })
     }
@@ -45,6 +45,7 @@ internal class ImmutableEdgeApi(
     }
 
     private fun prepareAppend(descriptor: JsonNode, mutations: List<JsonNode>): AppendBatch {
+        require(descriptor.text("type") == "immutableEdge") { "Immutable edge table required" }
         val schema = descriptor.path("schema")
         val direction = schema.text("direction")
         val index = schema.optionalArray("indexes").singleOrNull()

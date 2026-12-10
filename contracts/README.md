@@ -217,3 +217,23 @@ the shared valid-input behavior against the pinned reference.
 ```sh
 python3 -B contracts/immutable_ranges.py check --reference --base-url http://127.0.0.1:18731
 ```
+
+## Mutable EDGE insert and point reads
+
+`mutable_edge.py check` covers plain mutable EDGE tables, synchronous
+`INSERT` through `POST /edges` and `POST /edges/sync`, and point reads
+through GET and POST `/edges/get`. Endpoints are long or string values.
+The fixture checks typed values, nullable properties, and source-major
+lookup order with missing edges omitted. Identical or older inserts return
+`IDLE`. A newer insert, or an insert with different properties at the same
+version, replaces the stored edge. The dual-backend suite repeats the reads
+after restarting.
+
+Mutable table indexes, groups, caches, and point filters are outside this
+contract. Agent Store also rejects the `UPDATE` and `DELETE` mutation types in
+this slice. Run the shared behavior against the reference baseline with
+`--reference`:
+
+```sh
+python3 -B contracts/mutable_edge.py check --reference --base-url http://127.0.0.1:18731
+```
