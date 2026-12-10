@@ -45,15 +45,27 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
         redis.eval(PUT_IF_ABSENT, keys, listOf(key, value)) == 1L
 
     override fun write(rows: List<StorageRow>, delete: List<ByteArray>) {
-        val arguments = buildList {
-            add(delete.size.toString().toByteArray())
-            addAll(delete)
-            for (row in rows) {
-                add(row.key)
-                add(row.value)
-            }
+        redis.eval(WRITE, keys, batchArguments(rows, delete))
+    }
+
+    override fun compareAndWrite(
+        guardKey: ByteArray,
+        expected: ByteArray?,
+        rows: List<StorageRow>,
+        delete: List<ByteArray>,
+    ): Boolean {
+        val expectedPresent = if (expected == null) "0".toByteArray() else "1".toByteArray()
+        val guard = listOf(guardKey, expectedPresent, expected ?: byteArrayOf())
+        return redis.eval(COMPARE_AND_WRITE, keys, guard + batchArguments(rows, delete)) == 1L
+    }
+
+    private fun batchArguments(rows: List<StorageRow>, delete: List<ByteArray>): List<ByteArray> = buildList {
+        add(delete.size.toString().toByteArray())
+        addAll(delete)
+        for (row in rows) {
+            add(row.key)
+            add(row.value)
         }
-        redis.eval(WRITE, keys, arguments)
     }
 
     override fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean): Boolean {
@@ -94,17 +106,30 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
             return inserted
         """.trimIndent().toByteArray()
 
-        private val WRITE = """
-            local deletes = tonumber(ARGV[1])
-            for i = 2, deletes + 1 do
+        private val WRITE_ROWS = """
+            local deletes = tonumber(ARGV[start])
+            for i = start + 1, start + deletes do
                 redis.call('HDEL', KEYS[1], ARGV[i])
                 redis.call('ZREM', KEYS[2], ARGV[i])
             end
-            for i = deletes + 2, #ARGV, 2 do
+            for i = start + deletes + 1, #ARGV, 2 do
                 redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
                 redis.call('ZADD', KEYS[2], 0, ARGV[i])
             end
             return 1
+        """.trimIndent()
+
+        private val WRITE = ("local start = 1\n" + WRITE_ROWS).toByteArray()
+
+        private val COMPARE_AND_WRITE = """
+            local current = redis.call('HGET', KEYS[1], ARGV[1])
+            if ARGV[2] == '0' then
+                if current then return 0 end
+            elseif current ~= ARGV[3] then
+                return 0
+            end
+            local start = 4
+            $WRITE_ROWS
         """.trimIndent().toByteArray()
 
         private val WRITE_ONCE = """
@@ -190,6 +215,26 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
                 transaction.put(row.key, row.value).join()
             }
             transaction.put(marker.key, marker.value).join()
+            transaction.commit().join().use { it.awaitDurable().join() }
+            true
+        }
+    }
+
+    override fun compareAndWrite(
+        guardKey: ByteArray,
+        expected: ByteArray?,
+        rows: List<StorageRow>,
+        delete: List<ByteArray>,
+    ): Boolean = lifecycle.write {
+        checkOpen()
+        db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
+            val matches = transaction.get(guardKey).join().contentEquals(expected)
+            if (!matches || (rows.isEmpty() && delete.isEmpty())) {
+                transaction.rollback().join()
+                return@write matches
+            }
+            for (key in delete) transaction.delete(key).join()
+            for (row in rows) transaction.put(row.key, row.value).join()
             transaction.commit().join().use { it.awaitDurable().join() }
             true
         }

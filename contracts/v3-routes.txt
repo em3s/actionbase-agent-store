@@ -1,3 +1,4 @@
+GET /graph/v3
 GET /graph/v3/databases
 POST /graph/v3/databases
 DELETE /graph/v3/databases/{database}

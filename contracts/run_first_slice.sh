@@ -85,12 +85,17 @@ PY
 
 for backend in redis slatedb; do
     start_server "$backend" initial
+    datastore_type=$(printf '%s' "$backend" | tr '[:lower:]' '[:upper:]')
+    python3 -B "$contract_dir/service_probe.py" --base-url "$base_url" --datastore-type "$datastore_type"
     database=$(python3 -B "$contract_dir/immutable_edge.py" check --base-url "$base_url")
     metadata_prefix=$(python3 -B "$contract_dir/metadata_read.py" check --base-url "$base_url")
+    lifecycle_prefix=$(python3 -B "$contract_dir/metadata_lifecycle.py" check --base-url "$base_url")
     stop_server
     start_server "$backend" restart
     python3 -B "$contract_dir/immutable_edge.py" verify --base-url "$base_url" --database "$database" >/dev/null
     python3 -B "$contract_dir/metadata_read.py" verify --base-url "$base_url" --prefix "$metadata_prefix" >/dev/null
+    python3 -B "$contract_dir/metadata_lifecycle.py" verify --base-url "$base_url" --prefix "$lifecycle_prefix" >/dev/null
     stop_server
-    printf '%s: immutable-edge and metadata-read HTTP contracts passed after restart (%s, %s)\n'         "$backend" "$database" "$metadata_prefix"
+    printf '%s: immutable-edge, metadata-read and DB lifecycle contracts passed after restart (%s, %s, %s)\n' \
+        "$backend" "$database" "$metadata_prefix" "$lifecycle_prefix"
 done

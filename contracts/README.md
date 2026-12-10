@@ -138,3 +138,19 @@ from SlateDB across a server restart and Kafka replay. It also checks that
 a conflicting reuse of an event ID returns 503, stops the relay at that
 record, and leaves existing turns unchanged. The fixture retains the Kafka
 topic, SlateDB data, and server logs for inspection.
+
+## Database lifecycle
+
+`metadata_lifecycle.py check` verifies database comment and active-state
+updates, activation filters, active-child protection, and deletion of an
+inactive database. It checks that a missing database returns 404 for PUT
+and 204 for DELETE. The dual-backend runner repeats the lifecycle reads
+after restarting to verify persisted changes and deletes.
+
+On a server supporting table PUT, `--with-inactive-child` also verifies
+that an inactive child remains accessible after deleting its inactive
+parent. That case runs against the v3 reference baseline:
+
+```sh
+python3 -B contracts/metadata_lifecycle.py check --with-inactive-child --base-url http://127.0.0.1:18731
+```

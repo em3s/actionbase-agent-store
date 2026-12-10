@@ -11,6 +11,13 @@ interface LightStorage : AutoCloseable {
     fun write(rows: List<StorageRow>, delete: List<ByteArray> = emptyList())
     /** Returns false for a matching replay. Strict mode also rejects replacing different row bytes. */
     fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean = false): Boolean
+    /** Atomically applies the batch only if guard bytes match; null means the guard must be absent. */
+    fun compareAndWrite(
+        guardKey: ByteArray,
+        expected: ByteArray?,
+        rows: List<StorageRow>,
+        delete: List<ByteArray> = emptyList(),
+    ): Boolean
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow>
 }
 
@@ -42,6 +49,18 @@ internal class MemoryLightStorage : LightStorage {
             for (row in rows) checkUnchangedRow(entries[row.key], row)
         }
         write(rows + marker)
+        return true
+    }
+
+    @Synchronized
+    override fun compareAndWrite(
+        guardKey: ByteArray,
+        expected: ByteArray?,
+        rows: List<StorageRow>,
+        delete: List<ByteArray>,
+    ): Boolean {
+        if (!entries[guardKey].contentEquals(expected)) return false
+        write(rows, delete)
         return true
     }
 

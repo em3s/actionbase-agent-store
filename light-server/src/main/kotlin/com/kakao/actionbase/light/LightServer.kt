@@ -55,8 +55,14 @@ fun main() {
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, relayFailed.get(), conversationRead, ingress)
-                if (response is Accepted) exchange.respond(202, response.body) else exchange.respond(200, response)
+                val response = route(exchange, api, mode, relayFailed.get(), conversationRead, ingress)
+                if (response is StatusResponse) {
+                    val body = response.body
+                    if (body == null) exchange.sendResponseHeaders(response.status, -1)
+                    else exchange.respond(response.status, body)
+                } else {
+                    exchange.respond(200, response)
+                }
             } catch (failure: HttpFailure) {
                 if (failure.status == 503) exchange.responseHeaders.set("Retry-After", "1")
                 exchange.respond(failure.status, mapOf("message" to failure.message))
@@ -106,11 +112,12 @@ private data class RelaySettings(val bootstrapServers: String, val topic: String
     }
 }
 
-private data class Accepted(val body: Any)
+private data class StatusResponse(val status: Int, val body: Any? = null)
 
 private fun route(
     exchange: HttpExchange,
     api: ImmutableEdgeApi,
+    storageMode: String,
     relayFailed: Boolean,
     conversationRead: ConversationRead?,
     ingress: ConversationIngress?,
@@ -130,14 +137,25 @@ private fun route(
             val writer = ingress ?: throw HttpFailure(404, "Unknown route")
             if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
-            return Accepted(writer.append(path[3], exchange.body(conversationEventReader)))
+            return StatusResponse(202, writer.append(path[3], exchange.body(conversationEventReader)))
         }
+    }
+    if (method == "GET" && path == listOf("graph", "v3")) return mapOf("engine" to "v3")
+    if (method == "GET" && path == listOf("graph", "v3", "datastore")) {
+        return mapOf("type" to storageMode.uppercase(), "configuration" to emptyMap<String, Any>())
     }
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
     if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
     if (path.size == 3 && method == "GET") return api.databases(exchange.queryParameters()["status"])
     val database = path.getOrNull(3) ?: throw HttpFailure(404, "Unknown route")
     if (path.size == 4 && method == "GET") return api.database(database)
+    if (path.size == 4 && method == "PUT") {
+        return api.updateDatabase(database, exchange.body()) ?: StatusResponse(404)
+    }
+    if (path.size == 4 && method == "DELETE") {
+        api.deleteDatabase(database)
+        return StatusResponse(204)
+    }
     if (path.getOrNull(4) != "tables") throw HttpFailure(404, "Unknown route")
     if (path.size == 5 && method == "POST") return api.createTable(database, exchange.body())
     if (path.size == 5 && method == "GET") return api.tables(database, exchange.queryParameters()["status"])

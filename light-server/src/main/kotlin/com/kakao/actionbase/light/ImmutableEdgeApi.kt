@@ -9,6 +9,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.UUID
 
 internal class ImmutableEdgeApi(
     private val storage: LightStorage,
@@ -16,16 +17,83 @@ internal class ImmutableEdgeApi(
 ) {
     private data class MutationResult(val source: JsonNode, val target: JsonNode, val status: String, val count: Int)
     private data class AppendBatch(val rows: List<StorageRow>, val results: List<MutationResult>)
+    private data class CatalogChange<T>(
+        val result: T,
+        val rows: List<StorageRow> = emptyList(),
+        val delete: List<ByteArray> = emptyList(),
+    )
+
+    private val catalogRevision = key("catalog", "revision")
+
+    private fun <T> changeCatalog(plan: () -> CatalogChange<T>): T {
+        repeat(32) {
+            val revision = storage.get(catalogRevision)
+            val change = try {
+                plan()
+            } catch (failure: HttpFailure) {
+                if (revision.contentEquals(storage.get(catalogRevision))) throw failure
+                return@repeat
+            }
+            if (change.rows.isEmpty() && change.delete.isEmpty()) {
+                if (revision.contentEquals(storage.get(catalogRevision))) return change.result
+                return@repeat
+            }
+            val next = StorageRow(catalogRevision, UUID.randomUUID().toString().toByteArray(UTF_8))
+            if (storage.compareAndWrite(catalogRevision, revision, change.rows + next, change.delete)) {
+                return change.result
+            }
+        }
+        throw HttpFailure(503, "Metadata changed concurrently, retry the request")
+    }
 
     fun createDatabase(body: JsonNode): JsonNode {
         val name = body.name("database")
         val descriptor = descriptor(body).put("database", name)
-        require(storage.putIfAbsent(key("database", name), json.writeValueAsBytes(descriptor))) { "Database already exists" }
-        return descriptor
+        val databaseKey = key("database", name)
+        return changeCatalog {
+            if (storage.get(databaseKey) != null) throw HttpFailure(400, "Database already exists")
+            CatalogChange(descriptor, rows = listOf(StorageRow(databaseKey, json.writeValueAsBytes(descriptor))))
+        }
     }
 
     fun database(name: String): JsonNode =
         storage.get(key("database", name))?.let(json::readTree) ?: throw HttpFailure(404, "Unknown database")
+
+    fun updateDatabase(name: String, body: JsonNode): JsonNode? {
+        require(body.isObject) { "Database update must be a JSON object" }
+        val active = body.get("active")?.takeUnless(JsonNode::isNull)?.let {
+            require(it.isBoolean) { "active must be a boolean" }
+            it.booleanValue()
+        }
+        val comment = body.get("comment")?.takeUnless(JsonNode::isNull)?.let {
+            require(it.isTextual) { "comment must be a string" }
+            it.textValue()
+        }
+        val databaseKey = key("database", name)
+        return changeCatalog {
+            val current = storage.get(databaseKey)?.let(json::readTree)
+                ?: return@changeCatalog CatalogChange(null)
+            if (active == false && metadataRows(key("table", name)).any { it.path("active").asBoolean() }) {
+                throw HttpFailure(400, "Database has an active table")
+            }
+            val updated = current.deepCopy<ObjectNode>().apply {
+                active?.let { put("active", it) }
+                comment?.let { put("comment", it) }
+            }
+            if (updated == current) CatalogChange(updated)
+            else CatalogChange(updated, rows = listOf(StorageRow(databaseKey, json.writeValueAsBytes(updated))))
+        }
+    }
+
+    fun deleteDatabase(name: String) {
+        val databaseKey = key("database", name)
+        changeCatalog {
+            val current = storage.get(databaseKey)?.let(json::readTree)
+                ?: return@changeCatalog CatalogChange(Unit)
+            if (current.path("active").asBoolean()) throw HttpFailure(400, "Database must be inactive before deletion")
+            CatalogChange(Unit, delete = listOf(databaseKey))
+        }
+    }
 
     fun databases(status: String?): List<JsonNode> = listMetadata(key("database"), metadataStatus(status))
 
@@ -35,14 +103,14 @@ internal class ImmutableEdgeApi(
         return listMetadata(key("table", database), active)
     }
 
-    private fun listMetadata(prefix: ByteArray, active: Boolean?): List<JsonNode> = buildList {
+    private fun listMetadata(prefix: ByteArray, active: Boolean?): List<JsonNode> =
+        metadataRows(prefix).filter { active == null || active == it.path("active").asBoolean() }.toList()
+
+    private fun metadataRows(prefix: ByteArray): Sequence<JsonNode> = sequence {
         var after: ByteArray? = null
         do {
             val rows = storage.scan(prefix, after, metadataScanSize)
-            for (row in rows) {
-                val descriptor = json.readTree(row.value)
-                if (active == null || active == descriptor.path("active").asBoolean()) add(descriptor)
-            }
+            for (row in rows) yield(json.readTree(row.value))
             after = rows.lastOrNull()?.key
         } while (rows.size == metadataScanSize)
     }
@@ -56,7 +124,6 @@ internal class ImmutableEdgeApi(
         }
 
     fun createTable(database: String, body: JsonNode): JsonNode {
-        database(database)
         val name = body.name("table")
         val schema = body.path("schema")
         require(schema.text("type").uppercase() in setOf("IMMUTABLE_EDGE", "IMMUTABLEEDGE")) { "Only immutable edges are supported" }
@@ -102,8 +169,15 @@ internal class ImmutableEdgeApi(
         if (!normalizedSchema.has("properties")) normalizedSchema.putArray("properties")
         if (!normalizedSchema.has("groups")) normalizedSchema.putArray("groups")
         descriptor.set<JsonNode>("schema", normalizedSchema)
-        require(storage.putIfAbsent(key("table", database, name), json.writeValueAsBytes(descriptor))) { "Table already exists" }
-        return descriptor
+        val tableKey = key("table", database, name)
+        return changeCatalog {
+            val parent = storage.get(key("database", database))?.let(json::readTree)
+            if (parent == null || !parent.path("active").asBoolean()) {
+                throw HttpFailure(400, "An active database is required")
+            }
+            if (storage.get(tableKey) != null) throw HttpFailure(400, "Table already exists")
+            CatalogChange(descriptor, rows = listOf(StorageRow(tableKey, json.writeValueAsBytes(descriptor))))
+        }
     }
 
     fun table(database: String, table: String): JsonNode =
