@@ -1,11 +1,13 @@
 package com.kakao.actionbase.light
 
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
 import java.util.Base64
 
 internal class ImmutableEdgeApi(
@@ -13,6 +15,7 @@ internal class ImmutableEdgeApi(
     private val tenant: String = System.getenv("LIGHT_TENANT") ?: "local",
 ) {
     private data class MutationResult(val source: JsonNode, val target: JsonNode, val status: String, val count: Int)
+    private data class AppendBatch(val rows: List<StorageRow>, val results: List<MutationResult>)
 
     fun createDatabase(body: JsonNode): JsonNode {
         val name = body.name("database")
@@ -107,12 +110,39 @@ internal class ImmutableEdgeApi(
         storage.get(key("table", database, table))?.let(json::readTree) ?: throw HttpFailure(404, "Unknown table")
 
     fun append(database: String, table: String, body: JsonNode): Any {
-        val descriptor = table(database, table)
+        val batch = prepareAppend(table(database, table), body.requiredArray("mutations"))
+        storage.write(batch.rows)
+        return mapOf("results" to batch.results.sortedBy { "${it.source.asText()}:${it.target.asText()}" })
+    }
+
+    fun apply(bytes: ByteArray) {
+        val event = eventReader.readTree(bytes)
+        require(event.isObject && event.fieldNames().asSequence().toSet() == eventFields) { "Invalid Kafka event envelope" }
+        val id = event.text("eventId")
+        require(eventId.matches(id)) { "Invalid Kafka event ID" }
+        val database = event.name("database")
+        val table = event.name("table")
+        val mutations = event.requiredArray("mutations")
+        require(mutations.isNotEmpty()) { "Kafka event must include mutations" }
+        val batch = prepareAppend(table(database, table), mutations)
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(event.canonical()))
+        val marker = StorageRow(key("event", tenant, id), fingerprint)
+        storage.writeOnce(marker, batch.rows)
+    }
+
+    private fun JsonNode.canonical(): JsonNode = when {
+        isObject -> json.createObjectNode().also { sorted ->
+            fieldNames().asSequence().sorted().forEach { field -> sorted.set<JsonNode>(field, path(field).canonical()) }
+        }
+        isArray -> json.createArrayNode().also { array -> forEach { array.add(it.canonical()) } }
+        else -> this
+    }
+
+    private fun prepareAppend(descriptor: JsonNode, mutations: List<JsonNode>): AppendBatch {
         val schema = descriptor.path("schema")
         val direction = schema.text("direction")
         val index = schema.optionalArray("indexes").singleOrNull()
         val properties = schema.optionalArray("properties").associateBy { it.name("name") }
-        val mutations = body.requiredArray("mutations")
         val rows = mutableListOf<StorageRow>()
         val results = mutations.map { mutation ->
             require(mutation.text("type") == "INSERT") { "Immutable edges only support INSERT" }
@@ -156,8 +186,7 @@ internal class ImmutableEdgeApi(
             }
             MutationResult(source, target, "CREATED", if (index == null) 0 else 1)
         }
-        storage.write(rows)
-        return mapOf("results" to results.sortedBy { "${it.source.asText()}:${it.target.asText()}" })
+        return AppendBatch(rows, results)
     }
 
     fun scan(database: String, table: String, index: String, params: Map<String, String>): Any {
@@ -217,6 +246,11 @@ internal class ImmutableEdgeApi(
         const val metadataScanSize = 256
         val entityName = Regex("[a-z][a-z0-9_]{0,63}")
         val storageUri = Regex("datastore://([a-z][a-z0-9_]*)?/[a-z][a-z0-9_]*")
+        val eventId = Regex("[a-zA-Z0-9._:-]{1,128}")
+        val eventFields = setOf("eventId", "database", "table", "mutations")
+        val eventReader = json.reader()
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         val scalarTypes = setOf("string", "long", "int", "double", "float", "boolean")
     }
 

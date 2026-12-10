@@ -9,6 +9,8 @@ interface LightStorage : AutoCloseable {
     fun get(key: ByteArray): ByteArray?
     fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean
     fun write(rows: List<StorageRow>, delete: List<ByteArray> = emptyList())
+    /** Returns false for a matching replay; a conflicting marker is an error. */
+    fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow>
 }
 
@@ -29,6 +31,18 @@ internal class MemoryLightStorage : LightStorage {
     }
 
     @Synchronized
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean {
+        checkDistinctMarker(marker, rows)
+        val previous = entries[marker.key]
+        if (previous != null) {
+            check(previous.contentEquals(marker.value)) { "Conflicting replay marker" }
+            return false
+        }
+        write(rows + marker)
+        return true
+    }
+
+    @Synchronized
     override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> =
         entries.tailMap(after ?: prefix, after == null).entries.asSequence()
             .takeWhile { it.key.size >= prefix.size && Arrays.mismatch(it.key, 0, prefix.size, prefix, 0, prefix.size) == -1 }
@@ -37,4 +51,8 @@ internal class MemoryLightStorage : LightStorage {
             .toList()
 
     override fun close() = Unit
+}
+
+internal fun checkDistinctMarker(marker: StorageRow, rows: List<StorageRow>) {
+    require(rows.none { it.key.contentEquals(marker.key) }) { "Replay marker cannot be a data row" }
 }

@@ -71,3 +71,27 @@ records and test their visibility. On the reference baseline:
 ```sh
 python3 contracts/metadata_read.py check --with-inactive --base-url http://127.0.0.1:18731
 ```
+
+## Kafka relay
+
+Run against a disposable Kafka broker and the same SlateDB test bucket.
+Configure `JAVA_HOME` and the SlateDB/AWS environment as above. Point
+`--kafka-bin` to the `bin` directory of a Kafka 4.1 distribution.
+
+```sh
+python3 -B contracts/kafka_relay.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+The runner creates an isolated single-partition topic, consumer groups, and
+SlateDB path. It checks the committed next offset after successful
+application, then reads the rows after a server restart with the relay
+disabled. A fresh group reads the same Kafka record from offset zero to
+exercise replay after the original write is durable. The Kafka end offset
+must stay unchanged during replay.
+
+The runner then puts a different payload under the same event ID and sends a
+valid record behind it. It checks that health reports HTTP 503, the next
+committed offset stays at the conflicting record, and neither later record
+changes the stored rows. The runner prints topic and log details and stops
+the Light processes it started. Kafka and SlateDB fixtures are retained for
+inspection.

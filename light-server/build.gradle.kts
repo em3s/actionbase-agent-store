@@ -10,6 +10,7 @@ repositories {
 dependencies {
     implementation("com.fasterxml.jackson.core:jackson-databind:2.21.4")
     implementation("io.slatedb:slatedb-uniffi:0.18.1")
+    implementation("org.apache.kafka:kafka-clients:3.9.1")
     implementation("redis.clients:jedis:5.2.0")
 }
 

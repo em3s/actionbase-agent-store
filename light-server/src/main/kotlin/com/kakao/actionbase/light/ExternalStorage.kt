@@ -56,6 +56,23 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
         redis.eval(WRITE, keys, arguments)
     }
 
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean {
+        checkDistinctMarker(marker, rows)
+        val arguments = buildList {
+            add(marker.key)
+            add(marker.value)
+            for (row in rows) {
+                add(row.key)
+                add(row.value)
+            }
+        }
+        return when (redis.eval(WRITE_ONCE, keys, arguments)) {
+            1L -> true
+            0L -> false
+            else -> error("Conflicting replay marker")
+        }
+    }
+
     override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> {
         val bounds = ScanBounds.of(prefix, after, limit) ?: return emptyList()
         val start = byteArrayOf(if (bounds.includeStart) '['.code.toByte() else '('.code.toByte()) + bounds.start
@@ -82,6 +99,19 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
                 redis.call('ZREM', KEYS[2], ARGV[i])
             end
             for i = deletes + 2, #ARGV, 2 do
+                redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+                redis.call('ZADD', KEYS[2], 0, ARGV[i])
+            end
+            return 1
+        """.trimIndent().toByteArray()
+
+        private val WRITE_ONCE = """
+            local previous = redis.call('HGET', KEYS[1], ARGV[1])
+            if previous then
+                if previous == ARGV[2] then return 0 end
+                return -1
+            end
+            for i = 1, #ARGV, 2 do
                 redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
                 redis.call('ZADD', KEYS[2], 0, ARGV[i])
             end
@@ -131,6 +161,25 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
             db.write(batch).join().use { it.awaitDurable().join() }
         }
         Unit
+    }
+
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean = lifecycle.write {
+        checkOpen()
+        checkDistinctMarker(marker, rows)
+        db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
+            val previous = transaction.get(marker.key).join()
+            if (previous != null) {
+                transaction.rollback().join()
+                check(previous.contentEquals(marker.value)) { "Conflicting replay marker" }
+                // A prior durability wait may have failed after making the marker visible.
+                db.flush().join()
+                return@write false
+            }
+            for (row in rows) transaction.put(row.key, row.value).join()
+            transaction.put(marker.key, marker.value).join()
+            transaction.commit().join().use { it.awaitDurable().join() }
+            true
+        }
     }
 
     override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> = lifecycle.read {

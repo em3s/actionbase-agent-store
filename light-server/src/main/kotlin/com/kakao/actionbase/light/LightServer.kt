@@ -9,21 +9,27 @@ import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal val json = ObjectMapper()
 internal class HttpFailure(val status: Int, message: String) : RuntimeException(message)
 
 fun main() {
     val mode = System.getenv("LIGHT_STORAGE") ?: "memory"
+    val relaySettings = RelaySettings.fromEnvironment(mode)
     val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
     val api = ImmutableEdgeApi(storage)
+    val relayFailed = AtomicBoolean(false)
+    val relay = relaySettings?.let {
+        startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }, apply = api::apply)
+    }
     server.executor = executor
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api)
+                val response = route(exchange, api, relayFailed.get())
                 exchange.respond(200, response)
             } catch (failure: HttpFailure) {
                 exchange.respond(failure.status, mapOf("message" to failure.message))
@@ -40,15 +46,38 @@ fun main() {
     Runtime.getRuntime().addShutdownHook(Thread {
         server.stop(2)
         executor.close()
-        storage.close()
+        try {
+            relay?.close()
+        } finally {
+            storage.close()
+        }
     })
     server.start()
 }
 
-private fun route(exchange: HttpExchange, api: ImmutableEdgeApi): Any {
+private data class RelaySettings(val bootstrapServers: String, val topic: String, val groupId: String) {
+    companion object {
+        fun fromEnvironment(mode: String): RelaySettings? {
+            val bootstrap = System.getenv("LIGHT_KAFKA_BOOTSTRAP_SERVERS")
+            val topic = System.getenv("LIGHT_KAFKA_TOPIC")
+            val group = System.getenv("LIGHT_KAFKA_GROUP_ID")
+            if (bootstrap == null && topic == null && group == null) return null
+            require(mode == "slatedb") { "Kafka relay requires LIGHT_STORAGE=slatedb" }
+            require(!bootstrap.isNullOrBlank()) { "LIGHT_KAFKA_BOOTSTRAP_SERVERS is required" }
+            require(!topic.isNullOrBlank()) { "LIGHT_KAFKA_TOPIC is required" }
+            require(!group.isNullOrBlank()) { "LIGHT_KAFKA_GROUP_ID is required" }
+            return RelaySettings(bootstrap, topic, group)
+        }
+    }
+}
+
+private fun route(exchange: HttpExchange, api: ImmutableEdgeApi, relayFailed: Boolean): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
-    if (method == "GET" && path == listOf("health")) return mapOf("status" to "UP")
+    if (method == "GET" && path == listOf("health")) {
+        if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
+        return mapOf("status" to "UP")
+    }
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
     if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
     if (path.size == 3 && method == "GET") return api.databases(exchange.queryParameters()["status"])
