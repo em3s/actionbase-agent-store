@@ -9,8 +9,8 @@ interface LightStorage : AutoCloseable {
     fun get(key: ByteArray): ByteArray?
     fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean
     fun write(rows: List<StorageRow>, delete: List<ByteArray> = emptyList())
-    /** Returns false for a matching replay; a conflicting marker is an error. */
-    fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean
+    /** Returns false for a matching replay. Strict mode also rejects replacing different row bytes. */
+    fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean = false): Boolean
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow>
 }
 
@@ -31,12 +31,15 @@ internal class MemoryLightStorage : LightStorage {
     }
 
     @Synchronized
-    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean {
-        checkDistinctMarker(marker, rows)
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean): Boolean {
+        checkWriteOnceRows(marker, rows, requireUnchangedRows)
         val previous = entries[marker.key]
         if (previous != null) {
             check(previous.contentEquals(marker.value)) { "Conflicting replay marker" }
             return false
+        }
+        if (requireUnchangedRows) {
+            for (row in rows) checkUnchangedRow(entries[row.key], row)
         }
         write(rows + marker)
         return true
@@ -53,6 +56,14 @@ internal class MemoryLightStorage : LightStorage {
     override fun close() = Unit
 }
 
-internal fun checkDistinctMarker(marker: StorageRow, rows: List<StorageRow>) {
+internal fun checkWriteOnceRows(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean) {
     require(rows.none { it.key.contentEquals(marker.key) }) { "Replay marker cannot be a data row" }
+    if (requireUnchangedRows && rows.size > 1) {
+        val incoming = TreeMap<ByteArray, ByteArray>(Arrays::compareUnsigned)
+        for (row in rows) checkUnchangedRow(incoming.put(row.key, row.value), row)
+    }
+}
+
+internal fun checkUnchangedRow(previous: ByteArray?, row: StorageRow) {
+    check(previous == null || previous.contentEquals(row.value)) { "Conflicting replay row" }
 }

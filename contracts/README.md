@@ -116,3 +116,25 @@ validation, and retryable failures for gaps and conflicts. The deadline
 contract uses latch-controlled readers to verify concurrent reads and the
 50 ms SlateDB fallback. A complete Redis window succeeds after the SlateDB
 reader is cancelled, and a partial Redis window returns 503.
+
+## Conversation writes
+
+Run with the Redis and SlateDB settings above and an isolated Kafka test
+broker with topic auto-creation disabled. The contract uses a missing topic
+to verify that an unacknowledged write returns HTTP 503 and leaves Redis
+untouched.
+
+```sh
+python3 -B contracts/conversation_write.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+On the healthy topic, the contract checks the Kafka key and event envelope,
+the one-hour Redis TTL, and a two-turn Redis cap. Identical retries do not
+extend the TTL. An identical retained turn reports `cached: true`; a turn
+older than the retained window reports `cached: false`.
+
+The contract removes its own test stream and verifies the same conversation
+from SlateDB across a server restart and Kafka replay. It also checks that
+a conflicting reuse of an event ID returns 503, stops the relay at that
+record, and leaves existing turns unchanged. The fixture retains the Kafka
+topic, SlateDB data, and server logs for inspection.

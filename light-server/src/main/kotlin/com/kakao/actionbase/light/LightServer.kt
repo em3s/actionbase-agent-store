@@ -3,6 +3,7 @@ package com.kakao.actionbase.light
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.ObjectReader
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
@@ -22,21 +23,40 @@ fun main() {
         require(mode == "slatedb") { "Conversation reads require LIGHT_STORAGE=slatedb" }
         require(conversationRedis.isNotBlank()) { "LIGHT_CONVERSATION_REDIS_URI must be nonblank" }
     }
+    val writeSetting = System.getenv("LIGHT_CONVERSATION_WRITE_ENABLED")
+    require(writeSetting == null || writeSetting == "true" || writeSetting == "false") {
+        "LIGHT_CONVERSATION_WRITE_ENABLED must be true or false"
+    }
+    val conversationWrite = writeSetting == "true"
+    val maxCachedTurns = if (conversationWrite) {
+        require(conversationRedis != null && relaySettings != null) { "Conversation writes require Redis and Kafka configuration" }
+        val value = System.getenv("LIGHT_CONVERSATION_MAX_TURNS") ?: "100"
+        requireNotNull(value.toIntOrNull()?.takeIf { it in 1..10_000 }) {
+            "LIGHT_CONVERSATION_MAX_TURNS must be between 1 and 10000"
+        }
+    } else 0
     val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
     val api = ImmutableEdgeApi(storage)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
+    val ingress = if (conversationWrite) ConversationIngress(
+        checkNotNull(relaySettings).bootstrapServers,
+        relaySettings.topic,
+        createConversationCache(checkNotNull(conversationRedis), maxCachedTurns),
+    ) else null
     val relayFailed = AtomicBoolean(false)
     val relay = relaySettings?.let {
-        startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }, apply = api::apply)
+        startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }) { bytes ->
+            applyRelayEvent(bytes, storage, api::apply)
+        }
     }
     server.executor = executor
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, relayFailed.get(), conversationRead)
-                exchange.respond(200, response)
+                val response = route(exchange, api, relayFailed.get(), conversationRead, ingress)
+                if (response is Accepted) exchange.respond(202, response.body) else exchange.respond(200, response)
             } catch (failure: HttpFailure) {
                 if (failure.status == 503) exchange.responseHeaders.set("Retry-After", "1")
                 exchange.respond(failure.status, mapOf("message" to failure.message))
@@ -57,9 +77,13 @@ fun main() {
             relay?.close()
         } finally {
             try {
-                conversationRead?.close()
+                ingress?.close()
             } finally {
-                storage.close()
+                try {
+                    conversationRead?.close()
+                } finally {
+                    storage.close()
+                }
             }
         }
     })
@@ -82,11 +106,14 @@ private data class RelaySettings(val bootstrapServers: String, val topic: String
     }
 }
 
+private data class Accepted(val body: Any)
+
 private fun route(
     exchange: HttpExchange,
     api: ImmutableEdgeApi,
     relayFailed: Boolean,
     conversationRead: ConversationRead?,
+    ingress: ConversationIngress?,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
@@ -94,9 +121,17 @@ private fun route(
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
     }
-    if (method == "GET" && path.size == 5 && path.take(3) == listOf("light", "v1", "conversations") && path[4] == "turns") {
-        val reader = conversationRead ?: throw HttpFailure(404, "Unknown route")
-        return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true))
+    if (path.size == 5 && path.take(3) == listOf("light", "v1", "conversations") && path[4] == "turns") {
+        if (method == "GET") {
+            val reader = conversationRead ?: throw HttpFailure(404, "Unknown route")
+            return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true))
+        }
+        if (method == "POST") {
+            val writer = ingress ?: throw HttpFailure(404, "Unknown route")
+            if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
+            require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+            return Accepted(writer.append(path[3], exchange.body(conversationEventReader)))
+        }
     }
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
     if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
@@ -129,11 +164,11 @@ private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map
     }
 }
 
-private fun HttpExchange.body(): JsonNode =
+private fun HttpExchange.body(reader: ObjectReader = json.reader()): JsonNode =
     requestBody.use {
         val bytes = it.readNBytes(1_048_577)
         if (bytes.size > 1_048_576) throw HttpFailure(413, "Request body is too large")
-        requireNotNull(json.readTree(bytes)) { "Request body is required" }
+        requireNotNull(reader.readTree(bytes)) { "Request body is required" }
     }
 
 private fun HttpExchange.respond(status: Int, payload: Any) {

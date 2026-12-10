@@ -56,11 +56,12 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
         redis.eval(WRITE, keys, arguments)
     }
 
-    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean {
-        checkDistinctMarker(marker, rows)
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean): Boolean {
+        checkWriteOnceRows(marker, rows, requireUnchangedRows)
         val arguments = buildList {
             add(marker.key)
             add(marker.value)
+            add(if (requireUnchangedRows) "1".toByteArray() else "0".toByteArray())
             for (row in rows) {
                 add(row.key)
                 add(row.value)
@@ -69,7 +70,8 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
         return when (redis.eval(WRITE_ONCE, keys, arguments)) {
             1L -> true
             0L -> false
-            else -> error("Conflicting replay marker")
+            -1L -> error("Conflicting replay marker")
+            else -> error("Conflicting replay row")
         }
     }
 
@@ -111,7 +113,15 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
                 if previous == ARGV[2] then return 0 end
                 return -1
             end
-            for i = 1, #ARGV, 2 do
+            if ARGV[3] == '1' then
+                for i = 4, #ARGV, 2 do
+                    local current = redis.call('HGET', KEYS[1], ARGV[i])
+                    if current and current ~= ARGV[i + 1] then return -2 end
+                end
+            end
+            redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+            redis.call('ZADD', KEYS[2], 0, ARGV[1])
+            for i = 4, #ARGV, 2 do
                 redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
                 redis.call('ZADD', KEYS[2], 0, ARGV[i])
             end
@@ -163,9 +173,9 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
         Unit
     }
 
-    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>): Boolean = lifecycle.write {
+    override fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean): Boolean = lifecycle.write {
         checkOpen()
-        checkDistinctMarker(marker, rows)
+        checkWriteOnceRows(marker, rows, requireUnchangedRows)
         db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
             val previous = transaction.get(marker.key).join()
             if (previous != null) {
@@ -175,7 +185,10 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
                 db.flush().join()
                 return@write false
             }
-            for (row in rows) transaction.put(row.key, row.value).join()
+            for (row in rows) {
+                if (requireUnchangedRows) checkUnchangedRow(transaction.get(row.key).join(), row)
+                transaction.put(row.key, row.value).join()
+            }
             transaction.put(marker.key, marker.value).join()
             transaction.commit().join().use { it.awaitDurable().join() }
             true

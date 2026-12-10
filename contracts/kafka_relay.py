@@ -82,7 +82,7 @@ class RelayContract:
             return None
 
     @contextmanager
-    def process(self, phase, group=None):
+    def process(self, phase, group=None, *, topic=None, extra_env=None):
         # The fixture must only write to the process it launches.
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -94,9 +94,11 @@ class RelayContract:
             "LIGHT_PORT": str(self.port),
             "LIGHT_SLATE_PATH": f"{os.getenv('LIGHT_SLATE_PATH', 'relay_contract')}/{self.run_id}",
         }
+        if extra_env:
+            env.update(extra_env)
         options = {
             "LIGHT_KAFKA_BOOTSTRAP_SERVERS": self.bootstrap,
-            "LIGHT_KAFKA_TOPIC": self.topic,
+            "LIGHT_KAFKA_TOPIC": topic or self.topic,
             "LIGHT_KAFKA_GROUP_ID": group,
         }
         if group:
