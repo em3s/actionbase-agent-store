@@ -10,7 +10,7 @@ Actionbase Agent Store packages that plumbing behind one tested API, built on Ac
 
 ```mermaid
 flowchart TB
-    Runtime["Agent runtime<br/>e.g. nanobot"]
+    Runtime["Agent runtime<br/>nanobot or your own"]
     Chat["Chat UI"]
     subgraph Loop["Agent conversation loop"]
         Context["Load context"]
@@ -20,21 +20,31 @@ flowchart TB
         Save -->|Next turn| Context
     end
     Runtime --> Context
-    Context --> Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
-    Save --> Store
+    Context -->|Read recent turns| Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
+    Save -.->|Append turn| Store
     Chat -->|Read history| Store
-    Store -->|Publish turn| Kafka[("Kafka")]
-    Store --> Redis[("Hot tier · Redis<br/>Recent-turn cache")]
+    Store -.->|Publish turn| Kafka[("Kafka")]
+    Store -->|Read recent turns| Redis[("Hot tier · Redis<br/>Recent-turn cache")]
+    Store -.->|Cache after ack| Redis
     Store -->|Read history| Slate[("Durable tier · SlateDB<br/>History on object storage")]
-    Kafka -->|Relay| Slate
+    Store -.->|Persist turn| Slate
+    Kafka -.->|Consume turns| Worker["Streaming worker"]
+    Worker -.->|Apply turn| Store
+    Kafka -.-> Consumers["Optional downstream consumers"]
+    Consumers -.->|OTLP traces| Langfuse["Langfuse"]
+    Consumers -.->|Kafka sink| ClickHouse[("ClickHouse")]
 ```
 
-- **Write.** An append is accepted once Kafka acknowledges it. The store then updates Redis, and a relay persists the turn to SlateDB. If Kafka does not acknowledge, the call returns HTTP 503 and Redis is left untouched.
+- **Write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. A streaming worker consumes the event and hands it back to Agent Store to persist in SlateDB. The worker commits its Kafka offset after the write is durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
 - **Hot tier.** Redis keeps a bounded window of recent turns, so the agent loop reads its next context from memory when Redis has the requested window.
 - **Durable tier.** SlateDB on object storage keeps full history for the chat UI and for recovery after a cache miss. Long-term growth stays off the in-memory tier.
 - **One read contract.** Reads query both tiers in parallel and merge them into one window. If SlateDB misses its 50 ms budget, Redis answers alone when it covers every requested turn. Otherwise the read returns HTTP 503.
 
-The [HTTP contracts](contracts/README.md) list which behaviors are tested, including restart and Kafka replay.
+Solid arrows show reads and loop steps. Dashed arrows show writes and the event pipeline. The write path follows the [Actionbase async processing pattern](https://kakao.github.io/actionbase/stories/use-cases/kakaotalk-gift-recent-views/). The worker currently runs in the server process. The [HTTP contracts](contracts/README.md) cover restart and Kafka replay.
+
+Other consumer groups can process the same Kafka topic. A separate exporter
+can map turn metadata to [OpenTelemetry spans for Langfuse](https://langfuse.com/integrations/native/opentelemetry).
+Analytics can use a separate [Kafka sink for ClickHouse](https://clickhouse.com/integrations/kafka).
 
 ## Example: save a nanobot turn
 
