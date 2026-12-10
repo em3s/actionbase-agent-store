@@ -188,3 +188,25 @@ that graph behavior.
 ```sh
 python3 -B contracts/alias_lifecycle.py check --reference --base-url http://127.0.0.1:18731
 ```
+
+## Immutable indexed ranges
+
+`immutable_ranges.py check` verifies `ranges` on immutable indexed GET scans.
+Use index fields in order. A composite request can constrain leading fields
+with equality and use `eq`, `lt`, `lte`, `gt`, `gte`, or inclusive `bt` on
+its final constrained field. For example, `group_key:eq:a;rank:bt:1,2`
+selects one group and the inclusive integer interval. The contract covers
+ascending and descending indexes, integer and string boundaries, ties,
+nullable rows, and cursor pagination.
+
+The Agent Store returns HTTP 400 for malformed or unsupported ranges. It
+accepts an identical repeated predicate and rejects conflicting predicates
+on the same field. A cursor must match the scanned index and partition.
+If it precedes a new lower bound, reading starts at that bound. If it reaches
+or passes the upper bound, the response is empty. Upstream handles some
+malformed inputs and range changes differently. Use `--reference` to check
+the shared valid-input behavior against the pinned reference.
+
+```sh
+python3 -B contracts/immutable_ranges.py check --reference --base-url http://127.0.0.1:18731
+```

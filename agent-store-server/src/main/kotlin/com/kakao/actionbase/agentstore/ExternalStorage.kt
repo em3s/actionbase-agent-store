@@ -12,7 +12,6 @@ import redis.clients.jedis.JedisPooled
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.Arrays
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -87,8 +86,13 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
         }
     }
 
-    override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> {
-        val bounds = ScanBounds.of(prefix, after, limit) ?: return emptyList()
+    override fun scanRange(
+        startInclusive: ByteArray,
+        stopExclusive: ByteArray?,
+        after: ByteArray?,
+        limit: Int,
+    ): List<StorageRow> {
+        val bounds = ScanBounds.of(startInclusive, stopExclusive, after, limit) ?: return emptyList()
         val start = byteArrayOf(if (bounds.includeStart) '['.code.toByte() else '('.code.toByte()) + bounds.start
         val stop = bounds.stop?.let { byteArrayOf('('.code.toByte()) + it } ?: "+".toByteArray()
         @Suppress("UNCHECKED_CAST")
@@ -240,9 +244,14 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
         }
     }
 
-    override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> = lifecycle.read {
+    override fun scanRange(
+        startInclusive: ByteArray,
+        stopExclusive: ByteArray?,
+        after: ByteArray?,
+        limit: Int,
+    ): List<StorageRow> = lifecycle.read {
         checkOpen()
-        val bounds = ScanBounds.of(prefix, after, limit) ?: return@read emptyList()
+        val bounds = ScanBounds.of(startInclusive, stopExclusive, after, limit) ?: return@read emptyList()
         val range = KeyRange(bounds.start, bounds.includeStart, bounds.stop, false)
         db.scan(range).join().use { iterator ->
             iterator.nextBatch(limit).join().map { StorageRow(it.key(), it.value()) }
@@ -310,27 +319,5 @@ private object SlateNativeLibrary {
             "Missing SlateDB native library resource $resource"
         }.use { Files.copy(it, libraryFile, StandardCopyOption.REPLACE_EXISTING) }
         System.setProperty(LIBRARY_OVERRIDE, libraryFile.toAbsolutePath().toString())
-    }
-}
-
-private data class ScanBounds(val start: ByteArray, val includeStart: Boolean, val stop: ByteArray?) {
-    companion object {
-        fun of(prefix: ByteArray, after: ByteArray?, limit: Int): ScanBounds? {
-            require(limit >= 0) { "Scan limit must be nonnegative" }
-            if (limit == 0) return null
-
-            val stop = prefixSuccessor(prefix)
-            if (after == null || Arrays.compareUnsigned(after, prefix) < 0) {
-                return ScanBounds(prefix, true, stop)
-            }
-            if (stop != null && Arrays.compareUnsigned(after, stop) >= 0) return null
-            return ScanBounds(after, false, stop)
-        }
-
-        private fun prefixSuccessor(prefix: ByteArray): ByteArray? {
-            val last = prefix.indexOfLast { it != 0xff.toByte() }
-            if (last < 0) return null
-            return prefix.copyOf(last + 1).apply { this[last] = (this[last] + 1).toByte() }
-        }
     }
 }

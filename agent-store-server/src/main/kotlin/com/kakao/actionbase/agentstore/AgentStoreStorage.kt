@@ -18,7 +18,16 @@ interface AgentStoreStorage : AutoCloseable {
         rows: List<StorageRow>,
         delete: List<ByteArray> = emptyList(),
     ): Boolean
-    fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow>
+    fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> =
+        scanRange(prefix, prefixSuccessor(prefix), after, limit)
+
+    /** Scans in unsigned byte order. The optional pagination cursor is exclusive. */
+    fun scanRange(
+        startInclusive: ByteArray,
+        stopExclusive: ByteArray?,
+        after: ByteArray?,
+        limit: Int,
+    ): List<StorageRow>
 }
 
 internal class MemoryAgentStoreStorage : AgentStoreStorage {
@@ -65,12 +74,20 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
     }
 
     @Synchronized
-    override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> =
-        entries.tailMap(after ?: prefix, after == null).entries.asSequence()
-            .takeWhile { it.key.size >= prefix.size && Arrays.mismatch(it.key, 0, prefix.size, prefix, 0, prefix.size) == -1 }
+    override fun scanRange(
+        startInclusive: ByteArray,
+        stopExclusive: ByteArray?,
+        after: ByteArray?,
+        limit: Int,
+    ): List<StorageRow> {
+        val bounds = ScanBounds.of(startInclusive, stopExclusive, after, limit) ?: return emptyList()
+        val tail = entries.tailMap(bounds.start, bounds.includeStart)
+        val window = bounds.stop?.let { tail.headMap(it, false) } ?: tail
+        return window.entries.asSequence()
             .take(limit)
             .map { StorageRow(it.key.copyOf(), it.value.copyOf()) }
             .toList()
+    }
 
     override fun close() = Unit
 }
@@ -85,4 +102,34 @@ internal fun checkWriteOnceRows(marker: StorageRow, rows: List<StorageRow>, requ
 
 internal fun checkUnchangedRow(previous: ByteArray?, row: StorageRow) {
     check(previous == null || previous.contentEquals(row.value)) { "Conflicting replay row" }
+}
+
+internal data class ScanBounds(val start: ByteArray, val includeStart: Boolean, val stop: ByteArray?) {
+    companion object {
+        fun of(
+            startInclusive: ByteArray,
+            stopExclusive: ByteArray?,
+            after: ByteArray?,
+            limit: Int,
+        ): ScanBounds? {
+            require(limit >= 0) { "Scan limit must be nonnegative" }
+            if (stopExclusive != null) {
+                val comparison = Arrays.compareUnsigned(startInclusive, stopExclusive)
+                require(comparison <= 0) { "Scan start must not exceed stop" }
+                if (comparison == 0) return null
+            }
+            if (limit == 0) return null
+            if (after == null || Arrays.compareUnsigned(after, startInclusive) < 0) {
+                return ScanBounds(startInclusive, true, stopExclusive)
+            }
+            if (stopExclusive != null && Arrays.compareUnsigned(after, stopExclusive) >= 0) return null
+            return ScanBounds(after, false, stopExclusive)
+        }
+    }
+}
+
+internal fun prefixSuccessor(prefix: ByteArray): ByteArray? {
+    val last = prefix.indexOfLast { it != 0xff.toByte() }
+    if (last < 0) return null
+    return prefix.copyOf(last + 1).apply { this[last] = (this[last] + 1).toByte() }
 }

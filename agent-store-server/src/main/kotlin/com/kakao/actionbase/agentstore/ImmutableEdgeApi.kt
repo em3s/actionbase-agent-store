@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.ByteArrayOutputStream
 import java.net.URI
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.Base64
@@ -83,9 +82,7 @@ internal class ImmutableEdgeApi(
                     for (field in index.requiredArray("fields")) {
                         val name = field.name("field")
                         val value = values.path(name)
-                        val segment = if (value.isNull || value.isMissingNode) byteArrayOf(0)
-                            else byteArrayOf(1) + scalarKey(properties.getValue(name).scalarType(), value)
-                        write(if (field.text("order") == "DESC") segment.map { it.toInt().inv().toByte() }.toByteArray() else segment)
+                        write(indexSegment(properties.getValue(name).scalarType(), value, field.text("order") == "DESC"))
                     }
                     write(end)
                 }.toByteArray()
@@ -99,8 +96,10 @@ internal class ImmutableEdgeApi(
     fun scan(database: String, table: String, index: String, params: Map<String, String>): Any {
         val descriptor = catalog.activeTable(database, table)
         val schema = descriptor.path("schema")
-        require(schema.optionalArray("indexes").any { it.name("index") == index }) { "Unknown index" }
-        require(params.keys.all { it in setOf("start", "direction", "limit", "offset") }) { "Unsupported scan parameter" }
+        val indexMetadata = requireNotNull(schema.optionalArray("indexes").find { it.name("index") == index }) {
+            "Unknown index"
+        }
+        require(params.keys.all { it in setOf("start", "direction", "limit", "offset", "ranges") }) { "Unsupported scan parameter" }
         val direction = requireNotNull(params["direction"]) { "Direction is required" }
         require(schema.text("direction") == direction) { "Invalid scan direction" }
         val limit = params["limit"]?.let { requireNotNull(it.toIntOrNull()) { "Invalid limit" } } ?: 10
@@ -114,7 +113,9 @@ internal class ImmutableEdgeApi(
                 require(decoded.size > prefix.size && decoded.copyOf(prefix.size).contentEquals(prefix)) { "Invalid offset" }
             }
         }
-        val rows = storage.scan(prefix, after, limit + 1)
+        val range = params["ranges"]?.let { immutableIndexRange(prefix, indexMetadata, schema, it) }
+        val rows = if (range == null) storage.scan(prefix, after, limit + 1)
+        else storage.scanRange(range.start, range.stop, after, limit + 1)
         val page = rows.take(limit)
         val hasNext = rows.size > limit
         return mapOf(
@@ -142,35 +143,4 @@ internal class ImmutableEdgeApi(
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
     }
-
-    private fun scalarKey(type: String, value: JsonNode): ByteArray =
-        when (type) {
-            "string" -> {
-                require(value.isTextual) { "Expected a string" }
-                ByteArrayOutputStream().apply {
-                    for (byte in value.textValue().toByteArray(UTF_8)) {
-                        write(byte.toInt())
-                        if (byte == 0.toByte()) write(255)
-                    }
-                    write(0)
-                    write(0)
-                }.toByteArray()
-            }
-            "long", "int" -> {
-                val inRange = if (type == "int") value.canConvertToInt() else value.canConvertToLong()
-                require(value.isIntegralNumber && inRange) { "Expected an integer in range" }
-                ByteBuffer.allocate(Long.SIZE_BYTES).putLong(value.longValue() xor Long.MIN_VALUE).array()
-            }
-            "boolean" -> {
-                require(value.isBoolean) { "Expected a Boolean" }
-                byteArrayOf(if (value.booleanValue()) 1 else 0)
-            }
-            "float", "double" -> {
-                require(value.isNumber && value.doubleValue().isFinite()) { "Expected a finite number" }
-                val bits = (if (type == "float") value.floatValue().toDouble() else value.doubleValue()).toBits()
-                val ordered = if (bits < 0) bits.inv() else bits xor Long.MIN_VALUE
-                ByteBuffer.allocate(Long.SIZE_BYTES).putLong(ordered).array()
-            }
-            else -> error("Unsupported scalar type")
-        }
 }
