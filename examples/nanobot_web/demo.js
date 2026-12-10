@@ -166,6 +166,12 @@ async function load() {
   }
 }
 
+message.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (!send.disabled) form.requestSubmit(send);
+});
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = message.value.trim();
@@ -260,12 +266,14 @@ function renderTraceLane(list, events) {
     label.className = "trace-label";
     const component = document.createElement("span");
     component.className = "trace-component";
+    component.dataset.component = trace.component;
     component.textContent = trace.component;
     const action = document.createElement("span");
     action.className = "trace-action";
     action.textContent = trace.action;
     label.append(component, action);
     const outcome = traceOutcome(trace);
+    row.title = [trace.component, trace.action, outcome].filter(Boolean).join(" · ");
     if (outcome) {
       const status = document.createElement("span");
       status.className = "trace-outcome";
