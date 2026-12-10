@@ -1,9 +1,9 @@
 # Run the chat demo with your agent runtime
 
 Start the [Agent Store services](../README.md#example-save-a-nanobot-turn).
-The chat demo includes nanobot by default. It runs each configured runtime
-with a deterministic local model, loads context from Agent Store before a
-turn, and saves the completed exchange through the same API.
+The chat demo includes nanobot by default. Each configured runtime loads
+context from Agent Store before a turn and saves the completed exchange
+through the same API. Choose **Local stub** for a deterministic demo.
 
 ## Runtime setup
 
@@ -54,7 +54,8 @@ uv run examples/nanobot_web.py --base-url http://127.0.0.1:8080 \
   --runtime nanoclaw=docker
 ```
 
-Open `http://127.0.0.1:8090`. Send a message, then ask what you said. Reload
+Open `http://127.0.0.1:8090`. Choose **Local stub**, send a message, then ask
+what you said. Press Enter to send or Shift+Enter for a newline. Reload
 history to read the stored conversation through Agent Store.
 To reopen a conversation after restarting the demo, pass its
 `--member-id` and the last accepted turn as `--through-turn`.
@@ -84,11 +85,15 @@ option checks this sequence without deleting the Redis key.
 
 ## Use a live model
 
-Set `ACTIONBASE_DEMO_API_KEY` and `ACTIONBASE_DEMO_MODEL` in the web demo's
-environment. The default endpoint is OpenAI. Set `ACTIONBASE_DEMO_API_BASE`
-to use another OpenAI-compatible Chat Completions endpoint. Choose **Live API**
-in the model selector. **Local stub** remains available in the same session.
-The web demo keeps the bearer key on the server and excludes it from traces.
+**OpenAI API** is the default on localhost and HTTPS. Open the API settings
+to enter a key and change the URL or model. The default URL is
+`https://api.openai.com/v1`. A custom URL must implement OpenAI Chat Completions.
+Settings entered in the browser last until the page reloads. The key is
+excluded from conversation history and traces.
+
+For a server-managed configuration, set `ACTIONBASE_DEMO_API_KEY`,
+`ACTIONBASE_DEMO_MODEL`, and optionally `ACTIONBASE_DEMO_API_BASE` in the
+web demo's environment. Use **Local stub** for an offline turn.
 
 The [browser contract](../contracts/README.md#optional-browser-contract)
 accepts the same runtime flags and verifies that each runtime can continue

@@ -31,7 +31,7 @@ from nanobot.session.manager import Session, SessionManager
 
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
-from claw_adapters.provider import LiveProvider, ModelError
+from claw_adapters.provider import DEFAULT_API_BASE, DEFAULT_MODEL, LiveProvider, ModelError
 
 
 ASSETS = {
@@ -59,16 +59,21 @@ class WebDemoModel(DemoModel):
         self.message = message
         self.provider = provider
         self.trace = trace
+        self.failure = None
 
     async def chat(self, messages, **kwargs):
         if self.provider:
             # This text-only demo sends chat messages, without runtime workspace metadata.
             conversation = [{"role": item["role"], "content": item["content"]}
                             for item in messages if item.get("role") in {"user", "assistant"}]
-            if not conversation or conversation[-1]["role"] != "user":
-                raise ModelError("nanobot did not pass the current user message.")
-            conversation[-1]["content"] = self.message
-            reply = await asyncio.to_thread(self.provider.complete, conversation, trace=self.trace)
+            try:
+                if not conversation or conversation[-1]["role"] != "user":
+                    raise ModelError("nanobot did not pass the current user message.")
+                conversation[-1]["content"] = self.message
+                reply = await asyncio.to_thread(self.provider.complete, conversation, trace=self.trace)
+            except ModelError as error:
+                self.failure = error
+                raise
             return LLMResponse(content=reply)
         if self.trace:
             self.trace("Model", "demo.request", {"messages": messages})
@@ -98,10 +103,11 @@ async def run_nanobot(message, turns, provider=None, trace=None):
         config = Config()
         config.agents.defaults.workspace = str(workspace)
         config.agents.defaults.model = "demo-model"
+        model = WebDemoModel(message, provider, trace)
         loop = AgentLoop.from_config(
             config,
             context_builder=ContextBuilder(workspace),
-            provider=WebDemoModel(message, provider, trace),
+            provider=model,
             tool_registry=ToolRegistry(),
             session_manager=sessions,
         )
@@ -125,6 +131,10 @@ async def run_nanobot(message, turns, provider=None, trace=None):
             finally:
                 unsubscribe()
 
+    # nanobot handles provider errors internally. Only finished model replies
+    # may become turns in Agent Store.
+    if model.failure is not None:
+        raise model.failure from None
     if len(captured) != 1:
         raise RuntimeError("nanobot did not produce one persisted turn")
     return captured[0]
@@ -162,29 +172,38 @@ class Conversation:
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
                 "turns": self.read_window(),
+                "defaultProvider": "live",
+                "openai": {
+                    "apiBase": self.provider.api_base if self.provider else DEFAULT_API_BASE,
+                    "model": self.provider.model if self.provider else DEFAULT_MODEL,
+                    "configured": self.provider is not None,
+                },
                 "providerModes": [
+                    {"id": "live", "label": "OpenAI", "enabled": True},
                     {"id": "demo", "label": "Local stub", "enabled": True},
-                    {"id": "live", "label": f"Live API · {self.provider.model}" if self.provider else "Live API",
-                     "enabled": self.provider is not None},
                 ],
                 "runtimes": [
-                    {"id": name, "label": label, "liveEnabled": self.provider is not None,
+                    {"id": name, "label": label, "liveEnabled": True,
                      "enabled": name == "nanobot" or name in self.external_runtimes}
                     for name, label in RUNTIME_NAMES.items()
                 ],
             }
 
-    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo"):
+    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo", provider_override=None):
         with self.lock:
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
-            if provider_mode not in {"demo", "live"} or (provider_mode == "live" and self.provider is None):
+            if provider_mode not in {"demo", "live"}:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
-            provider = self.provider if provider_mode == "live" else None
+            provider = (provider_override or self.provider) if provider_mode == "live" else None
+            if provider_mode == "live" and provider is None:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Enter an OpenAI API key or select Local stub.")
+            model_config = (provider.api_base, provider.model) if provider else None
+            turn_request = (message, runtime, provider_mode, model_config)
             if self.pending:
-                if (message, runtime, provider_mode) != self.pending[:3]:
+                if turn_request != self.pending[0]:
                     raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
             else:
                 history = self.read_window()
@@ -200,16 +219,20 @@ class Conversation:
                             run_turn, executable = self.external_runtimes[runtime]
                             event_id, payload = run_turn(message, history, executable,
                                                          provider=provider, trace=model_trace)
-                        observed.update(eventId=event_id, messages=payload["messages"])
-                except (OSError, RuntimeError, SubprocessError, ValueError, ModelError) as error:
+                        messages = payload["messages"]
+                        if any(config.api_key in row["content"]
+                               for config in (provider, self.provider) if config for row in messages):
+                            raise ModelError("The model API returned a response containing the credential.")
+                        observed.update(eventId=event_id, messages=messages)
+                except (OSError, RuntimeError, SubprocessError, ValueError) as error:
                     label = RUNTIME_NAMES[runtime]
                     raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
-                self.pending = (message, runtime, provider_mode, {
+                self.pending = (turn_request, {
                     "eventId": event_id,
                     "turnNumber": self.through_turn + 1,
                     "payload": {**payload, "runtime": runtime},
                 })
-            event = self.pending[3]
+            event = self.pending[1]
             with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
                                  eventId=event["eventId"], request=event) as observed:
                 status, ack = request(self.turns_url, body=event)
@@ -295,9 +318,23 @@ def create_handler(conversation):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
                 if message.lstrip().startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
+                provider_override = None
+                if "openai" in payload:
+                    settings = payload["openai"]
+                    if provider_mode != "live" or not isinstance(settings, dict):
+                        raise RequestError(HTTPStatus.BAD_REQUEST, "OpenAI settings require the OpenAI provider.")
+                    try:
+                        provider_override = LiveProvider.from_settings(
+                            settings.get("apiKey"), settings.get("model", ""), settings.get("apiBase", ""),
+                            allow_loopback=os.getenv("ACTIONBASE_DEMO_ALLOW_BROWSER_LOOPBACK") == "true",
+                        )
+                    except ValueError as error:
+                        raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
+                if any(config.api_key in message for config in (provider_override, conversation.provider) if config):
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Enter the API key in its settings field only.")
                 with conversation.trace.step("Browser → Demo", "POST /api/turns",
                                              runtime=runtime, turnNumber=through_turn + 1) as observed:
-                    result = conversation.append(message.strip(), through_turn, runtime, provider_mode)
+                    result = conversation.append(message.strip(), through_turn, runtime, provider_mode, provider_override)
                     observed["status"] = 202
                 self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)

@@ -154,8 +154,9 @@ class NanobotBrowserContract(ExternalWorkerContract):
 
     def submit(self, page, pair, previous=()):
         page.locator("#runtime").select_option(self.runtime)
+        page.locator("#provider").select_option("demo")
         page.locator("#message").fill(pair[0])
-        page.locator("#send").click()
+        page.locator("#message").press("Enter")
         self.transcript(page, (*previous, *pair))
         browser_expect(page.locator(".message-author").last).to_have_text(RUNTIME_LABELS[self.runtime])
 
@@ -174,6 +175,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                         with self.demo(0):
                             page.goto(self.demo_url, wait_until="domcontentloaded")
                             self.transcript(page, ())
+                            browser_expect(page.locator("#provider")).to_have_value("live")
                             self.submit(page, FIRST)
                             self.submit(page, SECOND, FIRST)
                             self.wait_offset(2, worker)
