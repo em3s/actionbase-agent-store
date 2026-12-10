@@ -19,6 +19,7 @@ flowchart TB
         Context --> Run --> Save
         Save -->|Next turn| Context
     end
+    Chat -->|Send message| Runtime
     Runtime --> Context
     Context -->|Read recent turns| Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
     Save -.->|Append turn| Store

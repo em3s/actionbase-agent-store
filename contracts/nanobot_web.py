@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright==1.65.2"]
+# ///
+"""Check the real nanobot browser demo against external-worker Agent Store."""
+
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from playwright.sync_api import Error as PlaywrightError, expect as browser_expect, sync_playwright
+
+from external_worker import ExternalWorkerContract
+from immutable_edge import expect
+from kafka_relay import eventually
+
+REPO = Path(__file__).resolve().parents[1]
+FIRST = ("Green comet", "You said: Green comet")
+SECOND = ("What did I say?", "You said: What did I say?\n\nPrevious message: Green comet")
+THIRD = (
+    "Can you recall my last question?",
+    "You said: Can you recall my last question?\n\nPrevious message: What did I say?",
+)
+
+
+class NanobotBrowserContract(ExternalWorkerContract):
+    def __init__(self, server, kafka_bin, bootstrap, store_port, demo_port, browser_channel, logs):
+        super().__init__(server, kafka_bin, bootstrap, store_port, logs)
+        self.demo_port = demo_port
+        self.demo_url = f"http://127.0.0.1:{demo_port}"
+        self.member = int(self.run_id, 16) + 1
+        self.browser_channel = browser_channel
+
+    @contextmanager
+    def demo(self, through_turn):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", self.demo_port))
+        path = self.logs / f"nanobot-through-{through_turn}.log"
+        with path.open("wb") as log:
+            process = subprocess.Popen(
+                [
+                    "uv", "run", "examples/nanobot_web.py", "--base-url", self.base_url,
+                    "--port", str(self.demo_port), "--member-id", str(self.member),
+                    "--through-turn", str(through_turn),
+                ],
+                cwd=REPO, stdout=log, stderr=log, start_new_session=True,
+            )
+            try:
+                def ready():
+                    if process.poll() is not None:
+                        raise AssertionError(f"nanobot demo exited before startup; see {path}")
+                    try:
+                        with urlopen(self.demo_url, timeout=2) as response:
+                            return response.status == 200
+                    except (URLError, TimeoutError):
+                        return False
+
+                eventually("nanobot web demo readiness", ready)
+                yield
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
+    def wait_offset(self, offset, worker):
+        def committed():
+            if worker.poll() is not None:
+                raise AssertionError("external worker exited during browser test")
+            return self.committed(self.initial_group) == offset
+
+        eventually(f"Kafka next offset {offset}", committed)
+        expect(self.end_offset(), offset, "worker does not re-publish chat turns")
+
+    def transcript(self, page, messages):
+        browser_expect(page.locator("#member")).to_have_text(f"Member {self.member}", timeout=20_000)
+        if messages:
+            browser_expect(page.locator(".message-body")).to_have_text(list(messages), timeout=20_000)
+        else:
+            browser_expect(page.locator(".message-body")).to_have_count(0)
+
+    def submit(self, page, pair, previous=()):
+        page.locator("#message").fill(pair[0])
+        page.locator("#send").click()
+        self.transcript(page, (*previous, *pair))
+
+    def run(self):
+        self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
+        with self.worker(self.token, "nanobot", batch_size=16) as (worker, _):
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel=self.browser_channel)
+                try:
+                    page = browser.new_page()
+                    page.set_default_timeout(20_000)
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(str(error)))
+
+                    with self.process("browser-store-initial", self.initial_group, extra_env=self.external):
+                        with self.demo(0):
+                            page.goto(self.demo_url, wait_until="domcontentloaded")
+                            self.transcript(page, ())
+                            self.submit(page, FIRST)
+                            self.submit(page, SECOND, FIRST)
+                            self.wait_offset(2, worker)
+
+                            cache = self.cache("inspect", member=self.member)
+                            expect([entry["id"] for entry in cache["entries"]], ["1-1", "2-1"],
+                                   "the browser turns were cached before removal")
+                            expect(self.cache("clear", member=self.member), 1, "only this member's test stream removed")
+                            expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
+                                   "Redis has no cached turns before restart")
+
+                    with self.process("browser-store-restart", self.initial_group, extra_env=self.external):
+                        with self.demo(2):
+                            page.reload(wait_until="domcontentloaded")
+                            self.transcript(page, (*FIRST, *SECOND))
+                            expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
+                                   "browser rehydration did not use a warm Redis stream")
+                            self.submit(page, THIRD, (*FIRST, *SECOND))
+                            self.wait_offset(3, worker)
+                            expect(errors, [], "browser runtime errors")
+                finally:
+                    browser.close()
+
+        print(
+            f"Nanobot browser contract passed for {self.topic}: two turns after Redis removal and restart, "
+            "then a third context-aware reply"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kafka-bin", required=True, type=Path, help="Kafka distribution bin directory")
+    parser.add_argument("--bootstrap", default="127.0.0.1:19092")
+    parser.add_argument("--store-port", type=int, default=18910)
+    parser.add_argument("--demo-port", type=int, default=18911)
+    parser.add_argument("--browser-channel", help="Optional installed Chromium channel, such as chrome")
+    parser.add_argument(
+        "--server", type=Path,
+        default=REPO / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
+    )
+    args = parser.parse_args()
+    if not 1 <= args.store_port <= 65535 or not 1 <= args.demo_port <= 65535 or args.store_port == args.demo_port:
+        parser.error("choose two distinct ports between 1 and 65535")
+    if not os.access(args.server, os.X_OK):
+        parser.error(f"server launcher is not executable: {args.server}")
+    for setting in ("ACTIONBASE_AGENT_STORE_SLATE_URL", "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI"):
+        if not os.getenv(setting):
+            parser.error(f"set {setting} to the associated test service")
+    logs = Path(tempfile.mkdtemp(prefix="agent-store-nanobot-browser-contract-"))
+    contract = NanobotBrowserContract(
+        args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap,
+        args.store_port, args.demo_port, args.browser_channel, logs,
+    )
+    try:
+        contract.run()
+    except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
+        print(f"Nanobot browser contract failed: {error}\nTopic: {contract.topic}\nLogs: {logs}", file=sys.stderr)
+        return 1
+    print(f"Logs: {logs}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
