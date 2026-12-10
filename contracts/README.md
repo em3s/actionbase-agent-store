@@ -163,3 +163,22 @@ and metadata deletion. It recreates the table at the original datastore
 address and checks that the written edges return with the new descriptor.
 The dual-backend runner repeats the reads after restarting the server,
 and exercises database deletion with an inactive child descriptor.
+
+## Alias lifecycle and resolution
+
+`alias_lifecycle.py check` covers metadata CRUD, same-name table/alias guards,
+database isolation, and reads and writes through an active alias. It verifies
+that a valid retarget changes the graph target and that active aliases block
+deactivation of their target tables. The dual-backend runner repeats the
+metadata and graph reads after restart.
+
+Light stores alias retarget metadata even if the target is missing or inactive.
+Graph requests resolve only the current active target and return HTTP 400 for
+an unresolved alias. The upstream process can retain its previous warm
+binding or read a synthetic empty label in those cases. Use `--reference`
+to check the shared contract against the reference baseline while excluding
+that graph behavior.
+
+```sh
+python3 -B contracts/alias_lifecycle.py check --reference --base-url http://127.0.0.1:18731
+```

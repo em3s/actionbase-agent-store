@@ -91,13 +91,15 @@ for backend in redis slatedb; do
     metadata_prefix=$(python3 -B "$contract_dir/metadata_read.py" check --with-inactive --base-url "$base_url")
     lifecycle_prefix=$(python3 -B "$contract_dir/metadata_lifecycle.py" check --with-inactive-child --base-url "$base_url")
     table_database=$(python3 -B "$contract_dir/table_lifecycle.py" check --base-url "$base_url")
+    alias_prefix=$(python3 -B "$contract_dir/alias_lifecycle.py" check --base-url "$base_url")
     stop_server
     start_server "$backend" restart
     python3 -B "$contract_dir/immutable_edge.py" verify --base-url "$base_url" --database "$database" >/dev/null
     python3 -B "$contract_dir/metadata_read.py" verify --with-inactive --base-url "$base_url" --prefix "$metadata_prefix" >/dev/null
     python3 -B "$contract_dir/metadata_lifecycle.py" verify --with-inactive-child --base-url "$base_url" --prefix "$lifecycle_prefix" >/dev/null
     python3 -B "$contract_dir/table_lifecycle.py" verify --base-url "$base_url" --database "$table_database" >/dev/null
+    python3 -B "$contract_dir/alias_lifecycle.py" verify --base-url "$base_url" --prefix "$alias_prefix" >/dev/null
     stop_server
-    printf '%s: immutable-edge, metadata-read and DB/table lifecycle contracts passed after restart (%s, %s, %s, %s)\n' \
-        "$backend" "$database" "$metadata_prefix" "$lifecycle_prefix" "$table_database"
+    printf '%s: immutable-edge and metadata contracts passed after restart (%s, %s, %s, %s, %s)\n' \
+        "$backend" "$database" "$metadata_prefix" "$lifecycle_prefix" "$table_database" "$alias_prefix"
 done

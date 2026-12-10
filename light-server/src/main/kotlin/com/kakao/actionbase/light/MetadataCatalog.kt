@@ -78,10 +78,14 @@ internal class MetadataCatalog(
 
     fun databases(status: String?): List<JsonNode> = listMetadata(key("database"), metadataStatus(status))
 
-    fun tables(database: String, status: String?): List<JsonNode> {
+    fun tables(database: String, status: String?): List<JsonNode> = databaseMetadata("table", database, status)
+
+    fun aliases(database: String, status: String?): List<JsonNode> = databaseMetadata("alias", database, status)
+
+    private fun databaseMetadata(type: String, database: String, status: String?): List<JsonNode> {
         val active = metadataStatus(status)
         if (!entityName.matches(database)) return emptyList()
-        return listMetadata(key("table", database), active)
+        return listMetadata(key(type, database), active)
     }
 
     private fun listMetadata(prefix: ByteArray, active: Boolean?): List<JsonNode> =
@@ -122,6 +126,7 @@ internal class MetadataCatalog(
         return changeCatalog {
             if (!databaseIsActive(database)) throw HttpFailure(400, "An active database is required")
             if (storage.get(tableKey) != null) throw HttpFailure(400, "Table already exists")
+            if (alias(database, name) != null) throw HttpFailure(400, "Name is already used by an alias")
             CatalogChange(descriptor, rows = listOf(StorageRow(tableKey, json.writeValueAsBytes(descriptor))))
         }
     }
@@ -162,11 +167,17 @@ internal class MetadataCatalog(
         return normalizedSchema
     }
 
+    private fun tableDescriptor(database: String, table: String): JsonNode? =
+        storage.get(key("table", database, table))?.let(json::readTree)
+
     fun table(database: String, table: String): JsonNode =
-        storage.get(key("table", database, table))?.let(json::readTree) ?: throw HttpFailure(404, "Unknown table")
+        tableDescriptor(database, table) ?: throw HttpFailure(404, "Unknown table")
 
     fun activeTable(database: String, table: String): JsonNode = changeCatalog {
-        val descriptor = storage.get(key("table", database, table))?.let(json::readTree)
+        val descriptor = tableDescriptor(database, table)
+            ?: alias(database, table)?.takeIf { it.path("active").asBoolean() }?.let {
+                tableDescriptor(database, it.text("table"))
+            }
         if (descriptor == null || !descriptor.path("active").asBoolean() || !databaseIsActive(database)) {
             throw HttpFailure(400, "No such label")
         }
@@ -190,6 +201,7 @@ internal class MetadataCatalog(
             if (mode != null && mode != current.path("mode").asText()) {
                 throw HttpFailure(400, "Table mode changes are unavailable")
             }
+            if (active == false && hasActiveAlias(database, table)) throw HttpFailure(400, "Table has an active alias")
             updateDescriptor(tableKey, current, active, comment)
         }
     }
@@ -204,6 +216,51 @@ internal class MetadataCatalog(
         }
     }
 
+    private fun hasActiveAlias(database: String, table: String): Boolean =
+        metadataRows(key("alias", database)).any { it.path("active").asBoolean() && it.text("table") == table }
+
+    fun alias(database: String, alias: String): JsonNode? =
+        storage.get(key("alias", database, alias))?.let(json::readTree)
+
+    fun createAlias(database: String, body: JsonNode): JsonNode? {
+        val name = body.name("alias")
+        val target = body.name("table")
+        val aliasKey = key("alias", database, name)
+        val descriptor = descriptor(body).put("database", database).put("alias", name).put("table", target)
+        return changeCatalog {
+            if (!databaseIsActive(database)) throw HttpFailure(400, "An active database is required")
+            if (tableDescriptor(database, name) != null) throw HttpFailure(400, "Name is already used by a table")
+            if (tableDescriptor(database, target) == null) throw HttpFailure(400, "Alias target table does not exist")
+            if (storage.get(aliasKey) != null) return@changeCatalog CatalogChange(null)
+            CatalogChange(descriptor, rows = listOf(StorageRow(aliasKey, json.writeValueAsBytes(descriptor))))
+        }
+    }
+
+    fun updateAlias(database: String, alias: String, body: JsonNode): JsonNode? {
+        require(body.isObject) { "Alias update must be a JSON object" }
+        val active = body.requestedActive()
+        val comment = body.requestedText("comment")
+        require(comment == null || comment.length <= 1000) { "Comment is too long" }
+        val target = body.requestedText("table")
+        require(target == null || entityName.matches(target)) { "Invalid table name" }
+        val aliasKey = key("alias", database, alias)
+        return changeCatalog {
+            val current = storage.get(aliasKey)?.let(json::readTree)
+                ?: return@changeCatalog CatalogChange(null)
+            updateDescriptor(aliasKey, current, active, comment, target)
+        }
+    }
+
+    fun deleteAlias(database: String, alias: String) {
+        val aliasKey = key("alias", database, alias)
+        changeCatalog {
+            val current = storage.get(aliasKey)?.let(json::readTree)
+                ?: return@changeCatalog CatalogChange(Unit)
+            if (current.path("active").asBoolean()) throw HttpFailure(400, "Alias must be inactive before deletion")
+            CatalogChange(Unit, delete = listOf(aliasKey))
+        }
+    }
+
     private fun databaseIsActive(database: String): Boolean =
         storage.get(key("database", database))?.let(json::readTree)?.path("active")?.asBoolean() == true
 
@@ -212,10 +269,12 @@ internal class MetadataCatalog(
         current: JsonNode,
         active: Boolean?,
         comment: String?,
+        target: String? = null,
     ): CatalogChange<JsonNode> {
         val updated = current.deepCopy<ObjectNode>().apply {
             active?.let { put("active", it) }
             comment?.let { put("comment", it) }
+            target?.let { put("table", it) }
         }
         return if (updated == current) CatalogChange(updated)
         else CatalogChange(updated, rows = listOf(StorageRow(key, json.writeValueAsBytes(updated))))

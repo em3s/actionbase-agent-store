@@ -158,6 +158,7 @@ private fun route(
         catalog.deleteDatabase(database)
         return StatusResponse(204)
     }
+    if (path.getOrNull(4) == "aliases") return aliasRoute(exchange, path, database, catalog)
     if (path.getOrNull(4) != "tables") throw HttpFailure(404, "Unknown route")
     if (path.size == 5 && method == "POST") return catalog.createTable(database, exchange.body())
     if (path.size == 5 && method == "GET") return catalog.tables(database, exchange.queryParameters()["status"])
@@ -180,6 +181,25 @@ private fun route(
         return api.scan(database, table, path[8], exchange.queryParameters())
     }
     throw HttpFailure(404, "Unknown route")
+}
+
+private fun aliasRoute(exchange: HttpExchange, path: List<String>, database: String, catalog: MetadataCatalog): Any {
+    val method = exchange.requestMethod
+    if (path.size == 5 && method == "GET") return catalog.aliases(database, exchange.queryParameters()["status"])
+    if (path.size == 5 && method == "POST") {
+        return catalog.createAlias(database, exchange.body()) ?: StatusResponse(200)
+    }
+    if (path.size != 6) throw HttpFailure(404, "Unknown route")
+    val alias = path[5]
+    return when (method) {
+        "GET" -> catalog.alias(database, alias) ?: StatusResponse(404)
+        "PUT" -> catalog.updateAlias(database, alias, exchange.body()) ?: StatusResponse(404)
+        "DELETE" -> {
+            catalog.deleteAlias(database, alias)
+            StatusResponse(204)
+        }
+        else -> throw HttpFailure(404, "Unknown route")
+    }
 }
 
 private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map<String, String> = buildMap {
