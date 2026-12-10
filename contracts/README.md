@@ -1,0 +1,58 @@
+# Actionbase Light v3 HTTP contracts
+
+Use upstream commit `e0a0fb9` as the wire reference. Capture HTTP requests and
+observed responses, then run each contract against each implementation as that
+capability becomes available. The contracts use a running HTTP server and
+Python 3's standard library.
+
+The [v3 route inventory](v3-routes.txt) includes database, table and alias metadata, vertex, edge and
+multi-edge mutations and reads, query execution, prepared queries and aliases,
+and the generic datastore descriptor. HBase-specific datastore administration,
+queue v1 and aggregation v1 are outside this surface.
+
+## Immutable-edge append and scan
+
+`immutable_edge.py` exercises database and table creation, unordered bulk
+append, sorted indexed scan and cursor pagination. It checks descriptor and
+mutation response fields, scan order and envelope, and the HTTP 400 responses
+for unsupported immutable-edge schemas, POST point lookup and row
+update/delete. Range deletion has its own endpoint and remains a future contract.
+
+Run against a disposable instance. Each seed creates a fresh database and a
+table in that database's storage namespace. The fixture is retained so it can be
+read again after restarting the server against the same storage.
+
+```sh
+python3 contracts/immutable_edge.py check --base-url http://127.0.0.1:8080
+database=$(python3 contracts/immutable_edge.py seed --base-url http://127.0.0.1:8080)
+# Restart the server against the same durable storage and reopen the same namespaces.
+python3 contracts/immutable_edge.py verify --base-url http://127.0.0.1:8080 --database "$database"
+```
+
+The baseline scenarios are derived from
+`server/src/test/kotlin/com/kakao/actionbase/server/api/graph/v3/ImmutableEdgeE2ETest.kt`
+and the indexed-scan pagination contract in
+`website/src/content/docs/api-references/query.mdx` at the reference commit.
+An offset is opaque. The checker passes it back to the server that issued it.
+
+## Run both Light backends
+
+Start Redis and an S3-compatible service with a test bucket, then build the
+Light server distribution. Run the same contract against both backends and
+restart each server process to verify that the previously written rows are
+still readable.
+
+```sh
+export LIGHT_REDIS_URI=redis://127.0.0.1:16379
+export LIGHT_SLATE_URL=s3://actionbase-light
+export AWS_ENDPOINT=http://127.0.0.1:19000 AWS_ALLOW_HTTP=true AWS_REGION=us-east-1
+# Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the local test service.
+bash contracts/run_first_slice.sh
+```
+
+The runner uses Java 25 via `JAVA_HOME`, Python 3 and curl. It defaults to port
+18880, configurable via `LIGHT_PORT`, and accepts the installed launcher as
+its optional positional argument. Each run isolates fixture data in a unique
+Redis keyspace and SlateDB path, which are reused across that run's restarts.
+The runner stops the server processes it starts and leaves the external
+services and their fixture data available for inspection.

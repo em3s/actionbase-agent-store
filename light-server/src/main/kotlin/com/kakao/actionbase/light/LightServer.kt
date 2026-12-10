@@ -1,0 +1,88 @@
+package com.kakao.actionbase.light
+
+import com.fasterxml.jackson.core.JsonProcessingException
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.Executors
+
+internal val json = ObjectMapper()
+internal class HttpFailure(val status: Int, message: String) : RuntimeException(message)
+
+fun main() {
+    val mode = System.getenv("LIGHT_STORAGE") ?: "memory"
+    val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
+    val executor = Executors.newVirtualThreadPerTaskExecutor()
+    val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
+    val api = ImmutableEdgeApi(storage)
+    server.executor = executor
+    server.createContext("/") { exchange ->
+        exchange.use {
+            try {
+                val response = route(exchange, api)
+                exchange.respond(200, response)
+            } catch (failure: HttpFailure) {
+                exchange.respond(failure.status, mapOf("message" to failure.message))
+            } catch (failure: JsonProcessingException) {
+                exchange.respond(400, mapOf("message" to "Invalid JSON"))
+            } catch (failure: IllegalArgumentException) {
+                exchange.respond(400, mapOf("message" to failure.message))
+            } catch (failure: Exception) {
+                System.getLogger("ActionbaseLight").log(System.Logger.Level.ERROR, "Request failed", failure)
+                exchange.respond(500, mapOf("message" to "Request failed"))
+            }
+        }
+    }
+    Runtime.getRuntime().addShutdownHook(Thread {
+        server.stop(2)
+        executor.close()
+        storage.close()
+    })
+    server.start()
+}
+
+private fun route(exchange: HttpExchange, api: ImmutableEdgeApi): Any {
+    val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
+    val method = exchange.requestMethod
+    if (method == "GET" && path == listOf("health")) return mapOf("status" to "UP")
+    if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
+    if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
+    val database = path.getOrNull(3) ?: throw HttpFailure(404, "Unknown route")
+    if (path.size == 4 && method == "GET") return api.database(database)
+    if (path.getOrNull(4) != "tables") throw HttpFailure(404, "Unknown route")
+    if (path.size == 5 && method == "POST") return api.createTable(database, exchange.body())
+    val table = path.getOrNull(5) ?: throw HttpFailure(404, "Unknown route")
+    if (path.size == 6 && method == "GET") return api.table(database, table)
+    if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
+    if (path.size == 7 && method == "POST") return api.append(database, table, exchange.body())
+    if (path.size == 8 && path[7] == "get" && method == "POST") {
+        api.table(database, table)
+        throw HttpFailure(400, "Point lookup is unavailable for immutable edges")
+    }
+    if (path.size == 9 && path[7] == "scan" && method == "GET") {
+        val params = exchange.requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).associate {
+            val (key, value) = it.split('=', limit = 2).let { pair -> pair[0] to pair.getOrElse(1) { "" } }
+            URLDecoder.decode(key, UTF_8) to URLDecoder.decode(value, UTF_8)
+        }
+        return api.scan(database, table, path[8], params)
+    }
+    throw HttpFailure(404, "Unknown route")
+}
+
+private fun HttpExchange.body(): JsonNode =
+    requestBody.use {
+        val bytes = it.readNBytes(1_048_577)
+        if (bytes.size > 1_048_576) throw HttpFailure(413, "Request body is too large")
+        requireNotNull(json.readTree(bytes)) { "Request body is required" }
+    }
+
+private fun HttpExchange.respond(status: Int, payload: Any) {
+    val bytes = json.writeValueAsBytes(payload)
+    responseHeaders.set("Content-Type", "application/json")
+    sendResponseHeaders(status, bytes.size.toLong())
+    responseBody.write(bytes)
+}

@@ -1,0 +1,229 @@
+package com.kakao.actionbase.light
+
+import io.slatedb.uniffi.Db
+import io.slatedb.uniffi.DbBuilder
+import io.slatedb.uniffi.IsolationLevel
+import io.slatedb.uniffi.KeyRange
+import io.slatedb.uniffi.ObjectStore
+import io.slatedb.uniffi.ObjectStoreBuilder
+import io.slatedb.uniffi.ObjectStoreType
+import io.slatedb.uniffi.WriteBatch
+import redis.clients.jedis.JedisPooled
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Arrays
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+fun createStorage(mode: String): LightStorage =
+    when (mode) {
+        "redis" -> RedisStorage(
+            URI.create(System.getenv("LIGHT_REDIS_URI") ?: "redis://127.0.0.1:16379"),
+            System.getenv("LIGHT_REDIS_KEYSPACE") ?: "actionbase-light",
+        )
+        "slatedb" -> SlateStorage.open(
+            requireNotNull(System.getenv("LIGHT_SLATE_URL")) { "LIGHT_SLATE_URL is required" },
+            System.getenv("LIGHT_SLATE_PATH") ?: "actionbase-light",
+        )
+        else -> error("Unsupported external storage mode: $mode")
+    }
+
+private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
+    init {
+        require(keyspace.isNotEmpty() && '{' !in keyspace && '}' !in keyspace)
+    }
+
+    private val redis = JedisPooled(uri)
+    private val valuesKey = "{$keyspace}:values".toByteArray()
+    private val keys = listOf(valuesKey, "{$keyspace}:keys".toByteArray())
+
+    override fun get(key: ByteArray): ByteArray? = redis.hget(valuesKey, key)
+
+    override fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean =
+        redis.eval(PUT_IF_ABSENT, keys, listOf(key, value)) == 1L
+
+    override fun write(rows: List<StorageRow>, delete: List<ByteArray>) {
+        val arguments = buildList {
+            add(delete.size.toString().toByteArray())
+            addAll(delete)
+            for (row in rows) {
+                add(row.key)
+                add(row.value)
+            }
+        }
+        redis.eval(WRITE, keys, arguments)
+    }
+
+    override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> {
+        val bounds = ScanBounds.of(prefix, after, limit) ?: return emptyList()
+        val start = byteArrayOf(if (bounds.includeStart) '['.code.toByte() else '('.code.toByte()) + bounds.start
+        val stop = bounds.stop?.let { byteArrayOf('('.code.toByte()) + it } ?: "+".toByteArray()
+        @Suppress("UNCHECKED_CAST")
+        val results = redis.eval(SCAN, keys, listOf(start, stop, limit.toString().toByteArray())) as List<ByteArray>
+        return results.chunked(2).map { (key, value) -> StorageRow(key, value) }
+    }
+
+    override fun close() = redis.close()
+
+    companion object {
+        // Both keys share the same Redis Cluster slot. Each script holds a consistent view of the index and rows.
+        private val PUT_IF_ABSENT = """
+            local inserted = redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
+            if inserted == 1 then redis.call('ZADD', KEYS[2], 0, ARGV[1]) end
+            return inserted
+        """.trimIndent().toByteArray()
+
+        private val WRITE = """
+            local deletes = tonumber(ARGV[1])
+            for i = 2, deletes + 1 do
+                redis.call('HDEL', KEYS[1], ARGV[i])
+                redis.call('ZREM', KEYS[2], ARGV[i])
+            end
+            for i = deletes + 2, #ARGV, 2 do
+                redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+                redis.call('ZADD', KEYS[2], 0, ARGV[i])
+            end
+            return 1
+        """.trimIndent().toByteArray()
+
+        private val SCAN = """
+            local result = {}
+            local keys = redis.call('ZRANGEBYLEX', KEYS[2], ARGV[1], ARGV[2], 'LIMIT', 0, ARGV[3])
+            for _, key in ipairs(keys) do
+                table.insert(result, key)
+                table.insert(result, redis.call('HGET', KEYS[1], key))
+            end
+            return result
+        """.trimIndent().toByteArray()
+    }
+}
+
+private class SlateStorage(private val store: ObjectStore, private val db: Db) : LightStorage {
+    private val lifecycle = ReentrantReadWriteLock()
+    private var closed = false
+
+    override fun get(key: ByteArray): ByteArray? = lifecycle.read {
+        checkOpen()
+        db.get(key).join()
+    }
+
+    override fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean = lifecycle.write {
+        checkOpen()
+        db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
+            if (transaction.get(key).join() != null) {
+                transaction.rollback().join()
+                return@write false
+            }
+            transaction.put(key, value).join()
+            transaction.commit().join().use { it.awaitDurable().join() }
+            true
+        }
+    }
+
+    override fun write(rows: List<StorageRow>, delete: List<ByteArray>) = lifecycle.write {
+        checkOpen()
+        if (rows.isEmpty() && delete.isEmpty()) return@write
+        WriteBatch().use { batch ->
+            for (key in delete) batch.delete(key)
+            for (row in rows) batch.put(row.key, row.value)
+            db.write(batch).join().use { it.awaitDurable().join() }
+        }
+        Unit
+    }
+
+    override fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> = lifecycle.read {
+        checkOpen()
+        val bounds = ScanBounds.of(prefix, after, limit) ?: return@read emptyList()
+        val range = KeyRange(bounds.start, bounds.includeStart, bounds.stop, false)
+        db.scan(range).join().use { iterator ->
+            iterator.nextBatch(limit).join().map { StorageRow(it.key(), it.value()) }
+        }
+    }
+
+    override fun close() = lifecycle.write {
+        if (closed) return@write
+        closed = true
+        store.use {
+            db.use { db.shutdown().join() }
+        }
+        Unit
+    }
+
+    private fun checkOpen() = check(!closed) { "SlateDB storage is closed" }
+
+    companion object {
+        fun open(url: String, path: String): SlateStorage {
+            SlateNativeLibrary.prepare()
+            val store = if (url.startsWith("s3://")) {
+                ObjectStoreBuilder.fromEnv(ObjectStoreType.S3).use { builder ->
+                    builder.withUrl(url)
+                    builder.build()
+                }
+            } else {
+                ObjectStore.resolve(url)
+            }
+            return try {
+                DbBuilder(path, store).use { builder -> SlateStorage(store, builder.build().join()) }
+            } catch (failure: Throwable) {
+                store.close()
+                throw failure
+            }
+        }
+    }
+}
+
+private object SlateNativeLibrary {
+    private const val LIBRARY_OVERRIDE = "uniffi.component.slatedb.libraryOverride"
+
+    @Synchronized
+    fun prepare() {
+        if (System.getProperty(LIBRARY_OVERRIDE) != null) return
+
+        val os = System.getProperty("os.name").lowercase()
+        val platform = when {
+            os.startsWith("mac") -> "darwin"
+            os.startsWith("linux") -> "linux"
+            os.startsWith("windows") -> "win32"
+            else -> error("SlateDB native library is unavailable for $os")
+        }
+        val architecture = when (val arch = System.getProperty("os.arch")) {
+            "aarch64", "arm64" -> "aarch64"
+            "amd64", "x86_64" -> "x86-64"
+            else -> error("SlateDB native library is unavailable for $arch")
+        }
+        val library = System.mapLibraryName("slatedb_uniffi")
+        val resource = "/$platform-$architecture/$library"
+
+        // UniFFI 0.18.1 ships the binary in its JAR but loads it through System.load.
+        val directory = Files.createTempDirectory("actionbase-slate-").also { it.toFile().deleteOnExit() }
+        val libraryFile = directory.resolve(library).also { it.toFile().deleteOnExit() }
+        requireNotNull(Db::class.java.getResourceAsStream(resource)) {
+            "Missing SlateDB native library resource $resource"
+        }.use { Files.copy(it, libraryFile, StandardCopyOption.REPLACE_EXISTING) }
+        System.setProperty(LIBRARY_OVERRIDE, libraryFile.toAbsolutePath().toString())
+    }
+}
+
+private data class ScanBounds(val start: ByteArray, val includeStart: Boolean, val stop: ByteArray?) {
+    companion object {
+        fun of(prefix: ByteArray, after: ByteArray?, limit: Int): ScanBounds? {
+            require(limit >= 0) { "Scan limit must be nonnegative" }
+            if (limit == 0) return null
+
+            val stop = prefixSuccessor(prefix)
+            if (after == null || Arrays.compareUnsigned(after, prefix) < 0) {
+                return ScanBounds(prefix, true, stop)
+            }
+            if (stop != null && Arrays.compareUnsigned(after, stop) >= 0) return null
+            return ScanBounds(after, false, stop)
+        }
+
+        private fun prefixSuccessor(prefix: ByteArray): ByteArray? {
+            val last = prefix.indexOfLast { it != 0xff.toByte() }
+            if (last < 0) return null
+            return prefix.copyOf(last + 1).apply { this[last] = (this[last] + 1).toByte() }
+        }
+    }
+}
