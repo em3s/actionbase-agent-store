@@ -86,9 +86,11 @@ PY
 for backend in redis slatedb; do
     start_server "$backend" initial
     database=$(python3 -B "$contract_dir/immutable_edge.py" check --base-url "$base_url")
+    metadata_prefix=$(python3 -B "$contract_dir/metadata_read.py" check --base-url "$base_url")
     stop_server
     start_server "$backend" restart
     python3 -B "$contract_dir/immutable_edge.py" verify --base-url "$base_url" --database "$database" >/dev/null
+    python3 -B "$contract_dir/metadata_read.py" verify --base-url "$base_url" --prefix "$metadata_prefix" >/dev/null
     stop_server
-    printf '%s: immutable-edge HTTP contract and restart verification passed (%s)\n' "$backend" "$database"
+    printf '%s: immutable-edge and metadata-read HTTP contracts passed after restart (%s, %s)\n'         "$backend" "$database" "$metadata_prefix"
 done

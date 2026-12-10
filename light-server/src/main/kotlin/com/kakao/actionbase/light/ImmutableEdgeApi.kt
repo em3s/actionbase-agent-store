@@ -24,6 +24,34 @@ internal class ImmutableEdgeApi(
     fun database(name: String): JsonNode =
         storage.get(key("database", name))?.let(json::readTree) ?: throw HttpFailure(404, "Unknown database")
 
+    fun databases(status: String?): List<JsonNode> = listMetadata(key("database"), metadataStatus(status))
+
+    fun tables(database: String, status: String?): List<JsonNode> {
+        val active = metadataStatus(status)
+        if (!entityName.matches(database)) return emptyList()
+        return listMetadata(key("table", database), active)
+    }
+
+    private fun listMetadata(prefix: ByteArray, active: Boolean?): List<JsonNode> = buildList {
+        var after: ByteArray? = null
+        do {
+            val rows = storage.scan(prefix, after, metadataScanSize)
+            for (row in rows) {
+                val descriptor = json.readTree(row.value)
+                if (active == null || active == descriptor.path("active").asBoolean()) add(descriptor)
+            }
+            after = rows.lastOrNull()?.key
+        } while (rows.size == metadataScanSize)
+    }
+
+    private fun metadataStatus(status: String?): Boolean? =
+        when (status?.takeUnless(String::isEmpty)?.trim()) {
+            null, "ACTIVE" -> true
+            "INACTIVE" -> false
+            "ALL" -> null
+            else -> throw HttpFailure(400, "Invalid metadata status")
+        }
+
     fun createTable(database: String, body: JsonNode): JsonNode {
         database(database)
         val name = body.name("table")
@@ -176,7 +204,7 @@ internal class ImmutableEdgeApi(
             val comment = body.text("comment")
             require(comment.length <= 1000) { "Comment is too long" }
             put("tenant", tenant)
-            put("active", body.path("active").asBoolean(true))
+            put("active", true)
             put("comment", comment)
             put("revision", -1L)
             put("createdAt", -1L)
@@ -186,6 +214,7 @@ internal class ImmutableEdgeApi(
         }
 
     private companion object {
+        const val metadataScanSize = 256
         val entityName = Regex("[a-z][a-z0-9_]{0,63}")
         val storageUri = Regex("datastore://([a-z][a-z0-9_]*)?/[a-z][a-z0-9_]*")
         val scalarTypes = setOf("string", "long", "int", "double", "float", "boolean")

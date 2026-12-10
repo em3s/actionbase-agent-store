@@ -51,10 +51,12 @@ private fun route(exchange: HttpExchange, api: ImmutableEdgeApi): Any {
     if (method == "GET" && path == listOf("health")) return mapOf("status" to "UP")
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
     if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
+    if (path.size == 3 && method == "GET") return api.databases(exchange.queryParameters()["status"])
     val database = path.getOrNull(3) ?: throw HttpFailure(404, "Unknown route")
     if (path.size == 4 && method == "GET") return api.database(database)
     if (path.getOrNull(4) != "tables") throw HttpFailure(404, "Unknown route")
     if (path.size == 5 && method == "POST") return api.createTable(database, exchange.body())
+    if (path.size == 5 && method == "GET") return api.tables(database, exchange.queryParameters()["status"])
     val table = path.getOrNull(5) ?: throw HttpFailure(404, "Unknown route")
     if (path.size == 6 && method == "GET") return api.table(database, table)
     if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
@@ -64,14 +66,17 @@ private fun route(exchange: HttpExchange, api: ImmutableEdgeApi): Any {
         throw HttpFailure(400, "Point lookup is unavailable for immutable edges")
     }
     if (path.size == 9 && path[7] == "scan" && method == "GET") {
-        val params = exchange.requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).associate {
-            val (key, value) = it.split('=', limit = 2).let { pair -> pair[0] to pair.getOrElse(1) { "" } }
-            URLDecoder.decode(key, UTF_8) to URLDecoder.decode(value, UTF_8)
-        }
-        return api.scan(database, table, path[8], params)
+        return api.scan(database, table, path[8], exchange.queryParameters())
     }
     throw HttpFailure(404, "Unknown route")
 }
+
+private fun HttpExchange.queryParameters(): Map<String, String> =
+    requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).associate {
+        val key = URLDecoder.decode(it.substringBefore('='), UTF_8)
+        val value = URLDecoder.decode(it.substringAfter('=', missingDelimiterValue = ""), UTF_8)
+        key to value
+    }
 
 private fun HttpExchange.body(): JsonNode =
     requestBody.use {

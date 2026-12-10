@@ -56,3 +56,18 @@ its optional positional argument. Each run isolates fixture data in a unique
 Redis keyspace and SlateDB path, which are reused across that run's restarts.
 The runner stops the server processes it starts and leaves the external
 services and their fixture data available for inspection.
+
+## Database and table reads
+
+`metadata_read.py check` creates databases and immutable-edge tables in reverse
+name order, then checks descriptor reads, sorted collections, status filters,
+empty table collections, and HTTP 404 for missing individual resources.
+`verify --prefix` repeats the reads against preexisting fixture records. The
+dual-backend runner uses both modes to test the same metadata after restart.
+
+Add `--with-inactive` on a server supporting metadata PUT to seed inactive
+records and test their visibility. On the reference baseline:
+
+```sh
+python3 contracts/metadata_read.py check --with-inactive --base-url http://127.0.0.1:18731
+```
