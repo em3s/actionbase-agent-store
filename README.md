@@ -1,23 +1,16 @@
 # Actionbase Agent Store
 
-Actionbase Agent Store brings the data services built for people to AI agents.
-Conversation is the first workload. An agent appends a turn through the
-API. Kafka carries the event, Redis serves recent turns, and SlateDB keeps
-durable history. The agent loop and the chat UI read the same ordered,
-deduplicated turns.
+> **Status: experimental personal project**, developed separately from official Actionbase releases. The conversation path and immutable-edge tables are covered by contracts today. Full Actionbase v3 API parity is in progress.
 
-PostgreSQL and Redis can cover storage and caching. Agent Store handles the
-event delivery, replay, cache updates, and merged reads between those roles.
-The goal is one primary database for the whole agent service.
+Agent services usually pair a cache with a durable database. Each team then rebuilds the same plumbing on top: event delivery, replay after failures, cache updates, and merging recent turns with long-term history.
 
-Redis and SlateDB are the first storage backends. The
-[HTTP contracts](contracts/README.md) show which behaviors are covered today.
+Actionbase Agent Store packages that plumbing behind one tested API, built on Actionbase v3. Conversation is the first workload. An agent appends a turn with one call. Kafka carries the event, Redis serves recent turns, and SlateDB keeps durable history. The agent loop and the chat UI read the same ordered, deduplicated turns.
 
-## One data API for the agent loop and the chat UI
+## How it works
 
 ```mermaid
 flowchart TB
-    Runtimes["Example runtimes<br/>OpenClaw · nanobot · ZeroClaw<br/>NanoClaw · PicoClaw · Hermes Agent"]
+    Runtime["Agent runtime<br/>e.g. nanobot"]
     Chat["Chat UI"]
     subgraph Loop["Agent conversation loop"]
         Context["Load context"]
@@ -26,71 +19,28 @@ flowchart TB
         Context --> Run --> Save
         Save -->|Next turn| Context
     end
-    Runtimes --> Context
+    Runtime --> Context
     Context --> Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
     Save --> Store
     Chat -->|Read history| Store
-    Store --> Redis[("Hot tier · Redis<br/>Recent-turn cache")]
-    Store --> Slate[("Durable tier · SlateDB<br/>History on object storage")]
     Store -->|Publish turn| Kafka[("Kafka")]
+    Store --> Redis[("Hot tier · Redis<br/>Recent-turn cache")]
+    Store -->|Read history| Slate[("Durable tier · SlateDB<br/>History on object storage")]
     Kafka -->|Relay| Slate
 ```
 
-- **Hot tier.** The agent loop is expected to find recent context in Redis.
-  The store keeps only a bounded recent window in memory.
-- **Durable tier.** SlateDB on object storage retains history for the chat UI
-  and for recovery after a cache miss. This keeps long-term storage growth
-  off the in-memory tier.
-- **One read contract.** The store queries both tiers in parallel and returns
-  the same ordered, deduplicated turn window to either client. If the 50 ms
-  SlateDB read budget expires, Redis can satisfy the request when it covers
-  every requested turn.
-- **Service database.** The goal is to run an entire agent service on one
-  primary database API, with no separate MySQL or PostgreSQL application
-  database. That includes indexing, querying, durable updates, and recovery
-  for both conversations and the service's other data.
+- **Write.** An append is accepted once Kafka acknowledges it. The store then updates Redis, and a relay persists the turn to SlateDB. If Kafka does not acknowledge, the call returns HTTP 503 and Redis is left untouched.
+- **Hot tier.** Redis keeps a bounded window of recent turns, so the agent loop reads its next context from memory when Redis has the requested window.
+- **Durable tier.** SlateDB on object storage keeps full history for the chat UI and for recovery after a cache miss. Long-term growth stays off the in-memory tier.
+- **One read contract.** Reads query both tiers in parallel and merge them into one window. If SlateDB misses its 50 ms budget, Redis answers alone when it covers every requested turn. Otherwise the read returns HTTP 503.
 
-Example integration targets include [OpenClaw](https://github.com/openclaw/openclaw),
-[nanobot](https://github.com/HKUDS/nanobot), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw),
-[NanoClaw](https://github.com/nanocoai/nanoclaw), [PicoClaw](https://github.com/sipeed/picoclaw),
-and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
-
-## Development approach
-
-We use AI coding agents to implement and test this project. We add one
-behavior at a time, capture its contract from the upstream documentation and
-reference server, and run the same checks against Redis and SlateDB backed by
-MinIO. Persistence checks include restarting the server.
-
-We plan to contribute mature, broadly useful changes back to
-[upstream Actionbase](https://github.com/kakao/actionbase).
-
-Current coverage includes database and immutable-edge table lifecycle, alias
-resolution, indexed immutable-edge writes and queries, and a conversation
-pipeline with Kafka, Redis, and SlateDB. Full v3 API parity is in progress.
-
-## Build
-
-Use JDK 25 and the included Gradle wrapper.
-
-```sh
-./gradlew -p agent-store-server installDist
-```
-
-[Use the verification harness](.agents/README.md) for local checks and the
-Redis, SlateDB/MinIO, and Kafka integration suites.
+The [HTTP contracts](contracts/README.md) list which behaviors are tested, including restart and Kafka replay.
 
 ## Example: save a nanobot turn
 
-[The runnable example](examples/nanobot_turn.py) uses nanobot's
-`on_session_turn_persisted` hook to send one completed user and assistant
-exchange to Agent Store. It reads the turn back through the same API a chat
-UI would use. The example uses a stub model and a temporary nanobot SQLite
-session.
+The [runnable example](examples/nanobot_turn.py) uses nanobot's `on_session_turn_persisted` hook to send one completed user and assistant exchange to Agent Store, then reads it back through the same API a chat UI would use. It uses a stub model and a temporary nanobot SQLite session.
 
-Start the [test services](.agents/README.md) with a disposable Redis instance,
-a SlateDB test bucket, and an existing Kafka topic. Enable conversation
-writes on the built server. Use the same S3 credentials as in the harness.
+Start the [test services](.agents/README.md) with a disposable Redis instance, a SlateDB test bucket, and an existing Kafka topic named `nanobot-demo`. Then [build](#build) and run the server with conversation writes enabled, using the same S3 configuration as the harness.
 
 ```sh
 export ACTIONBASE_AGENT_STORE_STORAGE=slatedb
@@ -109,6 +59,36 @@ In another terminal, run the example with [uv](https://docs.astral.sh/uv/).
 uv run examples/nanobot_turn.py --base-url http://127.0.0.1:8080
 ```
 
-The demo checks for HTTP 202 on append and prints the turn it reads back.
-We also verified that the same turn is readable from SlateDB after a server
-restart with an empty Redis cache.
+The example expects HTTP 202 on append and prints the turn it reads back. The same turn stays readable from SlateDB after a server restart with an empty Redis cache.
+
+## What is covered
+
+- Database and immutable-edge table lifecycle
+- Alias metadata and resolution
+- Indexed immutable-edge writes, scans, and range operations
+- Conversation writes and reads across Kafka, Redis, and SlateDB
+- A runnable nanobot integration example
+
+Graph contracts run against both Redis and SlateDB on MinIO. The conversation contracts exercise Kafka, Redis, and SlateDB together. Persistence checks restart the server.
+
+## Direction
+
+Conversations are the first workload. The longer-term goal is one primary database API for an entire agent service, with no separate MySQL or PostgreSQL application database. That includes indexing, querying, durable updates, and recovery for conversations and the service's other data.
+
+After nanobot, runtimes we intend to integrate with include [OpenClaw](https://github.com/openclaw/openclaw), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [NanoClaw](https://github.com/nanocoai/nanoclaw), [PicoClaw](https://github.com/sipeed/picoclaw), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+
+Mature, broadly useful changes will be contributed back to [upstream Actionbase](https://github.com/kakao/actionbase). Discussion of the direction happens in [kakao/actionbase#516](https://github.com/kakao/actionbase/issues/516).
+
+## How it is built
+
+AI coding agents implement and test this project. Each change adds one behavior. Its contract is captured from the upstream documentation and the pinned reference server, then the same checks run against every backend that implements it. See [AGENTS.md](AGENTS.md) for the workflow.
+
+## Build
+
+Use JDK 25 and the included Gradle wrapper.
+
+```sh
+./gradlew -p agent-store-server installDist
+```
+
+Run local checks and the Redis, SlateDB/MinIO, and Kafka integration suites with the [verification harness](.agents/README.md).
