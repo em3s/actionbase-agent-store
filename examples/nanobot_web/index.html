@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>Nanobot · Actionbase Agent Store</title>
+  <link rel="stylesheet" href="/demo.css">
+  <script src="/demo.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div>
+        <p class="eyebrow">Actionbase Agent Store</p>
+        <h1>Chat with nanobot</h1>
+        <p class="intro">A local demo model reads recent turns from Agent Store before each reply. Send two messages to see it recall the previous one.</p>
+      </div>
+      <button type="button" class="secondary" id="reload">Reload history</button>
+    </header>
+    <section class="chat" aria-label="Conversation">
+      <div class="chat-header">
+        <span id="member">Loading conversation…</span>
+        <span class="chip">Local demo model</span>
+      </div>
+      <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
+        <p class="empty">Loading history…</p>
+      </div>
+      <form id="composer">
+        <label for="message">Your message</label>
+        <div class="composer-row">
+          <textarea id="message" rows="2" maxlength="2000" placeholder="Tell nanobot something to remember…" required></textarea>
+          <button type="submit" id="send" disabled>Send</button>
+        </div>
+        <p id="status" role="status">Connecting to Agent Store…</p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

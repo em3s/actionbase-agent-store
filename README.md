@@ -77,13 +77,25 @@ uv run examples/nanobot_turn.py --base-url http://127.0.0.1:8080
 
 The example expects HTTP 202 on append and prints the turn it reads back. The same turn stays readable from SlateDB after a server restart with an empty Redis cache.
 
+### Try it in a browser
+
+With the same server running, start the [nanobot web demo](examples/nanobot_web.py).
+
+```sh
+uv run examples/nanobot_web.py --base-url http://127.0.0.1:8080 --port 8090
+```
+
+Open `http://127.0.0.1:8090`, send a message, and then ask what you said. The
+demo model recalls the previous message from the context loaded from Agent
+Store. **Reload history** reads the same turn window a chat UI would use.
+
 ## What is covered
 
 - Database and immutable-edge table lifecycle
 - Alias metadata and resolution
 - Indexed immutable-edge writes, scans, and range operations
 - Conversation writes and reads across Kafka, Redis, and SlateDB
-- A runnable nanobot integration example
+- A runnable nanobot integration example and local chat demo
 
 Graph contracts run against both Redis and SlateDB on MinIO. The conversation contracts exercise Kafka, Redis, and SlateDB together. Persistence checks restart the server.
 
