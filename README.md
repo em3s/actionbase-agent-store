@@ -104,6 +104,8 @@ Graph contracts run against both Redis and SlateDB on MinIO. The conversation co
 
 ## Direction
 
+The throughput goal is tens of thousands of conversation turns per minute.
+
 Conversations are the first workload. The longer-term goal is one primary database API for an entire agent service, with no separate MySQL or PostgreSQL application database. That includes indexing, querying, durable updates, and recovery for conversations and the service's other data.
 
 After nanobot, runtimes we intend to integrate with include [OpenClaw](https://github.com/openclaw/openclaw), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [NanoClaw](https://github.com/nanocoai/nanoclaw), [PicoClaw](https://github.com/sipeed/picoclaw), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
