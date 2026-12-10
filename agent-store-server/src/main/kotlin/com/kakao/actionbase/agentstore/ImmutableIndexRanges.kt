@@ -31,13 +31,13 @@ internal fun immutableIndexRange(
         if (operator == "bt") {
             val endpoints = value.split(',')
             require(endpoints.size == 2) { "Between requires two range values" }
-            val first = indexSegment(type, rangeValue(type, endpoints[0]), descending)
-            val last = indexSegment(type, rangeValue(type, endpoints[1]), descending)
+            val first = indexSegment(type, indexQueryValue(type, endpoints[0]), descending)
+            val last = indexSegment(type, indexQueryValue(type, endpoints[1]), descending)
             val (lower, upper) = if (descending) last to first else first to last
             require(Arrays.compareUnsigned(lower, upper) <= 0) { "Between endpoints must be in ascending value order" }
             return IndexScanRange(base + lower, prefixSuccessor(base + upper))
         }
-        val bound = base + indexSegment(type, rangeValue(type, value), descending)
+        val bound = base + indexSegment(type, indexQueryValue(type, value), descending)
         if (operator == "eq") {
             base = bound
             continue
@@ -56,7 +56,7 @@ internal fun immutableIndexRange(
     return IndexScanRange(base, prefixSuccessor(base))
 }
 
-private fun rangeValue(type: String, value: String): JsonNode {
+internal fun indexQueryValue(type: String, value: String): JsonNode {
     val factory = json.nodeFactory
     return when (type) {
         "string" -> factory.textNode(value)

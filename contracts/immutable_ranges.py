@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check typed range bounds and pagination on immutable-edge indexes."""
+"""Check typed range bounds, pagination, and deletion on immutable-edge indexes."""
 
 import argparse
 import sys
@@ -16,6 +16,8 @@ SCHEMAS = {
     "group_tag": (("group_key", "ASC"), ("tag", "ASC")),
     "group_tag_desc": (("group_key", "ASC"), ("tag", "DESC")),
 }
+DELETE_SCHEMAS = {"delete_asc": SCHEMAS["group_asc"], "delete_desc": SCHEMAS["group_desc"]}
+DELETE_ALIAS = "delete_alias"
 ROWS = (
     ("a_low", "a", -2, "a"),
     ("a_one", "a", 1, "aa"),
@@ -39,7 +41,7 @@ class ImmutableRangeContract(Contract):
             "POST", "/graph/v3/databases",
             body={"database": self.database, "comment": "Immutable index range contract"},
         )
-        for table, fields in SCHEMAS.items():
+        for table, fields in (SCHEMAS | DELETE_SCHEMAS).items():
             spec = self.table_request(name=table)
             spec["schema"]["properties"] = [
                 {"name": "group_key", "type": "string", "comment": "", "nullable": False},
@@ -50,22 +52,77 @@ class ImmutableRangeContract(Contract):
                 {"index": INDEX, "fields": [{"field": field, "order": order} for field, order in fields]}
             ]
             self.request("POST", self.tables, body=spec)
+            rows = [(1, *row) for row in ROWS]
+            if table in DELETE_SCHEMAS:
+                rows.append((2, "isolated", "a", 2, "separate partition"))
             mutations = [
                 {
                     "type": "INSERT",
                     "edge": {
-                        "source": 1, "target": target, "version": version,
+                        "source": source, "target": target, "version": version,
                         "properties": {"group_key": group, "rank": rank, "tag": tag},
                     },
                 }
-                for version, (target, group, rank, tag) in enumerate(ROWS, 1000)
+                for version, (source, target, group, rank, tag) in enumerate(rows, 1000)
             ]
             result = self.request("POST", f"{self.tables}/{table}/edges", body={"mutations": mutations})
             expect(
                 sorted((entry["target"], entry["status"]) for entry in result["results"]),
-                sorted((target, "CREATED") for target, *_ in ROWS),
+                sorted((target, "CREATED") for _, target, *_ in rows),
                 f"seeded immutable edges in {table}",
             )
+        self.seed_deletions()
+
+    def delete(self, table, query, *, deleted=0, status=200, index=INDEX):
+        response = self.request(
+            "DELETE", f"{self.tables}/{table}/edges/scan/{index}?{urlencode(query)}",
+            expected_status=status,
+        )
+        if status == 200:
+            expect(response, {"database": self.database, "table": table, "index": index, "deleted": deleted},
+                   f"{table} range-delete response")
+
+    def seed_deletions(self):
+        self.request(
+            "POST", f"/graph/v3/databases/{self.database}/aliases",
+            body={"alias": DELETE_ALIAS, "table": "delete_desc", "comment": "Immutable range delete alias"},
+        )
+        base = {"start": 1, "direction": "OUT", "limit": 1}
+        for missing in base:
+            self.delete("delete_asc", {key: value for key, value in base.items() if key != missing}, status=400)
+        for invalid in ("bad", 0, -1, 1001):
+            self.delete("delete_asc", {**base, "limit": invalid}, status=400)
+        self.delete("delete_asc", {**base, "direction": "out"}, status=400)
+        self.delete("delete_asc", base, index="not_an_index", status=400)
+        self.delete("missing", base, status=400)
+        if not self.reference:
+            self.delete("delete_asc", {**base, "ranges": ""}, status=400)
+
+        lte = "group_key:eq:a;rank:lte:2"
+        self.delete("delete_asc", {**base, "ranges": lte}, deleted=1)
+        self.scan("delete_asc", lte, ["a_low", "a_one", "a_tie_a", "a_tie_b"])
+        tied = "group_key:eq:a;rank:eq:2"
+        self.delete("delete_asc", {**base, "ranges": tied}, deleted=1)
+        self.scan("delete_asc", tied, ["a_tie_b"])
+        self.delete(DELETE_ALIAS, {**base, "ranges": lte, "offset": "ignored"}, deleted=1)
+        self.scan("delete_desc", tied, ["a_tie_b"])
+        self.scan("delete_desc", None, ["isolated"], start=2)
+        self.delete("delete_desc", {**base, "start": 2}, deleted=1)
+        self.delete("delete_desc", {**base, "start": 2, "limit": 1000})
+        self.delete("delete_asc", {**base, "start": "a_tie_b", "direction": "IN"})
+        self.delete("delete_asc", {**base, "ranges": "group_key:eq:a;rank:eq:999"})
+
+        self.request("PUT", f"{self.tables}/delete_asc", body={"active": False})
+        self.delete("delete_asc", base, status=400)
+        self.request("PUT", f"{self.tables}/delete_asc", body={"active": True})
+
+    def verify_deletions(self):
+        self.scan("delete_asc", "group_key:eq:a", ["a_low", "a_one", "a_tie_b", "a_high"])
+        self.scan("delete_asc", None, ["isolated"], start=2)
+        self.scan("delete_desc", "group_key:eq:a", ["a_high", "a_tie_b", "a_one", "a_low", "nullable"])
+        self.scan("delete_desc", None, [], start=2)
+        for table in DELETE_SCHEMAS:
+            self.scan(table, "group_key:eq:b;rank:eq:4", ["b_high"])
 
     def scan(self, table, ranges, expected=None, *, start=1, limit=20, offset=None, status=200, has_next=False):
         query = {"start": start, "direction": "OUT", "limit": limit}
@@ -178,6 +235,7 @@ class ImmutableRangeContract(Contract):
         self.verify_single()
         self.verify_composite()
         self.verify_cursor()
+        self.verify_deletions()
         if not self.reference:
             self.verify_bounded_cursor()
             self.verify_invalid()

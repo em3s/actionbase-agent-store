@@ -93,29 +93,20 @@ internal class ImmutableEdgeApi(
         return AppendBatch(rows, results)
     }
 
+    private data class IndexScanSelection(val prefix: ByteArray, val range: IndexScanRange)
+
     fun scan(database: String, table: String, index: String, params: Map<String, String>): Any {
-        val descriptor = catalog.activeTable(database, table)
-        val schema = descriptor.path("schema")
-        val indexMetadata = requireNotNull(schema.optionalArray("indexes").find { it.name("index") == index }) {
-            "Unknown index"
-        }
+        val selected = selectIndexRange(database, table, index, params, delete = false)
         require(params.keys.all { it in setOf("start", "direction", "limit", "offset", "ranges") }) { "Unsupported scan parameter" }
-        val direction = requireNotNull(params["direction"]) { "Direction is required" }
-        require(schema.text("direction") == direction) { "Invalid scan direction" }
         val limit = params["limit"]?.let { requireNotNull(it.toIntOrNull()) { "Invalid limit" } } ?: 10
         require(limit in 1..1000) { "Limit must be between 1 and 1000" }
-        val start = requireNotNull(params["start"]) { "Start is required" }
-        val type = schema.path(if (direction == "OUT") "source" else "target").scalarType()
-        val startValue = if (type == "string") json.nodeFactory.textNode(start) else json.readTree(start)
-        val prefix = indexPrefix(descriptor, index, direction, scalarKey(type, startValue))
         val after = params["offset"]?.let {
             Base64.getUrlDecoder().decode(it).also { decoded ->
+                val prefix = selected.prefix
                 require(decoded.size > prefix.size && decoded.copyOf(prefix.size).contentEquals(prefix)) { "Invalid offset" }
             }
         }
-        val range = params["ranges"]?.let { immutableIndexRange(prefix, indexMetadata, schema, it) }
-        val rows = if (range == null) storage.scan(prefix, after, limit + 1)
-        else storage.scanRange(range.start, range.stop, after, limit + 1)
+        val rows = storage.scanRange(selected.range.start, selected.range.stop, after, limit + 1)
         val page = rows.take(limit)
         val hasNext = rows.size > limit
         return mapOf(
@@ -128,6 +119,52 @@ internal class ImmutableEdgeApi(
         )
     }
 
+    fun scanDelete(database: String, table: String, index: String, params: Map<String, String>): Any {
+        val rawLimit = requireNotNull(params["limit"]) { "Limit is required" }.filterNot(Char::isWhitespace)
+        val limit = if (hexLimit.matchesAt(rawLimit, 0)) {
+            try {
+                Integer.decode(rawLimit)
+            } catch (_: NumberFormatException) {
+                throw IllegalArgumentException("Invalid limit")
+            }
+        } else {
+            requireNotNull(rawLimit.toIntOrNull()) { "Invalid limit" }
+        }
+        require(limit in 1..1000) { "Limit must be between 1 and 1000" }
+        val range = selectIndexRange(database, table, index, params, delete = true).range
+        val candidates = storage.scanRange(range.start, range.stop, null, limit)
+        val deleted = if (candidates.isEmpty()) 0 else storage.deleteMatching(candidates)
+        return mapOf("database" to database, "table" to table, "index" to index, "deleted" to deleted)
+    }
+
+    private fun selectIndexRange(
+        database: String,
+        table: String,
+        index: String,
+        params: Map<String, String>,
+        delete: Boolean,
+    ): IndexScanSelection {
+        val descriptor = catalog.activeTable(database, table)
+        val schema = descriptor.path("schema")
+        val indexMetadata = requireNotNull(schema.optionalArray("indexes").find { it.name("index") == index }) {
+            "Unknown index"
+        }
+        val direction = requireNotNull(params["direction"]) { "Direction is required" }
+        require(direction == "OUT" || direction == "IN") { "Invalid scan direction" }
+        if (!delete) require(schema.text("direction") == direction) { "Invalid scan direction" }
+        val start = requireNotNull(params["start"]) { "Start is required" }
+        val type = schema.path(if (direction == "OUT") "source" else "target").scalarType()
+        val startValue = if (delete) indexQueryValue(type, start) else if (type == "string") {
+            json.nodeFactory.textNode(start)
+        } else {
+            json.readTree(start)
+        }
+        val prefix = indexPrefix(descriptor, index, direction, scalarKey(type, startValue))
+        val range = params["ranges"]?.let { immutableIndexRange(prefix, indexMetadata, schema, it) }
+            ?: IndexScanRange(prefix, prefixSuccessor(prefix))
+        return IndexScanSelection(prefix, range)
+    }
+
     private fun indexPrefix(table: JsonNode, index: String, direction: String, start: ByteArray): ByteArray {
         val address = URI.create(table.text("storage"))
         return key(
@@ -137,6 +174,7 @@ internal class ImmutableEdgeApi(
     }
 
     private companion object {
+        val hexLimit = Regex("-?(?:0[xX]|#)")
         val eventId = Regex("[a-zA-Z0-9._:-]{1,128}")
         val eventFields = setOf("eventId", "database", "table", "mutations")
         val eventReader = json.reader()

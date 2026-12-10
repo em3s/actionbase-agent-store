@@ -86,6 +86,17 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
         }
     }
 
+    override fun deleteMatching(rows: List<StorageRow>): Int {
+        if (rows.isEmpty()) return 0
+        val arguments = buildList {
+            for ((key, value) in rows) {
+                add(key)
+                add(value)
+            }
+        }
+        return (redis.eval(DELETE_MATCHING, keys, arguments) as Long).toInt()
+    }
+
     override fun scanRange(
         startInclusive: ByteArray,
         stopExclusive: ByteArray?,
@@ -155,6 +166,17 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
                 redis.call('ZADD', KEYS[2], 0, ARGV[i])
             end
             return 1
+        """.trimIndent().toByteArray()
+
+        private val DELETE_MATCHING = """
+            local removed = 0
+            for i = 1, #ARGV, 2 do
+                if redis.call('HGET', KEYS[1], ARGV[i]) == ARGV[i + 1] then
+                    removed = removed + redis.call('HDEL', KEYS[1], ARGV[i])
+                    redis.call('ZREM', KEYS[2], ARGV[i])
+                end
+            end
+            return removed
         """.trimIndent().toByteArray()
 
         private val SCAN = """
@@ -241,6 +263,26 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
             for (row in rows) transaction.put(row.key, row.value).join()
             transaction.commit().join().use { it.awaitDurable().join() }
             true
+        }
+    }
+
+    override fun deleteMatching(rows: List<StorageRow>): Int = lifecycle.write {
+        checkOpen()
+        if (rows.isEmpty()) return@write 0
+        db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
+            var removed = 0
+            for ((key, value) in rows) {
+                if (transaction.get(key).join().contentEquals(value)) {
+                    transaction.delete(key).join()
+                    removed++
+                }
+            }
+            if (removed == 0) {
+                transaction.rollback().join()
+            } else {
+                transaction.commit().join().use { it.awaitDurable().join() }
+            }
+            removed
         }
     }
 

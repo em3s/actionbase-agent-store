@@ -199,6 +199,13 @@ selects one group and the inclusive integer interval. The contract covers
 ascending and descending indexes, integer and string boundaries, ties,
 nullable rows, and cursor pagination.
 
+The same fixture checks range DELETE on immutable indexed edges. DELETE requires
+`start`, `direction`, and a `limit` from 1 to 1,000. It removes rows in index
+order within the requested partition and range, returning the number removed.
+The limit can split an equal-value group. Rows replaced with different values
+after selection are skipped by the atomic delete, and the remaining rows are
+verified again after restart.
+
 The Agent Store returns HTTP 400 for malformed or unsupported ranges. It
 accepts an identical repeated predicate and rejects conflicting predicates
 on the same field. A cursor must match the scanned index and partition.

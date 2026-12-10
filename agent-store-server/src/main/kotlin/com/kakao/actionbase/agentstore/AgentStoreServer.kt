@@ -190,8 +190,9 @@ private fun route(
         catalog.activeTable(database, table)
         throw HttpFailure(400, "point get is not supported on immutable edge tables; use scan")
     }
-    if (path.size == 9 && path[7] == "scan" && method == "GET") {
-        return api.scan(database, table, path[8], exchange.queryParameters())
+    if (path.size == 9 && path[7] == "scan") {
+        if (method == "GET") return api.scan(database, table, path[8], exchange.queryParameters())
+        if (method == "DELETE") return api.scanDelete(database, table, path[8], exchange.scanDeleteParameters())
     }
     throw HttpFailure(404, "Unknown route")
 }
@@ -223,6 +224,20 @@ private fun HttpExchange.queryParts(): List<Pair<String, String?>> =
         }
         key to value
     }
+
+private fun HttpExchange.scanDeleteParameters(): Map<String, String> {
+    val arguments = queryParts().groupBy({ it.first }, { it.second })
+    fun values(name: String): List<String?> = arguments[name] ?: arguments["$name[]"].orEmpty()
+    return buildMap {
+        for (name in listOf("start", "ranges")) {
+            val parts = values(name)
+            val value = if (parts.size <= 1) parts.firstOrNull() else parts.joinToString(",") { it.orEmpty() }
+            value?.let { put(name, it) }
+        }
+        values("direction").firstOrNull()?.let { put("direction", it.trim { character -> character <= ' ' }) }
+        values("limit").firstOrNull()?.let { put("limit", it) }
+    }
+}
 
 private fun Map<String, List<String?>>.validateOptionalBoolean(name: String) {
     val values = this[name] ?: this["$name[]"] ?: return

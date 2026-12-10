@@ -18,6 +18,9 @@ interface AgentStoreStorage : AutoCloseable {
         rows: List<StorageRow>,
         delete: List<ByteArray> = emptyList(),
     ): Boolean
+    /** Removes candidates whose current bytes still match, returning the number actually removed. */
+    fun deleteMatching(rows: List<StorageRow>): Int
+
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> =
         scanRange(prefix, prefixSuccessor(prefix), after, limit)
 
@@ -71,6 +74,18 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
         if (!entries[guardKey].contentEquals(expected)) return false
         write(rows, delete)
         return true
+    }
+
+    @Synchronized
+    override fun deleteMatching(rows: List<StorageRow>): Int {
+        var removed = 0
+        for ((key, value) in rows) {
+            if (entries[key].contentEquals(value)) {
+                entries.remove(key)
+                removed++
+            }
+        }
+        return removed
     }
 
     @Synchronized
