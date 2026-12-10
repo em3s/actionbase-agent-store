@@ -2,6 +2,8 @@
 
 > **Status: experimental personal project**, developed separately from official Actionbase releases. The conversation path and immutable-edge tables are covered by contracts today. Full Actionbase v3 API parity is in progress.
 
+[Upstream discussion · kakao/actionbase#516](https://github.com/kakao/actionbase/issues/516)
+
 Agent services usually pair a cache with a durable database. Each team then rebuilds the same plumbing on top: event delivery, replay after failures, cache updates, and merging recent turns with long-term history.
 
 Actionbase Agent Store packages that plumbing behind one tested API, built on Actionbase v3. Conversation is the first workload. An agent appends a turn with one call. Kafka carries the event, Redis serves recent turns, and SlateDB keeps durable history. The agent loop and the chat UI read the same ordered, deduplicated turns.
@@ -106,7 +108,7 @@ Conversations are the first workload. The longer-term goal is one primary databa
 
 After nanobot, runtimes we intend to integrate with include [OpenClaw](https://github.com/openclaw/openclaw), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [NanoClaw](https://github.com/nanocoai/nanoclaw), [PicoClaw](https://github.com/sipeed/picoclaw), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-Mature, broadly useful changes will be contributed back to [upstream Actionbase](https://github.com/kakao/actionbase). Discussion of the direction happens in [kakao/actionbase#516](https://github.com/kakao/actionbase/issues/516).
+Mature, broadly useful changes will be contributed back to [upstream Actionbase](https://github.com/kakao/actionbase).
 
 ## How it is built
 
