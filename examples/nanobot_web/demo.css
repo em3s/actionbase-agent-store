@@ -24,13 +24,17 @@ h1 { margin: 0; font-family: Georgia, serif; font-weight: 500; font-size: clamp(
 .message-body { margin: 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 form { padding: 17px 20px 14px; background: #fafbf9; border-top: 1px solid #e3e9e3; }
 label { font-size: .84rem; font-weight: 700; display: block; margin-bottom: 8px; }
+.composer-header, .runtime-control { display: flex; align-items: center; gap: 8px; }
+.composer-header { justify-content: space-between; margin-bottom: 8px; }
+.composer-header label { margin-bottom: 0; }
+select { border: 1px solid #aabbb3; border-radius: 8px; color: inherit; background: white; font: inherit; padding: 5px 8px; }
 .composer-row { display: flex; align-items: stretch; gap: 10px; }
 textarea { resize: vertical; min-height: 56px; width: 100%; border: 1px solid #aabbb3; border-radius: 9px; padding: 10px 12px; color: inherit; font: inherit; background: white; }
 button { white-space: nowrap; border-radius: 9px; border: 1px solid #235649; padding: 0 17px; background: #235649; color: white; font: inherit; font-weight: 650; font-size: .85rem; cursor: pointer; }
 button.secondary { min-height: 42px; background: transparent; color: #235649; padding: 0 12px; }
 button:hover:not(:disabled) { filter: brightness(.9); }
 button:disabled { opacity: .55; cursor: default; }
-button:focus-visible, textarea:focus-visible { outline: 3px solid #237864; outline-offset: 2px; }
+button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid #237864; outline-offset: 2px; }
 #status { min-height: 1.2em; margin: 9px 0 0; color: #52635c; font-size: .82rem; }
 #status.error { color: #a42c33; }
 @media (max-width: 550px) {

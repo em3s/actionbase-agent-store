@@ -3,12 +3,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["playwright==1.65.2"]
 # ///
-"""Check the real nanobot browser demo against external-worker Agent Store."""
+"""Check an agent runtime in the browser against external-worker Agent Store."""
 
 import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -30,42 +31,58 @@ THIRD = (
     "Can you recall my last question?",
     "You said: Can you recall my last question?\n\nPrevious message: What did I say?",
 )
+RUNTIME_LABELS = {
+    "nanobot": "Nanobot",
+    "openclaw": "OpenClaw",
+    "zeroclaw": "ZeroClaw",
+    "picoclaw": "PicoClaw",
+    "hermes": "Hermes Agent",
+    "nanoclaw": "NanoClaw",
+}
 
 
 class NanobotBrowserContract(ExternalWorkerContract):
-    def __init__(self, server, kafka_bin, bootstrap, store_port, demo_port, browser_channel, logs):
+    def __init__(self, server, kafka_bin, bootstrap, store_port, demo_port, browser_channel,
+                 runtime, runtime_paths, logs):
         super().__init__(server, kafka_bin, bootstrap, store_port, logs)
         self.demo_port = demo_port
         self.demo_url = f"http://127.0.0.1:{demo_port}"
         self.member = int(self.run_id, 16) + 1
         self.browser_channel = browser_channel
+        self.runtime = runtime
+        self.runtime_paths = runtime_paths
 
     @contextmanager
     def demo(self, through_turn):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", self.demo_port))
-        path = self.logs / f"nanobot-through-{through_turn}.log"
+        path = self.logs / f"{self.runtime}-through-{through_turn}.log"
+        runtime_args = [
+            argument
+            for name, executable in self.runtime_paths.items()
+            for argument in ("--runtime", f"{name}={executable}")
+        ]
         with path.open("wb") as log:
             process = subprocess.Popen(
                 [
                     "uv", "run", "examples/nanobot_web.py", "--base-url", self.base_url,
                     "--port", str(self.demo_port), "--member-id", str(self.member),
-                    "--through-turn", str(through_turn),
+                    "--through-turn", str(through_turn), *runtime_args,
                 ],
                 cwd=REPO, stdout=log, stderr=log, start_new_session=True,
             )
             try:
                 def ready():
                     if process.poll() is not None:
-                        raise AssertionError(f"nanobot demo exited before startup; see {path}")
+                        raise AssertionError(f"web demo exited before startup; see {path}")
                     try:
                         with urlopen(self.demo_url, timeout=2) as response:
                             return response.status == 200
                     except (URLError, TimeoutError):
                         return False
 
-                eventually("nanobot web demo readiness", ready)
+                eventually("agent web demo readiness", ready)
                 yield
             finally:
                 try:
@@ -88,25 +105,27 @@ class NanobotBrowserContract(ExternalWorkerContract):
         expect(self.end_offset(), offset, "worker does not re-publish chat turns")
 
     def transcript(self, page, messages):
-        browser_expect(page.locator("#member")).to_have_text(f"Member {self.member}", timeout=20_000)
+        browser_expect(page.locator("#member")).to_have_text(f"Member {self.member}", timeout=45_000)
         if messages:
-            browser_expect(page.locator(".message-body")).to_have_text(list(messages), timeout=20_000)
+            browser_expect(page.locator(".message-body")).to_have_text(list(messages), timeout=45_000)
         else:
             browser_expect(page.locator(".message-body")).to_have_count(0)
 
     def submit(self, page, pair, previous=()):
+        page.locator("#runtime").select_option(self.runtime)
         page.locator("#message").fill(pair[0])
         page.locator("#send").click()
         self.transcript(page, (*previous, *pair))
+        browser_expect(page.locator(".message-author").last).to_have_text(RUNTIME_LABELS[self.runtime])
 
     def run(self):
         self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
-        with self.worker(self.token, "nanobot", batch_size=16) as (worker, _):
+        with self.worker(self.token, self.runtime, batch_size=16) as (worker, _):
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(channel=self.browser_channel)
                 try:
                     page = browser.new_page()
-                    page.set_default_timeout(20_000)
+                    page.set_default_timeout(45_000)
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -138,7 +157,8 @@ class NanobotBrowserContract(ExternalWorkerContract):
                     browser.close()
 
         print(
-            f"Nanobot browser contract passed for {self.topic}: two turns after Redis removal and restart, "
+            f"{RUNTIME_LABELS[self.runtime]} browser contract passed for {self.topic}: "
+            "two turns after Redis removal and restart, "
             "then a third context-aware reply"
         )
 
@@ -150,6 +170,9 @@ def main():
     parser.add_argument("--store-port", type=int, default=18910)
     parser.add_argument("--demo-port", type=int, default=18911)
     parser.add_argument("--browser-channel", help="Optional installed Chromium channel, such as chrome")
+    parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
+                        help="Add a real runtime to the browser test. Repeat to test multiple runtimes.")
+    parser.add_argument("--only", choices=tuple(RUNTIME_LABELS), help="Test only this configured runtime.")
     parser.add_argument(
         "--server", type=Path,
         default=REPO / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
@@ -162,17 +185,31 @@ def main():
     for setting in ("ACTIONBASE_AGENT_STORE_SLATE_URL", "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI"):
         if not os.getenv(setting):
             parser.error(f"set {setting} to the associated test service")
-    logs = Path(tempfile.mkdtemp(prefix="agent-store-nanobot-browser-contract-"))
-    contract = NanobotBrowserContract(
-        args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap,
-        args.store_port, args.demo_port, args.browser_channel, logs,
-    )
-    try:
-        contract.run()
-    except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
-        print(f"Nanobot browser contract failed: {error}\nTopic: {contract.topic}\nLogs: {logs}", file=sys.stderr)
-        return 1
-    print(f"Logs: {logs}")
+    runtime_paths = {}
+    for item in args.runtime:
+        name, separator, executable = item.partition("=")
+        if not separator or name == "nanobot" or name not in RUNTIME_LABELS or name in runtime_paths:
+            parser.error(f"invalid external runtime mapping: {item}")
+        command = shutil.which(os.path.expanduser(executable))
+        if command is None:
+            parser.error(f"runtime launcher is not executable: {executable}")
+        runtime_paths[name] = Path(command).absolute()
+    if args.only and args.only != "nanobot" and args.only not in runtime_paths:
+        parser.error(f"configure {args.only} with --runtime before selecting it")
+    targets = [args.only] if args.only else ["nanobot", *runtime_paths]
+    for target in targets:
+        logs = Path(tempfile.mkdtemp(prefix=f"agent-store-{target}-browser-contract-"))
+        contract = NanobotBrowserContract(
+            args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap,
+            args.store_port, args.demo_port, args.browser_channel, target, runtime_paths, logs,
+        )
+        try:
+            contract.run()
+        except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
+            print(f"{RUNTIME_LABELS[target]} browser contract failed: {error}\n"
+                  f"Topic: {contract.topic}\nLogs: {logs}", file=sys.stderr)
+            return 1
+        print(f"Logs: {logs}")
     return 0
 
 

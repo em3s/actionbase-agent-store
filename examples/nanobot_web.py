@@ -3,14 +3,17 @@
 # requires-python = ">=3.11"
 # dependencies = ["nanobot-ai==0.5.0"]
 # ///
-"""Run a localhost chat demo using nanobot and a live Actionbase Agent Store."""
+"""Run a localhost chat demo using configured agent runtimes and Agent Store."""
 
 import argparse
 import asyncio
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 from pathlib import Path
+from shutil import which
+from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 from threading import Lock
 from urllib.error import URLError
@@ -37,6 +40,14 @@ WINDOW_SIZE = 20
 MAX_MESSAGE = 2000
 MAX_REQUEST = 16_384
 SESSION_KEY = "web:demo"
+RUNTIME_NAMES = {
+    "nanobot": "nanobot",
+    "openclaw": "OpenClaw",
+    "zeroclaw": "ZeroClaw",
+    "picoclaw": "PicoClaw",
+    "hermes": "Hermes Agent",
+    "nanoclaw": "NanoClaw",
+}
 
 
 class WebDemoModel(DemoModel):
@@ -108,12 +119,13 @@ class RequestError(Exception):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, through_turn):
+    def __init__(self, base_url, member_id, through_turn, external_runtimes=None):
         self.turns_url = f"{base_url.rstrip('/')}/agent-store/v1/conversations/{member_id}/turns"
         self.member_id = member_id
         self.through_turn = through_turn
         self.pending = None
         self.lock = Lock()
+        self.external_runtimes = external_runtimes or {}
 
     def read_window(self):
         if self.through_turn == 0:
@@ -127,29 +139,45 @@ class Conversation:
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
                 "turns": self.read_window(),
+                "runtimes": [
+                    {"id": name, "label": label,
+                     "enabled": name == "nanobot" or name in self.external_runtimes}
+                    for name, label in RUNTIME_NAMES.items()
+                ],
             }
 
-    def append(self, message, through_turn):
+    def append(self, message, through_turn, runtime="nanobot"):
         with self.lock:
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
+            if runtime != "nanobot" and runtime not in self.external_runtimes:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
             if self.pending:
-                if message != self.pending[0]:
-                    raise RequestError(HTTPStatus.CONFLICT, "Retry your previous message first.")
+                if (message, runtime) != self.pending[:2]:
+                    raise RequestError(HTTPStatus.CONFLICT, "Retry the previous message with the same runtime.")
             else:
-                event_id, payload = asyncio.run(run_nanobot(message, self.read_window()))
-                self.pending = (message, {
+                history = self.read_window()
+                if runtime == "nanobot":
+                    event_id, payload = asyncio.run(run_nanobot(message, history))
+                else:
+                    run_turn, executable = self.external_runtimes[runtime]
+                    try:
+                        event_id, payload = run_turn(message, history, executable)
+                    except (OSError, RuntimeError, SubprocessError, ValueError) as error:
+                        label = RUNTIME_NAMES[runtime]
+                        raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
+                self.pending = (message, runtime, {
                     "eventId": event_id,
                     "turnNumber": self.through_turn + 1,
-                    "payload": payload,
+                    "payload": {**payload, "runtime": runtime},
                 })
-            event = self.pending[1]
+            event = self.pending[2]
             status, ack = request(self.turns_url, body=event)
             if status != 202 or ack.get("eventId") != event["eventId"]:
                 raise RuntimeError("Agent Store returned an unexpected acknowledgment")
             self.through_turn = event["turnNumber"]
             self.pending = None
-            return {"throughTurn": self.through_turn}
+            return {"throughTurn": self.through_turn, "runtime": runtime}
 
 
 def create_handler(conversation):
@@ -210,18 +238,41 @@ def create_handler(conversation):
                         raise ValueError("invalid request")
                     message = payload.get("message")
                     through_turn = payload.get("throughTurn")
+                    runtime = payload.get("runtime", "nanobot")
                     if not isinstance(message, str) or not 1 <= len(message.strip()) <= MAX_MESSAGE:
                         raise ValueError("invalid message")
                     if type(through_turn) is not int or through_turn < 0:
                         raise ValueError("invalid turn number")
                 except (ValueError, UnicodeError):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a message of 1–2,000 characters.") from None
+                if not isinstance(runtime, str) or runtime not in RUNTIME_NAMES:
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
                 if message.lstrip().startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
-                self.json_reply(HTTPStatus.ACCEPTED, conversation.append(message.strip(), through_turn))
+                self.json_reply(HTTPStatus.ACCEPTED, conversation.append(message.strip(), through_turn, runtime))
             self.guard(post)
 
     return Handler
+
+
+def configure_runtimes(parser, settings):
+    runtimes = {}
+    for setting in settings:
+        name, separator, command = setting.partition("=")
+        if not separator or name == "nanobot" or name not in RUNTIME_NAMES or name in runtimes:
+            parser.error("use --runtime NAME=EXECUTABLE once per external runtime")
+        executable = which(str(Path(command).expanduser())) if command else None
+        if not executable:
+            parser.error(f"{name} requires an executable file")
+        try:
+            adapter = import_module(f"claw_adapters.{name}")
+        except ImportError:
+            parser.error(f"could not load the {name} adapter")
+        run_turn = getattr(adapter, "run_turn", None)
+        if not callable(run_turn):
+            parser.error(f"the {name} adapter has no run_turn entry point")
+        runtimes[name] = (run_turn, str(Path(executable).absolute()))
+    return runtimes
 
 
 def main():
@@ -231,13 +282,16 @@ def main():
     parser.add_argument("--member-id", type=int, default=(uuid4().int % (2**63 - 1)) + 1)
     parser.add_argument("--through-turn", type=int, default=0,
                         help="Last accepted turn when reopening an existing member")
+    parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
+                        help="Enable an external runtime. Repeat for each executable.")
     args = parser.parse_args()
     if not 1 <= args.member_id < 2**63 or not 0 <= args.through_turn < 2**63:
         parser.error("member ID and through-turn must be within the signed 64-bit range")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     logger.disable("nanobot")
-    conversation = Conversation(args.base_url, args.member_id, args.through_turn)
+    conversation = Conversation(args.base_url, args.member_id, args.through_turn,
+                                configure_runtimes(parser, args.runtime))
     with ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(conversation)) as server:
         print(f"Open http://127.0.0.1:{server.server_port} (member {args.member_id})", flush=True)
         try:

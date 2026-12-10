@@ -91,6 +91,7 @@ uv run examples/nanobot_web.py --base-url http://127.0.0.1:8080 --port 8090
 Open `http://127.0.0.1:8090`, send a message, and then ask what you said. The
 demo model recalls the previous message from the context loaded from Agent
 Store. **Reload history** reads the same turn window a chat UI would use.
+To select another runtime, follow the [runtime setup](examples/README.md).
 
 ## What is covered
 
@@ -98,7 +99,7 @@ Store. **Reload history** reads the same turn window a chat UI would use.
 - Alias metadata and resolution
 - Indexed immutable-edge writes, scans, and range operations
 - Conversation writes and reads across Kafka, Redis, and SlateDB
-- A runnable nanobot integration example and local chat demo
+- A runnable nanobot example and a shared chat demo for multiple runtimes
 
 Graph contracts run against both Redis and SlateDB on MinIO. The conversation contracts exercise Kafka, Redis, and SlateDB together. Persistence checks restart the server.
 
@@ -110,8 +111,6 @@ Write capacity must scale horizontally while preserving turn order within
 each conversation.
 
 Conversations are the first workload. The longer-term goal is one primary database API for an entire agent service, with no separate MySQL or PostgreSQL application database. That includes indexing, querying, durable updates, and recovery for conversations and the service's other data.
-
-After nanobot, runtimes we intend to integrate with include [OpenClaw](https://github.com/openclaw/openclaw), [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw), [NanoClaw](https://github.com/nanocoai/nanoclaw), [PicoClaw](https://github.com/sipeed/picoclaw), and [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 Mature, broadly useful changes will be contributed back to [upstream Actionbase](https://github.com/kakao/actionbase).
 

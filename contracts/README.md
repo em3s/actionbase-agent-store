@@ -291,9 +291,9 @@ that is still readable after restart.
 python3 -B contracts/external_worker_batch.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
 
-## Optional nanobot browser contract
+## Optional browser contract
 
-The browser contract runs the [nanobot web demo](../examples/nanobot_web.py)
+The browser contract runs the [agent chat demo](../examples/README.md)
 against the real external Kafka worker, Redis, and SlateDB. Build the Agent
 Store distribution and configure the same test services as the
 [external worker contract](#external-kafka-worker). Set `JAVA_HOME` to JDK 25,
@@ -310,9 +310,12 @@ Use `--browser-channel chrome` to run with an installed Google Chrome.
 The contract uses loopback ports 18910 and 18911 by default. Set
 `--store-port` and `--demo-port` if those ports are occupied.
 
+By default the contract runs nanobot. Add the [installed runtimes](../examples/README.md#runtime-setup)
+with repeatable `--runtime NAME=EXECUTABLE` flags. Use `--only NAME` to
+select one runtime. Each runtime gets a separate Kafka topic and conversation.
+
 The browser sends two messages and waits for the external worker to commit
-both turns. The fixture removes only its own Redis stream, restarts Agent Store
-and the demo, and checks that the browser restores both turns from SlateDB with
-the cache still empty. A third message must receive a context-aware reply based
-on the restored transcript. The model is a local stub. The browser dependency
-is used only by this explicit command.
+both turns. The fixture removes its Redis stream, restarts Agent Store and
+the demo, and verifies both turns with the cache still empty. A third
+message must receive a reply based on the restored transcript. The model is
+a local stub. The browser dependency is used only by this explicit command.
