@@ -24,20 +24,19 @@ flowchart TB
     Runtimes["Example runtimes<br/>OpenClaw · nanobot · ZeroClaw<br/>NanoClaw · PicoClaw · Hermes Agent"]
     Chat["Chat UI"]
     subgraph Loop["Agent conversation loop"]
-        Read["Actionbase · Read context<br/>Merge turns and deduplicate by event ID"]
-        Act["Run the model and tools"]
-        Write["Actionbase · Save the turn"]
-        Read --> Act --> Write
-        Write -->|Next turn| Read
+        Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
+        Model["Run model"]
+        Tools["Run tools"]
+        Store -->|Read context| Model
+        Model --> Tools
+        Tools -->|Save turn| Store
     end
-    Runtimes --> Loop
-    Chat -->|Same read API · Browse older turns| Read
-    Read -->|Parallel read| Redis[("Hot tier · Redis<br/>Recent-turn cache")]
-    Read -->|Parallel read| Slate[("Durable tier · SlateDB<br/>Conversation history")]
-    Write -->|Publish and wait for acknowledgement| Kafka[("Kafka")]
-    Write -->|Cache after Kafka acknowledges| Redis
-    Kafka -->|Relay persists before committing offset| Slate
-    Slate --> Objects[("Object storage")]
+    Runtimes --> Model
+    Chat -->|Read history| Store
+    Store --> Redis[("Hot tier · Redis<br/>Recent-turn cache")]
+    Store --> Slate[("Durable tier · SlateDB<br/>History on object storage")]
+    Store -->|Publish turn| Kafka[("Kafka")]
+    Kafka -->|Relay| Slate
 ```
 
 - **Hot tier.** The agent loop is expected to find recent context in Redis.
