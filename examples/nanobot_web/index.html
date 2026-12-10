@@ -58,34 +58,39 @@
           <h2 id="trace-title">Trace inspector</h2>
           <span id="trace-status" class="trace-status">Connecting…</span>
         </div>
-        <div class="trace-tabs" role="tablist" aria-label="Trace view">
-          <button type="button" id="timeline-tab" role="tab" aria-selected="true" aria-controls="trace-view" data-view="timeline">Timeline</button>
-          <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
+        <div id="trace-turn-tabs" class="trace-turn-tabs" role="tablist" aria-label="Traced turns">
+          <button type="button" id="trace-history-tab" role="tab" aria-selected="true" aria-controls="trace-turn-view" data-turn="">History</button>
         </div>
-        <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
-          <div class="trace-columns" aria-hidden="true">
-            <span>Component / Event</span>
-            <span id="trace-time-label">Elapsed</span>
+        <div id="trace-turn-view" role="tabpanel" aria-labelledby="trace-history-tab">
+          <div class="trace-tabs" role="tablist" aria-label="Trace view">
+            <button type="button" id="timeline-tab" role="tab" aria-selected="true" aria-controls="trace-view" data-view="timeline">Timeline</button>
+            <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
           </div>
-          <div id="trace-events" class="trace-events" hidden>
-            <section class="trace-lane request-lane" aria-labelledby="request-lane-title">
-              <h3 id="request-lane-title">Request path</h3>
-              <ol id="request-events"></ol>
-              <p class="trace-lane-empty" hidden>No request events yet.</p>
-            </section>
-            <section class="trace-lane pipeline-lane" aria-labelledby="pipeline-lane-title">
-              <h3 id="pipeline-lane-title">Data pipeline</h3>
-              <ol id="pipeline-events"></ol>
-              <p class="trace-lane-empty" hidden>No pipeline events yet.</p>
-            </section>
+          <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
+            <div class="trace-columns" aria-hidden="true">
+              <span>Component / Event</span>
+              <span id="trace-time-label">Elapsed</span>
+            </div>
+            <div id="trace-events" class="trace-events" hidden>
+              <section class="trace-lane request-lane" aria-labelledby="request-lane-title">
+                <h3 id="request-lane-title">Request path</h3>
+                <ol id="request-events"></ol>
+                <p class="trace-lane-empty" hidden>No request events yet.</p>
+              </section>
+              <section class="trace-lane pipeline-lane" aria-labelledby="pipeline-lane-title">
+                <h3 id="pipeline-lane-title">Data pipeline</h3>
+                <ol id="pipeline-events"></ol>
+                <p class="trace-lane-empty" hidden>No pipeline events yet.</p>
+              </section>
+            </div>
+            <p id="trace-empty" class="trace-empty" role="status">Loading events…</p>
           </div>
-          <p id="trace-empty" class="trace-empty" role="status">Loading events…</p>
+          <section class="trace-detail" aria-labelledby="trace-detail-label">
+            <h3 id="trace-detail-label">Event details</h3>
+            <p id="trace-detail-empty">Select an event to inspect its payload.</p>
+            <pre id="trace-detail" tabindex="0" hidden></pre>
+          </section>
         </div>
-        <section class="trace-detail" aria-labelledby="trace-detail-label">
-          <h3 id="trace-detail-label">Event details</h3>
-          <p id="trace-detail-empty">Select an event to inspect its payload.</p>
-          <pre id="trace-detail" tabindex="0" hidden></pre>
-        </section>
       </aside>
     </div>
   </main>

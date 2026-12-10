@@ -69,6 +69,8 @@ umask. Embedded workers use the server's setting.
 
 **Timeline** shows elapsed time. **Logs** shows wall-clock timestamps.
 Both views separate the request path from the data pipeline.
+The inspector keeps tabs for the last 100 turns. **History** shows
+standalone reads such as **Reload history**.
 Select a row to inspect the payload or details observed at that step.
 The demo records model requests and replies, the Actionbase HTTP request,
 and the returned turn window. Server and worker records add Kafka

@@ -33,6 +33,8 @@ let openAIDefaults;
 let openAISettings;
 
 const traceStatus = document.querySelector("#trace-status");
+const traceTurnTabs = document.querySelector("#trace-turn-tabs");
+const traceTurnView = document.querySelector("#trace-turn-view");
 const traceTabs = [...document.querySelectorAll(".trace-tabs [role=tab]")];
 const traceView = document.querySelector("#trace-view");
 const traceTimeLabel = document.querySelector("#trace-time-label");
@@ -44,6 +46,14 @@ const traceDetail = document.querySelector("#trace-detail");
 const traceDetailEmpty = document.querySelector("#trace-detail-empty");
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
+const traceTurnLimit = 100;
+let tracedTurnNumbers = [];
+let scopedTraceEvents = [];
+let loadedTraceScope;
+let activeTraceTurn;
+let displayedTraceTurn;
+let expectedTraceTurn;
+let traceTabSnapshot;
 let traceEvents = [];
 let traceSnapshot;
 let traceMode = "timeline";
@@ -242,6 +252,10 @@ form.addEventListener("submit", async (event) => {
     }
   }
   setBusy(true);
+  expectedTraceTurn = throughTurn + 1;
+  activeTraceTurn = expectedTraceTurn;
+  renderTraceTurn();
+  refreshTrace();
   setStatus(`Running ${runtimeLabels.get(runtime.value)}…`);
   let accepted = false;
   try {
@@ -255,6 +269,10 @@ form.addEventListener("submit", async (event) => {
     message.value = "";
     await refresh();
   } catch (error) {
+    if (!accepted) {
+      expectedTraceTurn = undefined;
+      renderTraceTurn();
+    }
     setStatus(accepted ? "Turn accepted. Reload history to see it." : error.message, true);
   } finally {
     setBusy(false);
@@ -308,7 +326,7 @@ function traceOutcome({component, action, detail}) {
   return undefined;
 }
 
-function renderTraceLane(list, events) {
+function renderTraceLane(list, events, resetScroll) {
   const scrollTop = list.scrollTop;
   const lastRowVisible = list.scrollHeight - scrollTop - list.clientHeight < 24;
   const first = traceEvents[0]?.at ?? 0;
@@ -364,11 +382,11 @@ function renderTraceLane(list, events) {
   }
   list.replaceChildren(rows);
   list.nextElementSibling.hidden = events.length > 0;
-  list.scrollTop = lastRowVisible ? list.scrollHeight : scrollTop;
+  list.scrollTop = resetScroll || lastRowVisible ? list.scrollHeight : scrollTop;
   if (activeRow) (focusRow ?? traceTabs.find((tab) => tab.dataset.view === traceMode)).focus({preventScroll: true});
 }
 
-function renderTrace() {
+function renderTrace(resetScroll = false) {
   const requests = [];
   const pipeline = [];
   for (const event of traceEvents) {
@@ -376,8 +394,77 @@ function renderTrace() {
   }
   traceList.hidden = traceEvents.length === 0;
   traceEmpty.hidden = !traceList.hidden;
-  renderTraceLane(requestEvents, requests);
-  renderTraceLane(pipelineEvents, pipeline);
+  renderTraceLane(requestEvents, requests, resetScroll);
+  renderTraceLane(pipelineEvents, pipeline, resetScroll);
+}
+
+function renderTraceTurnTabs(turnNumbers) {
+  const snapshot = `${activeTraceTurn}/${turnNumbers.join(",")}`;
+  if (snapshot === traceTabSnapshot) return;
+  traceTabSnapshot = snapshot;
+  const focused = traceTurnTabs.contains(document.activeElement);
+  const fragment = document.createDocumentFragment();
+  let selectedTab;
+  for (const turn of [null, ...turnNumbers]) {
+    const selected = turn === activeTraceTurn;
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.id = turn === null ? "trace-history-tab" : `trace-turn-${turn}-tab`;
+    tab.textContent = turn === null ? "History" : `Turn ${turn}`;
+    tab.dataset.turn = turn ?? "";
+    tab.tabIndex = selected ? 0 : -1;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(selected));
+    tab.setAttribute("aria-controls", "trace-turn-view");
+    fragment.append(tab);
+    if (selected) selectedTab = tab;
+  }
+  traceTurnTabs.replaceChildren(fragment);
+  traceTurnView.setAttribute("aria-labelledby", selectedTab.id);
+  if (focused) selectedTab.focus({preventScroll: true});
+  const tabBounds = selectedTab.getBoundingClientRect();
+  const listBounds = traceTurnTabs.getBoundingClientRect();
+  if (tabBounds.left < listBounds.left) traceTurnTabs.scrollLeft += tabBounds.left - listBounds.left;
+  else if (tabBounds.right > listBounds.right) traceTurnTabs.scrollLeft += tabBounds.right - listBounds.right;
+}
+
+function renderTraceTurn() {
+  const turnNumbers = (expectedTraceTurn !== undefined && !tracedTurnNumbers.includes(expectedTraceTurn)
+    ? [...tracedTurnNumbers, expectedTraceTurn].sort((left, right) => left - right)
+    : tracedTurnNumbers).slice(-traceTurnLimit);
+  if (activeTraceTurn !== null && !turnNumbers.includes(activeTraceTurn)) {
+    activeTraceTurn = turnNumbers.at(-1) ?? null;
+  }
+  renderTraceTurnTabs(turnNumbers);
+  const scope = traceScope();
+  const loading = loadedTraceScope !== scope;
+  const events = loading ? [] : scopedTraceEvents;
+  const changedTurn = displayedTraceTurn !== activeTraceTurn;
+  const snapshot = JSON.stringify(events);
+  if (!traceStatus.classList.contains("error")) {
+    traceStatus.textContent = loading ? "Loading…" : `${events.length} ${events.length === 1 ? "event" : "events"} · Recording`;
+    traceEmpty.textContent = loading ? "Loading events…" : activeTraceTurn === null
+      ? "No history events recorded yet." : "No events recorded for this turn yet.";
+  }
+  if (!changedTurn && snapshot === traceSnapshot) return;
+  displayedTraceTurn = activeTraceTurn;
+  traceSnapshot = snapshot;
+  traceEvents = events.toSorted((left, right) => left.at - right.at);
+  if (changedTurn) {
+    selectedTrace = undefined;
+    renderTraceDetail();
+  } else if (selectedTrace) {
+    const selected = JSON.stringify(selectedTrace);
+    selectedTrace = traceEvents.find((event) => JSON.stringify(event) === selected);
+    renderTraceDetail();
+  }
+  renderTrace(changedTurn);
+}
+
+function selectTraceTurn(turn) {
+  activeTraceTurn = turn;
+  renderTraceTurn();
+  refreshTrace();
 }
 
 function selectTraceTab(tab) {
@@ -391,37 +478,61 @@ function selectTraceTab(tab) {
   renderTrace();
 }
 
+function traceScope() {
+  return activeTraceTurn === undefined ? "latest" : activeTraceTurn === null ? "history" : String(activeTraceTurn);
+}
+
 function refreshTrace() {
-  if (traceRequest) return traceRequest;
-  traceRequest = call("/api/trace", {cache: "no-store", signal: AbortSignal.timeout(5000)})
-    .then(({events}) => {
-      const snapshot = JSON.stringify(events);
-      traceStatus.textContent = `${events.length} ${events.length === 1 ? "event" : "events"} · Recording`;
+  const scope = traceScope();
+  if (traceRequest?.scope === scope) return traceRequest.promise;
+  traceRequest?.controller.abort();
+  const controller = new AbortController();
+  const request = {scope, controller};
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  traceRequest = request;
+  request.promise = call(`/api/trace?turn=${scope}`, {cache: "no-store", signal})
+    .then(({events, turns}) => {
+      if (traceRequest !== request) return;
+      tracedTurnNumbers = turns.map(({turnNumber}) => turnNumber).sort((left, right) => left - right);
+      if (tracedTurnNumbers.includes(expectedTraceTurn)) expectedTraceTurn = undefined;
+      const turn = scope === "latest" ? tracedTurnNumbers.at(-1) : Number(scope);
+      loadedTraceScope = scope === "latest" && turn !== undefined ? String(turn) : scope;
+      scopedTraceEvents = scope === "history" ? events : turns.find(({turnNumber}) => turnNumber === turn)?.events ?? [];
       traceStatus.classList.remove("error");
-      traceEmpty.textContent = "No events recorded yet.";
-      if (snapshot === traceSnapshot) return;
-      traceSnapshot = snapshot;
-      traceEvents = events.sort((left, right) => left.at - right.at);
-      if (selectedTrace) {
-        const selected = JSON.stringify(selectedTrace);
-        selectedTrace = traceEvents.find((event) => JSON.stringify(event) === selected);
-        renderTraceDetail();
-      }
-      renderTrace();
+      renderTraceTurn();
     })
     .catch(() => {
+      if (traceRequest !== request) return;
       traceStatus.textContent = "Connection lost · Retrying";
       traceStatus.classList.add("error");
       traceEmpty.textContent = "Waiting for the trace endpoint…";
     })
-    .finally(() => { traceRequest = null; });
-  return traceRequest;
+    .finally(() => {
+      if (traceRequest === request) traceRequest = null;
+    });
+  return request.promise;
 }
 
 async function pollTrace() {
   await refreshTrace();
   setTimeout(pollTrace, busy ? 200 : 1000);
 }
+
+traceTurnTabs.addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-turn]");
+  if (tab) selectTraceTurn(tab.dataset.turn ? Number(tab.dataset.turn) : null);
+});
+traceTurnTabs.addEventListener("keydown", (event) => {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  const tabs = [...traceTurnTabs.children];
+  const index = tabs.indexOf(event.target);
+  if (index < 0) return;
+  event.preventDefault();
+  const direction = event.key === "ArrowLeft" ? -1 : 1;
+  const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs.at(-1)
+    : tabs[(index + direction + tabs.length) % tabs.length];
+  selectTraceTurn(next.dataset.turn ? Number(next.dataset.turn) : null);
+});
 
 for (const [index, tab] of traceTabs.entries()) {
   tab.addEventListener("click", () => selectTraceTab(tab));
@@ -434,7 +545,11 @@ for (const [index, tab] of traceTabs.entries()) {
     next.focus();
   });
 }
-reload.addEventListener("click", load);
+reload.addEventListener("click", async () => {
+  selectTraceTurn(null);
+  await load();
+  refreshTrace();
+});
 runtime.addEventListener("change", updateRuntime);
 provider.addEventListener("change", () => {
   selectedProvider = provider.value;

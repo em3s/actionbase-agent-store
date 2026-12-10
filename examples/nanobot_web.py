@@ -157,12 +157,15 @@ class Conversation:
         self.provider = provider
         self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
-    def read_window(self):
+    def read_window(self, turn_number=None):
         if self.through_turn == 0:
             return []
-        path = f"/agent-store/v1/conversations/{self.member_id}/turns?limit={WINDOW_SIZE}&throughTurn={self.through_turn}"
-        with self.trace.step("Demo → Actionbase", "GET turn window", method="GET", path=path) as observed:
-            status, body = request(f"{self.turns_url}?limit={WINDOW_SIZE}&throughTurn={self.through_turn}")
+        query = f"limit={WINDOW_SIZE}&throughTurn={self.through_turn}"
+        path = f"/agent-store/v1/conversations/{self.member_id}/turns?{query}"
+        headers = {"X-Actionbase-Trace-Turn": str(turn_number)} if turn_number is not None else None
+        with self.trace.step("Demo → Actionbase", "GET turn window", method="GET", path=path,
+                             turnNumber=turn_number) as observed:
+            status, body = request(f"{self.turns_url}?{query}", headers=headers)
             observed.update(status=status, response=body)
         return body["turns"]
 
@@ -200,48 +203,57 @@ class Conversation:
             provider = (provider_override or self.provider) if provider_mode == "live" else None
             if provider_mode == "live" and provider is None:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Enter an OpenAI API key or select Local stub.")
-            model_config = (provider.api_base, provider.model) if provider else None
-            turn_request = (message, runtime, provider_mode, model_config)
-            if self.pending:
-                if turn_request != self.pending[0]:
-                    raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
-            else:
-                history = self.read_window()
-                def model_trace(component, action, detail):
-                    self.trace.record(component, action, **detail)
+            turn_number = through_turn + 1
+            with self.trace.step("Browser → Demo", "POST /api/turns",
+                                 runtime=runtime, turnNumber=turn_number) as observed:
+                result = self._append_turn(message, turn_number, runtime, provider_mode, provider)
+                observed["status"] = 202
+                return result
 
-                try:
-                    with self.trace.step(runtime, "Run turn", provider=provider_mode,
-                                         turnNumber=through_turn + 1, contextTurns=len(history)) as observed:
-                        if runtime == "nanobot":
-                            event_id, payload = asyncio.run(run_nanobot(message, history, provider, model_trace))
-                        else:
-                            run_turn, executable = self.external_runtimes[runtime]
-                            event_id, payload = run_turn(message, history, executable,
-                                                         provider=provider, trace=model_trace)
-                        messages = payload["messages"]
-                        if any(config.api_key in row["content"]
-                               for config in (provider, self.provider) if config for row in messages):
-                            raise ModelError("The model API returned a response containing the credential.")
-                        observed.update(eventId=event_id, messages=messages)
-                except (OSError, RuntimeError, SubprocessError, ValueError) as error:
-                    label = RUNTIME_NAMES[runtime]
-                    raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
-                self.pending = (turn_request, {
-                    "eventId": event_id,
-                    "turnNumber": self.through_turn + 1,
-                    "payload": {**payload, "runtime": runtime},
-                })
-            event = self.pending[1]
-            with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
-                                 eventId=event["eventId"], request=event) as observed:
-                status, ack = request(self.turns_url, body=event)
-                observed.update(status=status, response=ack)
-            if status != 202 or ack.get("eventId") != event["eventId"]:
-                raise RuntimeError("Agent Store returned an unexpected acknowledgment")
-            self.through_turn = event["turnNumber"]
-            self.pending = None
-            return {"throughTurn": self.through_turn, "runtime": runtime}
+    def _append_turn(self, message, turn_number, runtime, provider_mode, provider):
+        model_config = (provider.api_base, provider.model) if provider else None
+        turn_request = (message, runtime, provider_mode, model_config)
+        if self.pending:
+            if turn_request != self.pending[0]:
+                raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
+        else:
+            history = self.read_window(turn_number)
+
+            def model_trace(component, action, detail):
+                self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
+
+            try:
+                with self.trace.step(runtime, "Run turn", provider=provider_mode,
+                                     turnNumber=turn_number, contextTurns=len(history)) as observed:
+                    if runtime == "nanobot":
+                        event_id, payload = asyncio.run(run_nanobot(message, history, provider, model_trace))
+                    else:
+                        run_turn, executable = self.external_runtimes[runtime]
+                        event_id, payload = run_turn(message, history, executable,
+                                                     provider=provider, trace=model_trace)
+                    messages = payload["messages"]
+                    if any(config.api_key in row["content"]
+                           for config in (provider, self.provider) if config for row in messages):
+                        raise ModelError("The model API returned a response containing the credential.")
+                    observed.update(eventId=event_id, messages=messages)
+            except (OSError, RuntimeError, SubprocessError, ValueError) as error:
+                label = RUNTIME_NAMES[runtime]
+                raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
+            self.pending = (turn_request, {
+                "eventId": event_id,
+                "turnNumber": turn_number,
+                "payload": {**payload, "runtime": runtime},
+            })
+        event = self.pending[1]
+        with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
+                             turnNumber=turn_number, eventId=event["eventId"], request=event) as observed:
+            status, ack = request(self.turns_url, body=event)
+            observed.update(status=status, response=ack)
+        if status != 202 or ack.get("eventId") != event["eventId"]:
+            raise RuntimeError("Agent Store returned an unexpected acknowledgment")
+        self.through_turn = event["turnNumber"]
+        self.pending = None
+        return {"throughTurn": self.through_turn, "runtime": runtime}
 
 
 def create_handler(conversation):
@@ -281,8 +293,20 @@ def create_handler(conversation):
             def get():
                 if self.path == "/api/state":
                     self.json_reply(HTTPStatus.OK, conversation.state())
-                elif self.path == "/api/trace":
-                    self.json_reply(HTTPStatus.OK, {"events": conversation.trace.snapshot()})
+                elif self.path.partition("?")[0] == "/api/trace":
+                    _, separator, query = self.path.partition("?")
+                    scope = None
+                    if separator:
+                        value = query.removeprefix("turn=")
+                        if value == query:
+                            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid trace turn.")
+                        if value in {"latest", "history"}:
+                            scope = value
+                        elif len(value) <= 19 and value.isascii() and value.isdecimal() and int(value) > 0:
+                            scope = int(value)
+                        else:
+                            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid trace turn.")
+                    self.json_reply(HTTPStatus.OK, conversation.trace.snapshot(scope))
                 elif self.path in ASSETS:
                     name, content_type = ASSETS[self.path]
                     page = Path(__file__).with_name("nanobot_web") / name
@@ -332,10 +356,7 @@ def create_handler(conversation):
                         raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
                 if any(config.api_key in message for config in (provider_override, conversation.provider) if config):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Enter the API key in its settings field only.")
-                with conversation.trace.step("Browser → Demo", "POST /api/turns",
-                                             runtime=runtime, turnNumber=through_turn + 1) as observed:
-                    result = conversation.append(message.strip(), through_turn, runtime, provider_mode, provider_override)
-                    observed["status"] = 202
+                result = conversation.append(message.strip(), through_turn, runtime, provider_mode, provider_override)
                 self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)
 

@@ -16,7 +16,8 @@ internal class ConversationRead(private val sources: ConversationSources) : Auto
     private val hotReads = readExecutor("conversation-redis")
     private val durableReads = readExecutor("conversation-slatedb")
 
-    fun read(member: String, params: Map<String, String>): Map<String, List<ConversationTurn>> {
+    @JvmOverloads
+    fun read(member: String, params: Map<String, String>, traceTurn: Long? = null): Map<String, List<ConversationTurn>> {
         require(params.keys == setOf("limit", "throughTurn")) { "limit and throughTurn are required" }
         val memberId = positiveLong(member, "member")
         val limit = positiveLong(params.getValue("limit"), "limit")
@@ -29,7 +30,13 @@ internal class ConversationRead(private val sources: ConversationSources) : Auto
         fun traceRead(component: String, action: String, endedAt: Long, detail: () -> Map<String, Any>) {
             val timestamp = wallStart + elapsedMillis(startedAt, endedAt).toLong()
             ConversationTrace.record(component, action, memberId, at = timestamp) {
-                detail() + mapOf("readId" to readId, "fromTurn" to from, "throughTurn" to through)
+                buildMap {
+                    putAll(detail())
+                    put("readId", readId)
+                    put("fromTurn", from)
+                    put("throughTurn", through)
+                    if (traceTurn != null && traceTurn > 1L && traceTurn - 1L == through) put("turnNumber", traceTurn)
+                }
             }
         }
         fun readWindow(component: String, future: Future<ReadResult>, timeout: Long): List<ConversationTurn>? {

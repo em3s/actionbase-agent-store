@@ -116,7 +116,12 @@ class NanobotBrowserContract(ExternalWorkerContract):
         else:
             browser_expect(page.locator(".message-body")).to_have_count(0)
 
-    def verify_trace(self, page):
+    def trace(self, turn=None):
+        scope = f"?turn={turn}" if turn is not None else ""
+        with urlopen(f"{self.demo_url}/api/trace{scope}", timeout=2) as response:
+            return json.load(response)
+
+    def verify_trace(self, page, pairs, *, requests_from=1):
         expected = {
             ("Kafka", "publish.ack"), ("Kafka", "offset.commit"),
             ("Redis", "cache.append"), ("SlateDB", "persist"),
@@ -124,21 +129,34 @@ class NanobotBrowserContract(ExternalWorkerContract):
         }
 
         def observed():
-            with urlopen(f"{self.demo_url}/api/trace", timeout=2) as response:
-                events = json.load(response)["events"]
-            actors = {(event["component"], event["action"]) for event in events}
-            turn = next((event for event in events
-                         if event["component"] == "Demo → Actionbase"
-                         and event["action"] == "POST turn completed"), None)
-            return expected <= actors and turn is not None and THIRD[0] in json.dumps(turn)
+            snapshot = self.trace()
+            if [turn["turnNumber"] for turn in snapshot["turns"]] != list(range(1, len(pairs) + 1)):
+                return False
+            for turn, pair in zip(snapshot["turns"], pairs, strict=True):
+                events = turn["events"]
+                actors = {(event["component"], event["action"]) for event in events}
+                if not expected <= actors:
+                    return False
+                if turn["turnNumber"] >= requests_from:
+                    request = next((event for event in events
+                                    if event["component"] == "Demo → Actionbase"
+                                    and event["action"] == "POST turn completed"), None)
+                    if request is None or pair[0] not in json.dumps(request):
+                        return False
+            return True
 
-        eventually("the recorded pipeline trace and turn payload", observed)
+        eventually("each turn has its own pipeline trace and submitted payload", observed)
+        current = page.get_by_role("tab", name=f"Turn {len(pairs)}", exact=True)
+        browser_expect(current).to_have_attribute("aria-selected", "true")
         browser_expect(page.get_by_text("publish.ack", exact=True).first).to_be_visible()
+        scoped = self.trace(1)
+        expect([turn["turnNumber"] for turn in scoped["turns"] if turn["events"]], [1],
+               "the selected turn is the only turn with event details")
 
     def verify_demo_expiry(self, page, transcript):
         def has_source(redis_rows, slate_rows=None):
-            with urlopen(f"{self.demo_url}/api/trace", timeout=2) as response:
-                events = json.load(response)["events"]
+            snapshot = self.trace()
+            events = snapshot["events"] + [event for turn in snapshot["turns"] for event in turn["events"]]
             return any(event["action"] == "merge"
                        and event["detail"].get("throughTurn") == 2
                        and event["detail"].get("servedFromRedis") == redis_rows
@@ -150,6 +168,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                    lambda: self.cache("inspect", member=self.member)["ttl"] == -2, timeout=20)
         page.locator("#reload").click()
         self.transcript(page, transcript)
+        browser_expect(page.get_by_role("tab", name="History", exact=True)).to_have_attribute("aria-selected", "true")
         eventually("the refreshed history comes from SlateDB", lambda: has_source(0, 2))
 
     def submit(self, page, pair, previous=()):
@@ -179,6 +198,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                             self.submit(page, FIRST)
                             self.submit(page, SECOND, FIRST)
                             self.wait_offset(2, worker)
+                            self.verify_trace(page, (FIRST, SECOND))
 
                             cache = self.cache("inspect", member=self.member)
                             expect([entry["id"] for entry in cache["entries"]], ["1-1", "2-1"],
@@ -198,7 +218,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                                    "browser rehydration did not use a warm Redis stream")
                             self.submit(page, THIRD, (*FIRST, *SECOND))
                             self.wait_offset(3, worker)
-                            self.verify_trace(page)
+                            self.verify_trace(page, (FIRST, SECOND, THIRD), requests_from=3)
                             expect(errors, [], "browser runtime errors")
                 finally:
                     browser.close()

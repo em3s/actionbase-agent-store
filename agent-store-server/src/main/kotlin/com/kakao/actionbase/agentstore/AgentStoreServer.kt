@@ -172,7 +172,11 @@ private fun route(
     if (path.size == 5 && path.take(3) == listOf("agent-store", "v1", "conversations") && path[4] == "turns") {
         if (method == "GET") {
             val reader = conversationRead ?: throw HttpFailure(404, "Unknown route")
-            return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true))
+            val traceTurn = if (ConversationTrace.enabled) {
+                exchange.requestHeaders["X-Actionbase-Trace-Turn"]?.singleOrNull()
+                    ?.takeIf { value -> value.all { it in '0'..'9' } }?.toLongOrNull()
+            } else null
+            return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true), traceTurn)
         }
         if (method == "POST") {
             val writer = ingress ?: throw HttpFailure(404, "Unknown route")
