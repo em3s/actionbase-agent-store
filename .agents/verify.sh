@@ -61,6 +61,7 @@ fi
 unset ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED
 unset ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS ACTIONBASE_AGENT_STORE_KAFKA_TOPIC ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID
 unset ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE ACTIONBASE_AGENT_STORE_APPLY_URL ACTIONBASE_AGENT_STORE_APPLY_TOKEN
+unset ACTIONBASE_AGENT_STORE_KAFKA_BATCH_SIZE
 ACTIONBASE_AGENT_STORE_HOST=127.0.0.1 bash contracts/run_first_slice.sh "$server"
 
 if [[ "$mode" == --all ]]; then
@@ -73,5 +74,8 @@ if [[ "$mode" == --all ]]; then
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
     ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
         python3 -B contracts/external_worker.py --server "$server" \
+            --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
+    ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
+        python3 -B contracts/external_worker_batch.py --server "$server" \
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
 fi

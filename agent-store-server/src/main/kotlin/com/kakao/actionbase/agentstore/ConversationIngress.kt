@@ -85,18 +85,26 @@ internal fun applyRelayEvent(
         defaultApply(bytes)
         return
     }
-    val event = ConversationEvent.fromEnvelope(payload)
-    val encoded = event.encode()
-    val markerKey = ("conversation-event\u0000" + event.eventId + "\u0000").toByteArray(UTF_8)
-    val marker = StorageRow(markerKey, MessageDigest.getInstance("SHA-256").digest(encoded))
-    storage.writeOnce(
-        marker,
-        listOf(StorageRow(conversationKey(event.memberId, event.turnNumber), encoded)),
-        requireUnchangedRows = true,
-    )
+    val write = ConversationEvent.fromEnvelope(payload).immutableWrite()
+    storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)
+}
+
+internal fun applyRelayTurns(bytes: ByteArray, storage: AgentStoreStorage) {
+    val payload: JsonNode = conversationEventReader.readTree(bytes)
+    require(payload.isArray && payload.size() in 1..64) { "Apply turns requires an array of 1 to 64 events" }
+    val events = payload.map { ConversationEvent.fromEnvelope(it).immutableWrite() }
+    storage.writeImmutableBatch(events)
 }
 
 private data class ConversationEvent(val eventId: String, val memberId: Long, val turnNumber: Long, val payload: JsonNode) {
+    fun immutableWrite(): ImmutableWrite {
+        val encoded = encode()
+        val markerKey = ("conversation-event\u0000" + eventId + "\u0000").toByteArray(UTF_8)
+        val marker = StorageRow(markerKey, MessageDigest.getInstance("SHA-256").digest(encoded))
+        val row = StorageRow(conversationKey(memberId, turnNumber), encoded)
+        return ImmutableWrite(marker, row)
+    }
+
     fun encode(): ByteArray = json.writeValueAsBytes(
         json.createObjectNode().apply {
             put("eventId", eventId)
@@ -118,7 +126,10 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
         }
 
         fun fromEnvelope(body: JsonNode): ConversationEvent {
-            require(body.fieldNames().asSequence().toSet() == envelopeFields && body.path("kind").textValue() == "conversation") {
+            require(body.isObject &&
+                body.fieldNames().asSequence().toSet() == envelopeFields &&
+                body.path("kind").textValue() == "conversation"
+            ) {
                 "Invalid conversation event envelope"
             }
             return fromBody(body.positiveLong("memberId"), body)

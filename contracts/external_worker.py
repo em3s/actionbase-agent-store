@@ -34,12 +34,12 @@ class ExternalWorkerContract(ConversationWriteContract):
             "ACTIONBASE_AGENT_STORE_APPLY_TOKEN": self.token,
         }
 
-    def apply(self, status, token=None):
+    def apply(self, status, token=None, *, path=APPLY_PATH, event=EVENT):
         headers = {"Content-Type": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         request = Request(
-            self.base_url + APPLY_PATH, data=json.dumps(EVENT).encode(), method="POST", headers=headers,
+            self.base_url + path, data=json.dumps(event).encode(), method="POST", headers=headers,
         )
         try:
             response = urlopen(request, timeout=15)
@@ -51,15 +51,20 @@ class ExternalWorkerContract(ConversationWriteContract):
                 expect(response.read(), b"", "durable apply acknowledgment")
 
     @contextmanager
-    def worker(self, token, phase):
+    def worker(self, token, phase, *, apply_url=None, batch_size=None):
         env = {
             **os.environ,
             "ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS": self.bootstrap,
             "ACTIONBASE_AGENT_STORE_KAFKA_TOPIC": self.topic,
             "ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID": self.initial_group,
-            "ACTIONBASE_AGENT_STORE_APPLY_URL": self.base_url + APPLY_PATH,
+            "ACTIONBASE_AGENT_STORE_APPLY_URL": apply_url or self.base_url + APPLY_PATH,
             "ACTIONBASE_AGENT_STORE_APPLY_TOKEN": token,
         }
+        batch_setting = "ACTIONBASE_AGENT_STORE_KAFKA_BATCH_SIZE"
+        if batch_size is None:
+            env.pop(batch_setting, None)
+        else:
+            env[batch_setting] = str(batch_size)
         path = self.logs / f"worker-{phase}.log"
         with path.open("wb") as log:
             process = subprocess.Popen([str(self.server), "worker"], env=env, stdout=log, stderr=log)

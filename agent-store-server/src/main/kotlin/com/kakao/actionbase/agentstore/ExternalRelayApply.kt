@@ -4,7 +4,11 @@ import com.fasterxml.jackson.core.JsonProcessingException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 
-internal class ExternalRelayApply(token: String, private val applyEvent: (ByteArray) -> Unit) {
+internal class ExternalRelayApply(
+    token: String,
+    private val applyEvent: (ByteArray) -> Unit,
+    private val applyTurns: (ByteArray) -> Unit,
+) {
     private val tokenHash = hash(token)
 
     fun authorized(header: String?): Boolean {
@@ -13,9 +17,9 @@ internal class ExternalRelayApply(token: String, private val applyEvent: (ByteAr
         return MessageDigest.isEqual(tokenHash, hash(supplied))
     }
 
-    fun apply(bytes: ByteArray) {
+    fun apply(bytes: ByteArray, batch: Boolean) {
         try {
-            applyEvent(bytes)
+            if (batch) applyTurns(bytes) else applyEvent(bytes)
         } catch (_: JsonProcessingException) {
             throw HttpFailure(400, "Invalid apply event JSON")
         } catch (_: IllegalArgumentException) {

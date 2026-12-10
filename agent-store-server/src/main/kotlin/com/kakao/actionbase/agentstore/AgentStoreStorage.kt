@@ -5,12 +5,17 @@ import java.util.TreeMap
 
 data class StorageRow(val key: ByteArray, val value: ByteArray)
 
+data class ImmutableWrite(val marker: StorageRow, val row: StorageRow)
+
 interface AgentStoreStorage : AutoCloseable {
     fun get(key: ByteArray): ByteArray?
     fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean
     fun write(rows: List<StorageRow>, delete: List<ByteArray> = emptyList())
     /** Returns false for a matching replay. Strict mode also rejects replacing different row bytes. */
     fun writeOnce(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean = false): Boolean
+    /** Atomically stores all marker/row pairs; any byte mismatch aborts the entire batch. */
+    fun writeImmutableBatch(events: List<ImmutableWrite>)
+
     /** Atomically applies the batch only if guard bytes match; null means the guard must be absent. */
     fun compareAndWrite(
         guardKey: ByteArray,
@@ -65,6 +70,16 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
     }
 
     @Synchronized
+    override fun writeImmutableBatch(events: List<ImmutableWrite>) {
+        val missing = immutableBatchRows(events).filter { row ->
+            val previous = entries[row.key]
+            checkUnchangedRow(previous, row)
+            previous == null
+        }
+        write(missing)
+    }
+
+    @Synchronized
     override fun compareAndWrite(
         guardKey: ByteArray,
         expected: ByteArray?,
@@ -105,6 +120,16 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
     }
 
     override fun close() = Unit
+}
+
+internal fun immutableBatchRows(events: List<ImmutableWrite>): List<StorageRow> {
+    val rows = TreeMap<ByteArray, ByteArray>(Arrays::compareUnsigned)
+    for ((marker, row) in events) {
+        require(!marker.key.contentEquals(row.key)) { "Replay marker cannot be a data row" }
+        checkUnchangedRow(rows.putIfAbsent(marker.key, marker.value), marker)
+        checkUnchangedRow(rows.putIfAbsent(row.key, row.value), row)
+    }
+    return rows.map { (key, value) -> StorageRow(key, value) }
 }
 
 internal fun checkWriteOnceRows(marker: StorageRow, rows: List<StorageRow>, requireUnchangedRows: Boolean) {

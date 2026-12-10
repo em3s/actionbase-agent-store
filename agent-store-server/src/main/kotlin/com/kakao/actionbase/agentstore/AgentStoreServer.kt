@@ -68,7 +68,9 @@ fun main(args: Array<String>) {
     val relay = relaySettings?.takeUnless { externalRelay }?.let {
         startKafkaRelay(it.bootstrapServers, it.topic, it.groupId, onFailure = { relayFailed.set(true) }, apply = apply)
     }
-    val externalApply = applyToken?.let { ExternalRelayApply(it, apply) }
+    val externalApply = applyToken?.let { token ->
+        ExternalRelayApply(token, apply) { bytes -> applyRelayTurns(bytes, storage) }
+    }
     server.executor = executor
     server.createContext("/") { exchange ->
         exchange.use {
@@ -149,13 +151,15 @@ private fun route(
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
     }
-    if (method == "POST" && path == listOf("agent-store", "internal", "v1", "apply")) {
+    if (method == "POST" && path.size == 4 && path.take(3) == listOf("agent-store", "internal", "v1") &&
+        (path[3] == "apply" || path[3] == "apply-turns")
+    ) {
         val endpoint = externalApply ?: throw HttpFailure(404, "Unknown route")
         if (!endpoint.authorized(exchange.requestHeaders["Authorization"]?.singleOrNull())) {
             exchange.responseHeaders.set("WWW-Authenticate", "Bearer")
             throw HttpFailure(401, "Authentication required")
         }
-        endpoint.apply(exchange.bodyBytes())
+        endpoint.apply(exchange.bodyBytes(), batch = path[3] == "apply-turns")
         return StatusResponse(204)
     }
     if (path.size == 5 && path.take(3) == listOf("agent-store", "v1", "conversations") && path[4] == "turns") {

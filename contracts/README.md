@@ -270,3 +270,23 @@ with the correct token retries using the same group, commits only after
 a durable HTTP acknowledgment, and leaves the Kafka topic unchanged.
 The contract also checks authenticated replay and a cold SlateDB read
 after restarting Agent Store.
+
+## External worker batch apply
+
+`external_worker_batch.py` uses the same external worker services, with
+`ACTIONBASE_AGENT_STORE_KAFKA_BATCH_SIZE` set to three for the test worker.
+It publishes three conversation turns to one partition before starting the
+worker, then observes one ordered request to the authenticated
+`/agent-store/internal/v1/apply-turns` endpoint through a loopback proxy.
+The proxy holds the successful response so the test can read all three
+durable turns while the Kafka offset is still uncommitted. Releasing the
+response allows the worker to commit the batch.
+
+The contract also submits an invalid batch and a batch with a conflicting
+existing event after a valid new turn. Both requests must leave that new
+turn absent. A valid submission and replay then produce one durable turn
+that is still readable after restart.
+
+```sh
+python3 -B contracts/external_worker_batch.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```

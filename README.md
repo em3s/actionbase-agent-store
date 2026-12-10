@@ -42,7 +42,7 @@ flowchart TB
 
 **Arrow legend** · `──▶` Read or loop step · `┄┄▶` Write or asynchronous event
 
-- **Async write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. Kafka buffers write bursts so the async worker can apply turns independently of the request rate. The worker sends each turn back to Agent Store, which persists it in SlateDB. The worker commits its offset after the write is durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
+- **Async write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. Kafka buffers write bursts, and the async worker can send turns back to Agent Store in batches. The worker commits its offset after SlateDB makes the batch durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
 - **Hot tier.** Redis keeps a bounded window of recent turns, so the agent loop reads its next context from memory when Redis has the requested window.
 - **Durable tier.** SlateDB on object storage keeps full history for the chat UI and for recovery after a cache miss. Long-term growth stays off the in-memory tier.
 - **One read contract.** Reads query both tiers in parallel and merge them into one window. If SlateDB misses its 50 ms budget, Redis answers alone when it covers every requested turn. Otherwise the read returns HTTP 503.

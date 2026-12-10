@@ -86,6 +86,17 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
         }
     }
 
+    override fun writeImmutableBatch(events: List<ImmutableWrite>) {
+        if (events.isEmpty()) return
+        val arguments = buildList {
+            for ((key, value) in immutableBatchRows(events)) {
+                add(key)
+                add(value)
+            }
+        }
+        check(redis.eval(WRITE_IMMUTABLE_BATCH, keys, arguments) == 1L) { "Conflicting immutable batch row" }
+    }
+
     override fun deleteMatching(rows: List<StorageRow>): Int {
         if (rows.isEmpty()) return 0
         val arguments = buildList {
@@ -168,6 +179,27 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
             return 1
         """.trimIndent().toByteArray()
 
+        private val WRITE_IMMUTABLE_BATCH = """
+            local pending = {}
+            for i = 1, #ARGV, 2 do
+                local current = redis.call('HGET', KEYS[1], ARGV[i])
+                if current then
+                    if current ~= ARGV[i + 1] then return 0 end
+                else
+                    table.insert(pending, i)
+                end
+            end
+            local index_type = redis.call('TYPE', KEYS[2]).ok
+            if index_type ~= 'none' and index_type ~= 'zset' then
+                return redis.error_reply('Invalid storage index type')
+            end
+            for _, i in ipairs(pending) do
+                redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+                redis.call('ZADD', KEYS[2], 0, ARGV[i])
+            end
+            return 1
+        """.trimIndent().toByteArray()
+
         private val DELETE_MATCHING = """
             local removed = 0
             for i = 1, #ARGV, 2 do
@@ -244,6 +276,28 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
             transaction.commit().join().use { it.awaitDurable().join() }
             true
         }
+    }
+
+    override fun writeImmutableBatch(events: List<ImmutableWrite>) = lifecycle.write {
+        checkOpen()
+        if (events.isEmpty()) return@write
+        val rows = immutableBatchRows(events)
+        db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
+            val missing = rows.filter { row ->
+                val previous = transaction.get(row.key).join()
+                checkUnchangedRow(previous, row)
+                previous == null
+            }
+            if (missing.isEmpty()) {
+                transaction.rollback().join()
+                // A prior apply may have made the rows visible before acknowledging durability.
+                db.flush().join()
+            } else {
+                for ((key, value) in missing) transaction.put(key, value).join()
+                transaction.commit().join().use { it.awaitDurable().join() }
+            }
+        }
+        Unit
     }
 
     override fun compareAndWrite(

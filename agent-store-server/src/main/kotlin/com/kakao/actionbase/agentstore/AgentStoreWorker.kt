@@ -1,5 +1,7 @@
 package com.kakao.actionbase.agentstore
 
+import com.fasterxml.jackson.databind.JsonNode
+import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.net.http.HttpClient
@@ -9,14 +11,18 @@ import java.time.Duration
 import java.util.concurrent.CompletableFuture
 
 private const val APPLY_PATH = "/agent-store/internal/v1/apply"
+private const val APPLY_TURNS_PATH = "/agent-store/internal/v1/apply-turns"
+private const val MAX_APPLY_BYTES = 1_048_576
 
 internal fun runAgentStoreWorker() {
     val bootstrap = workerSetting("ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS")
     val topic = workerSetting("ACTIONBASE_AGENT_STORE_KAFKA_TOPIC")
     val group = workerSetting("ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID")
     val endpoint = applyEndpoint(workerSetting("ACTIONBASE_AGENT_STORE_APPLY_URL"))
+    val batchEndpoint = endpoint.resolve(APPLY_TURNS_PATH)
     val token = workerSetting("ACTIONBASE_AGENT_STORE_APPLY_TOKEN")
     require(token.all { it in '!'..'~' }) { "ACTIONBASE_AGENT_STORE_APPLY_TOKEN must be a printable bearer token" }
+    val batchSize = kafkaBatchSize()
     val client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(3))
         .followRedirects(HttpClient.Redirect.NEVER)
@@ -25,16 +31,15 @@ internal fun runAgentStoreWorker() {
 
     try {
         val failure = CompletableFuture<Throwable>()
-        startKafkaRelay(bootstrap, topic, group, onFailure = { failure.complete(it) }) { event ->
-            val request = HttpRequest.newBuilder(endpoint)
-                .timeout(Duration.ofSeconds(10))
-                .header("Authorization", "Bearer $token")
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(event))
-                .build()
-            val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
-            response.body().use {
-                check(response.statusCode() == 204) { "Internal apply returned HTTP ${response.statusCode()}" }
+        startKafkaPartitionRelay(bootstrap, topic, group, batchSize, onFailure = { failure.complete(it) }) { events ->
+            if (batchSize == 1) {
+                client.apply(endpoint, token, events.single())
+            } else {
+                applyPartition(
+                    events,
+                    applySingle = { client.apply(endpoint, token, it) },
+                    applyTurns = { client.apply(batchEndpoint, token, it) },
+                )
             }
         }.use { relay ->
             val runtime = Runtime.getRuntime()
@@ -53,6 +58,59 @@ internal fun runAgentStoreWorker() {
     } finally {
         client.shutdownNow()
     }
+}
+
+private fun kafkaBatchSize(): Int {
+    val name = "ACTIONBASE_AGENT_STORE_KAFKA_BATCH_SIZE"
+    val configured = System.getenv(name) ?: return 1
+    val size = configured.toIntOrNull()
+    require(size != null && size in 1..MAX_KAFKA_BATCH_SIZE) { "$name must be between 1 and $MAX_KAFKA_BATCH_SIZE" }
+    return size
+}
+
+private fun HttpClient.apply(endpoint: URI, token: String, body: ByteArray) {
+    val request = HttpRequest.newBuilder(endpoint)
+        .timeout(Duration.ofSeconds(WORKER_APPLY_TIMEOUT_SECONDS))
+        .header("Authorization", "Bearer $token")
+        .header("Content-Type", "application/json")
+        .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+        .build()
+    val response = send(request, HttpResponse.BodyHandlers.ofInputStream())
+    response.body().use {
+        check(response.statusCode() == 204) { "Internal apply returned HTTP ${response.statusCode()}" }
+    }
+}
+
+private fun applyPartition(
+    events: List<ByteArray>,
+    applySingle: (ByteArray) -> Unit,
+    applyTurns: (ByteArray) -> Unit,
+) {
+    val parsed = events.map { bytes ->
+        val payload: JsonNode = conversationEventReader.readTree(bytes)
+        require(payload.isObject) { "Kafka event must be an object" }
+        payload.takeIf { it.path("kind").textValue() == "conversation" }
+            ?.let(json::writeValueAsBytes)
+    }
+    val batch = ByteArrayOutputStream()
+    fun flush() {
+        if (batch.size() == 0) return
+        batch.write(']'.code)
+        applyTurns(batch.toByteArray())
+        batch.reset()
+    }
+    for ((index, turn) in parsed.withIndex()) {
+        if (turn == null || turn.size > MAX_APPLY_BYTES - 2) {
+            flush()
+            applySingle(events[index])
+            continue
+        }
+        // Reserve a comma or opening bracket, plus the closing bracket.
+        if (batch.size() + turn.size + 2 > MAX_APPLY_BYTES) flush()
+        batch.write(if (batch.size() == 0) '['.code else ','.code)
+        batch.write(turn)
+    }
+    flush()
 }
 
 private fun workerSetting(name: String): String =
