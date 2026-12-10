@@ -15,7 +15,7 @@ SESSION_KEY = "agent:main:direct:demo"
 SESSION_FILE = "agent_main_direct_demo"
 
 
-def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
     binary = which(executable)
     if binary is None:
         raise RuntimeError("PicoClaw v0.3.1 executable was not found.")
@@ -28,7 +28,10 @@ def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dic
     ]
     user = {"role": "user", "content": message}
 
-    with TemporaryDirectory(prefix="picoclaw-demo-") as directory, openai_stub(message, turns) as base_url:
+    with (
+        TemporaryDirectory(prefix="picoclaw-demo-") as directory,
+        openai_stub(message, turns, provider=provider, trace=trace) as base_url,
+    ):
         root = Path(directory)
         home = root / "home"
         config_dir = home / ".picoclaw"

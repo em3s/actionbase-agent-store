@@ -1,0 +1,137 @@
+"""Send demo model requests to an OpenAI-compatible chat completions endpoint."""
+
+from dataclasses import dataclass, field
+from http.client import HTTPException
+import json
+import os
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_API_BASE = "https://api.openai.com/v1"
+
+
+class ModelError(RuntimeError):
+    """A live model request failed."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    # Never forward the bearer credential to a redirect target.
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def trace_event(trace, mode, operation, **detail):
+    if trace is not None:
+        trace("Model", operation, {"mode": mode, **detail})
+
+
+def _completion_text(body):
+    try:
+        text = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise ModelError("The model API did not return a text completion.") from None
+    if not isinstance(text, str) or not text.strip():
+        raise ModelError("The model API did not return a text completion.")
+    return text
+
+
+def _parse_completion(data, stream):
+    try:
+        if not stream:
+            return _completion_text(json.loads(data))
+        chunks = []
+        for line in data.splitlines():
+            if not line.startswith(b"data:"):
+                continue
+            event = line[5:].strip()
+            if event == b"[DONE]":
+                break
+            for choice in json.loads(event).get("choices", []):
+                content = choice.get("delta", {}).get("content")
+                if choice.get("index") == 0 and isinstance(content, str):
+                    chunks.append(content)
+        text = "".join(chunks)
+    except (ValueError, UnicodeError, AttributeError, TypeError):
+        raise ModelError("The model API returned an invalid completion.") from None
+    if not text.strip():
+        raise ModelError("The model API did not return a text completion.")
+    return text
+
+
+def _redact(value, secret):
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, list):
+        return [_redact(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {_redact(key, secret): _redact(item, secret) for key, item in value.items()}
+    return value
+
+
+@dataclass(frozen=True)
+class LiveProvider:
+    api_key: str = field(repr=False)
+    model: str
+    api_base: str = DEFAULT_API_BASE
+
+    @classmethod
+    def from_environment(cls):
+        key = os.environ.get("ACTIONBASE_DEMO_API_KEY", "").strip()
+        model = os.environ.get("ACTIONBASE_DEMO_MODEL", "").strip()
+        base = os.environ.get("ACTIONBASE_DEMO_API_BASE", "").strip()
+        if not key:
+            if base or model:
+                raise ValueError("Set ACTIONBASE_DEMO_API_KEY to enable live model requests.")
+            return None
+        if not model:
+            raise ValueError("Set ACTIONBASE_DEMO_MODEL to enable live model requests.")
+        if any(not 33 <= ord(character) <= 126 for character in key):
+            raise ValueError("ACTIONBASE_DEMO_API_KEY must be a valid bearer token.")
+        base = base or DEFAULT_API_BASE
+        endpoint = urlsplit(base)
+        if (not endpoint.hostname or endpoint.username is not None or endpoint.query or endpoint.fragment
+                or (endpoint.scheme != "https" and not (
+                    endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "::1", "localhost"}
+                ))):
+            raise ValueError("Use an HTTPS or loopback HTTP URL for ACTIONBASE_DEMO_API_BASE.")
+        return cls(key, model, base.rstrip("/"))
+
+    def complete(self, messages, *, trace=None):
+        _, _, reply = self.request(messages, stream=False, trace=trace)
+        return reply
+
+    def request(self, messages, *, stream, include_usage=False, trace=None):
+        body = {"model": self.model, "messages": messages, "stream": stream}
+        if stream and include_usage:
+            body["stream_options"] = {"include_usage": True}
+        trace_event(trace, "live", "Request completion", payload=_redact(body, self.api_key))
+        request = Request(
+            f"{self.api_base}/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with build_opener(_NoRedirect()).open(request, timeout=15) as response:
+                data = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise ModelError("The model API response exceeded the demo limit.")
+            reply = _parse_completion(data, stream)
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            trace_event(trace, "live", "Completion failed", status=status)
+            raise ModelError(f"The model API returned HTTP {status}.") from None
+        except (URLError, HTTPException, TimeoutError, OSError, ValueError):
+            trace_event(trace, "live", "Completion failed")
+            raise ModelError("Could not reach the model API.") from None
+        except ModelError:
+            trace_event(trace, "live", "Completion failed")
+            raise
+        trace_event(trace, "live", "Completion received", status=status, payload=_redact(reply, self.api_key))
+        content_type = "text/event-stream" if stream else "application/json; charset=utf-8"
+        return content_type, data, reply

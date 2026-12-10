@@ -11,7 +11,7 @@ from uuid import UUID
 from .stub_model import openai_stub
 
 
-def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
     """Return the runtime turn ID and message pair to persist in Agent Store."""
     command = shutil.which(executable)
     if command is None:
@@ -39,7 +39,7 @@ def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dic
             "OPENCLAW_HOME": str(home),
             "OPENCLAW_STATE_DIR": str(root / "state"),
         }
-        with openai_stub(message, turns) as base_url:
+        with openai_stub(message, turns, provider=provider, trace=trace) as base_url:
             config = root / "openclaw.json"
             config.write_text(json.dumps({
                 "agents": {"defaults": {

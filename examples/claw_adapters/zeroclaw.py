@@ -11,7 +11,7 @@ from uuid import uuid4
 from .stub_model import openai_stub
 
 
-def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
     binary = which(executable)
     if binary is None:
         raise RuntimeError("ZeroClaw v0.9.0 executable was not found")
@@ -23,7 +23,10 @@ def run_turn(message: str, turns: list[dict], executable: str) -> tuple[str, dic
     prompt = "Demo conversation input (JSON):\n" + json.dumps(
         {"history": history, "message": message}, ensure_ascii=False,
     )
-    with TemporaryDirectory(prefix="zeroclaw-agent-store-") as directory, openai_stub(message, turns) as base_url:
+    with (
+        TemporaryDirectory(prefix="zeroclaw-agent-store-") as directory,
+        openai_stub(message, turns, provider=provider, trace=trace) as base_url,
+    ):
         root = Path(directory)
         config = root / "config"
         workspace = root / "workspace"

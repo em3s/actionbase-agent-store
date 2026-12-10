@@ -25,10 +25,11 @@ fun createConversationSources(redisUri: String, storage: AgentStoreStorage): Con
     return RedisAndSlateConversationSources(JedisPooled(URI.create(redisUri)), storage, prefix)
 }
 
-fun createConversationCache(redisUri: String, maxTurns: Int): ConversationCache {
+fun createConversationCache(redisUri: String, maxTurns: Int, ttlSeconds: Int): ConversationCache {
     require(maxTurns > 0) { "Conversation Redis window must be positive" }
+    require(ttlSeconds > 0) { "Conversation Redis TTL must be positive" }
     val prefix = redisConversationPrefix()
-    return RedisConversationCache(JedisPooled(URI.create(redisUri)), prefix, maxTurns)
+    return RedisConversationCache(JedisPooled(URI.create(redisUri)), prefix, maxTurns, ttlSeconds)
 }
 
 private fun redisConversationPrefix(): String =
@@ -42,13 +43,15 @@ private class RedisConversationCache(
     private val redis: JedisPooled,
     private val redisPrefix: String,
     maxTurns: Int,
+    ttlSeconds: Int,
 ) : ConversationCache {
     private val window = maxTurns.toString().toByteArray()
+    private val ttl = ttlSeconds.toString().toByteArray()
 
     override fun append(member: Long, turn: Long, canonicalEvent: ByteArray): Boolean {
         require(member >= 0 && turn >= 0) { "Invalid conversation coordinate" }
         val keys = listOf(conversationStream(redisPrefix, member).toByteArray())
-        val arguments = listOf("$turn-1".toByteArray(), canonicalEvent, window)
+        val arguments = listOf("$turn-1".toByteArray(), canonicalEvent, window, ttl)
         return when (redis.eval(APPEND, keys, arguments)) {
             1L -> true
             0L -> false
@@ -82,7 +85,7 @@ private class RedisConversationCache(
                 end
             end
             redis.call('XADD', stream, 'MAXLEN', '=', ARGV[3], id, 'event', ARGV[2])
-            redis.call('EXPIRE', stream, 3600)
+            redis.call('EXPIRE', stream, ARGV[4])
             return 1
         """.trimIndent().toByteArray()
     }

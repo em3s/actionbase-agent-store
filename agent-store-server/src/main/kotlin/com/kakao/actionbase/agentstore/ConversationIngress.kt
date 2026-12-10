@@ -24,6 +24,7 @@ internal class ConversationIngress(
     bootstrapServers: String,
     private val topic: String,
     private val cache: ConversationCache,
+    private val cacheTtlSeconds: Int,
 ) : AutoCloseable {
     private val producer = KafkaProducer(
         mapOf(
@@ -45,22 +46,50 @@ internal class ConversationIngress(
         val event = ConversationEvent.fromRequest(memberId, body)
         val bytes = event.encode()
         val record = ProducerRecord(topic, memberId.toString().toByteArray(UTF_8), bytes)
-        try {
+        val trace = event.trace()
+        trace.record("Actionbase", "append")
+        val publishingAt = System.nanoTime()
+        fun acknowledgementUnavailable(): Nothing {
+            trace.record("Kafka", "publish.ack") {
+                mapOf("status" to "unavailable", "durationMs" to elapsedMillis(publishingAt))
+            }
+            throw HttpFailure(503, "Kafka acknowledgement is unavailable")
+        }
+        val acknowledgement = try {
             producer.send(record).get(5, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            throw HttpFailure(503, "Kafka acknowledgement is unavailable")
+            acknowledgementUnavailable()
         } catch (_: ExecutionException) {
-            throw HttpFailure(503, "Kafka acknowledgement is unavailable")
+            acknowledgementUnavailable()
         } catch (_: TimeoutException) {
-            throw HttpFailure(503, "Kafka acknowledgement is unavailable")
+            acknowledgementUnavailable()
         } catch (_: KafkaException) {
-            throw HttpFailure(503, "Kafka acknowledgement is unavailable")
+            acknowledgementUnavailable()
         }
+        trace.record("Kafka", "publish.ack") {
+            mapOf(
+                "status" to "acknowledged",
+                "partition" to acknowledgement.partition(),
+                "offset" to acknowledgement.offset(),
+                "durationMs" to elapsedMillis(publishingAt),
+            )
+        }
+        val cachingAt = System.nanoTime()
         val cached = try {
             cache.append(memberId, event.turnNumber, bytes)
         } catch (_: Exception) {
+            trace.record("Redis", "cache.append") {
+                mapOf("status" to "failed", "durationMs" to elapsedMillis(cachingAt))
+            }
             throw HttpFailure(503, "Redis cache update failed after Kafka acknowledgement")
+        }
+        trace.record("Redis", "cache.append") {
+            mapOf(
+                "status" to if (cached) "cached" else "outside-window",
+                "configuredTtlSeconds" to cacheTtlSeconds,
+                "durationMs" to elapsedMillis(cachingAt),
+            )
         }
         return mapOf("eventId" to event.eventId, "cached" to cached)
     }
@@ -85,18 +114,44 @@ internal fun applyRelayEvent(
         defaultApply(bytes)
         return
     }
-    val write = ConversationEvent.fromEnvelope(payload).immutableWrite()
-    storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)
+    val event = ConversationEvent.fromEnvelope(payload)
+    val write = event.immutableWrite()
+    persistTurns(listOf(event)) {
+        if (storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)) "durable" else "replayed"
+    }
 }
 
 internal fun applyRelayTurns(bytes: ByteArray, storage: AgentStoreStorage) {
     val payload: JsonNode = conversationEventReader.readTree(bytes)
     require(payload.isArray && payload.size() in 1..64) { "Apply turns requires an array of 1 to 64 events" }
-    val events = payload.map { ConversationEvent.fromEnvelope(it).immutableWrite() }
-    storage.writeImmutableBatch(events)
+    val events = payload.map { ConversationEvent.fromEnvelope(it) }
+    val writes = events.map(ConversationEvent::immutableWrite)
+    persistTurns(events) {
+        storage.writeImmutableBatch(writes)
+        "durable"
+    }
+}
+
+private inline fun persistTurns(events: List<ConversationEvent>, persist: () -> String) {
+    val startedAt = System.nanoTime()
+    var status = "failed"
+    try {
+        status = persist()
+    } finally {
+        if (ConversationTrace.enabled) {
+            val duration = elapsedMillis(startedAt)
+            events.forEach { event ->
+                event.trace().record("SlateDB", "persist") {
+                    mapOf("status" to status, "batchSize" to events.size, "durationMs" to duration)
+                }
+            }
+        }
+    }
 }
 
 private data class ConversationEvent(val eventId: String, val memberId: Long, val turnNumber: Long, val payload: JsonNode) {
+    fun trace(): ConversationTraceEvent = ConversationTraceEvent(memberId, eventId, turnNumber)
+
     fun immutableWrite(): ImmutableWrite {
         val encoded = encode()
         val markerKey = ("conversation-event\u0000" + eventId + "\u0000").toByteArray(UTF_8)
@@ -116,7 +171,6 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
     )
 
     companion object {
-        private val idPattern = Regex("[a-zA-Z0-9._:-]{1,128}")
         private val requestFields = setOf("eventId", "turnNumber", "payload")
         private val envelopeFields = requestFields + setOf("kind", "memberId")
 
@@ -137,7 +191,7 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
 
         private fun fromBody(memberId: Long, body: JsonNode): ConversationEvent {
             val id = body.path("eventId").textValue()
-            require(id != null && idPattern.matches(id)) { "Invalid conversation event ID" }
+            require(id != null && conversationEventIdPattern.matches(id)) { "Invalid conversation event ID" }
             return ConversationEvent(id, memberId, body.positiveLong("turnNumber"), body.path("payload"))
         }
 

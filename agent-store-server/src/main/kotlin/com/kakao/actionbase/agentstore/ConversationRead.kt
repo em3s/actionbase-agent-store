@@ -1,5 +1,6 @@
 package com.kakao.actionbase.agentstore
 
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
@@ -22,15 +23,72 @@ internal class ConversationRead(private val sources: ConversationSources) : Auto
         require(limit <= 100) { "limit must be between 1 and 100" }
         val through = positiveLong(params.getValue("throughTurn"), "throughTurn")
         val from = maxOf(1L, through - limit + 1)
+        val readId = if (ConversationTrace.enabled) UUID.randomUUID().toString() else ""
         val startedAt = System.nanoTime()
+        val wallStart = System.currentTimeMillis()
+        fun traceRead(component: String, action: String, endedAt: Long, detail: () -> Map<String, Any>) {
+            val timestamp = wallStart + elapsedMillis(startedAt, endedAt).toLong()
+            ConversationTrace.record(component, action, memberId, at = timestamp) {
+                detail() + mapOf("readId" to readId, "fromTurn" to from, "throughTurn" to through)
+            }
+        }
+        fun readWindow(component: String, future: Future<ReadResult>, timeout: Long): List<ConversationTurn>? {
+            val result = try {
+                await(future, startedAt, timeout)
+            } catch (failure: Exception) {
+                val endedAt = System.nanoTime()
+                traceRead(component, "read", endedAt) {
+                    mapOf("status" to "failed", "durationMs" to elapsedMillis(startedAt, endedAt))
+                }
+                throw failure
+            }
+            val endedAt = result?.completedAt ?: System.nanoTime()
+            traceRead(component, "read", endedAt) {
+                mapOf(
+                    "status" to when {
+                        result == null -> "timeout"
+                        result.rows.isEmpty() -> "miss"
+                        result.rows.size.toLong() == through - from + 1 -> "hit"
+                        else -> "partial"
+                    },
+                    "rows" to (result?.rows?.size ?: 0),
+                    "eventIds" to result?.rows.orEmpty().map(ConversationTurn::eventId),
+                    "durationMs" to elapsedMillis(startedAt, endedAt),
+                )
+            }
+            return result?.rows
+        }
+
         val hot = submit(hotReads) { sources.readHot(memberId, from, through) }
         try {
             val durable = submit(durableReads) { sources.readDurable(memberId, from, through) }
             try {
-                val durableRows = await(durable, startedAt, 50) ?: emptyList()
-                val hotRows = await(hot, startedAt, 250)
+                val durableRows = readWindow("SlateDB", durable, 50) ?: emptyList()
+                val hotRows = readWindow("Redis", hot, 250)
                     ?: throw HttpFailure(503, "Recent turns are temporarily unavailable")
-                return mapOf("turns" to combine(hotRows, durableRows, from, through))
+                val mergingAt = System.nanoTime()
+                val merged = try {
+                    combine(hotRows, durableRows, from, through)
+                } catch (failure: HttpFailure) {
+                    val endedAt = System.nanoTime()
+                    traceRead("Actionbase", "merge", endedAt) {
+                        mapOf("status" to failure.status, "durationMs" to elapsedMillis(mergingAt, endedAt))
+                    }
+                    throw failure
+                }
+                val endedAt = System.nanoTime()
+                traceRead("Actionbase", "merge", endedAt) {
+                    mapOf(
+                        "status" to 200,
+                        "rows" to merged.size,
+                        "duplicates" to hotRows.size + durableRows.size - merged.size,
+                        "servedFromRedis" to hotRows.size,
+                        "servedFromSlateDB" to merged.size - hotRows.size,
+                        "eventIds" to merged.map(ConversationTurn::eventId),
+                        "durationMs" to elapsedMillis(mergingAt, endedAt),
+                    )
+                }
+                return mapOf("turns" to merged)
             } finally {
                 durable.cancel(true)
             }
@@ -74,12 +132,12 @@ internal class ConversationRead(private val sources: ConversationSources) : Auto
         future: Future<ReadResult>,
         startedAt: Long,
         timeoutMillis: Long,
-    ): List<ConversationTurn>? {
+    ): ReadResult? {
         val budget = TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         val remaining = (budget - (System.nanoTime() - startedAt)).coerceAtLeast(0)
         return try {
             val result = future.get(remaining, TimeUnit.NANOSECONDS)
-            result.rows.takeIf { result.completedAt - startedAt <= budget }
+            result.takeIf { it.completedAt - startedAt <= budget }
         } catch (_: TimeoutException) {
             future.cancel(true)
             null

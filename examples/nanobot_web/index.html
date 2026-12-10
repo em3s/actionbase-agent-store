@@ -18,31 +18,75 @@
       </div>
       <button type="button" class="secondary" id="reload">Reload history</button>
     </header>
-    <section class="chat" aria-label="Conversation">
-      <div class="chat-header">
-        <span id="member">Loading conversation…</span>
-        <span class="chip" id="runtime-note">Local demo model</span>
-      </div>
-      <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
-        <p class="empty">Loading history…</p>
-      </div>
-      <form id="composer">
-        <div class="composer-header">
-          <label for="message">Your message</label>
-          <div class="runtime-control">
-            <label for="runtime">Runtime</label>
-            <select id="runtime" disabled>
-              <option value="nanobot">nanobot</option>
-            </select>
+    <div class="workspace">
+      <section class="chat" aria-label="Conversation">
+        <div class="chat-header">
+          <span id="member">Loading conversation…</span>
+          <span class="chip" id="runtime-note">Local demo model</span>
+        </div>
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
+          <p class="empty">Loading history…</p>
+        </div>
+        <form id="composer">
+          <div class="composer-header">
+            <label for="message">Your message</label>
+            <div class="composer-controls">
+              <label class="composer-control" for="runtime">
+                Runtime
+                <select id="runtime" disabled>
+                  <option value="nanobot">Nanobot</option>
+                </select>
+              </label>
+              <label class="composer-control" for="provider">
+                Model
+                <select id="provider" disabled>
+                  <option value="demo">Demo</option>
+                </select>
+              </label>
+            </div>
           </div>
+          <div class="composer-row">
+            <textarea id="message" rows="2" maxlength="2000" placeholder="Tell nanobot something to remember…" required></textarea>
+            <button type="submit" id="send" disabled>Send</button>
+          </div>
+          <p id="status" role="status">Connecting to Agent Store…</p>
+        </form>
+      </section>
+      <aside class="inspector" aria-labelledby="trace-title">
+        <div class="inspector-header">
+          <h2 id="trace-title">Trace inspector</h2>
+          <span id="trace-status" class="trace-status">Connecting…</span>
         </div>
-        <div class="composer-row">
-          <textarea id="message" rows="2" maxlength="2000" placeholder="Tell nanobot something to remember…" required></textarea>
-          <button type="submit" id="send" disabled>Send</button>
+        <div class="trace-tabs" role="tablist" aria-label="Trace view">
+          <button type="button" id="timeline-tab" role="tab" aria-selected="true" aria-controls="trace-view" data-view="timeline">Timeline</button>
+          <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
         </div>
-        <p id="status" role="status">Connecting to Agent Store…</p>
-      </form>
-    </section>
+        <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
+          <div class="trace-columns" aria-hidden="true">
+            <span>Component / Event</span>
+            <span id="trace-time-label">Elapsed</span>
+          </div>
+          <div id="trace-events" class="trace-events" hidden>
+            <section class="trace-lane request-lane" aria-labelledby="request-lane-title">
+              <h3 id="request-lane-title">Request path</h3>
+              <ol id="request-events"></ol>
+              <p class="trace-lane-empty" hidden>No request events yet.</p>
+            </section>
+            <section class="trace-lane pipeline-lane" aria-labelledby="pipeline-lane-title">
+              <h3 id="pipeline-lane-title">Data pipeline</h3>
+              <ol id="pipeline-events"></ol>
+              <p class="trace-lane-empty" hidden>No pipeline events yet.</p>
+            </section>
+          </div>
+          <p id="trace-empty" class="trace-empty" role="status">Loading events…</p>
+        </div>
+        <section class="trace-detail" aria-labelledby="trace-detail-label">
+          <h3 id="trace-detail-label">Event details</h3>
+          <p id="trace-detail-empty">Select an event to inspect its payload.</p>
+          <pre id="trace-detail" tabindex="0" hidden></pre>
+        </section>
+      </aside>
+    </div>
   </main>
 </body>
 </html>

@@ -11,6 +11,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 from shutil import which
 from subprocess import SubprocessError
@@ -29,6 +30,8 @@ from nanobot.providers.base import LLMResponse
 from nanobot.session.manager import Session, SessionManager
 
 from nanobot_turn import DemoModel, request
+from demo_trace import DemoTrace
+from claw_adapters.provider import LiveProvider, ModelError
 
 
 ASSETS = {
@@ -51,19 +54,34 @@ RUNTIME_NAMES = {
 
 
 class WebDemoModel(DemoModel):
-    def __init__(self, message):
+    def __init__(self, message, provider=None, trace=None):
         super().__init__(provider_name="demo")
         self.message = message
+        self.provider = provider
+        self.trace = trace
 
     async def chat(self, messages, **kwargs):
+        if self.provider:
+            # This text-only demo sends chat messages, without runtime workspace metadata.
+            conversation = [{"role": item["role"], "content": item["content"]}
+                            for item in messages if item.get("role") in {"user", "assistant"}]
+            if not conversation or conversation[-1]["role"] != "user":
+                raise ModelError("nanobot did not pass the current user message.")
+            conversation[-1]["content"] = self.message
+            reply = await asyncio.to_thread(self.provider.complete, conversation, trace=self.trace)
+            return LLMResponse(content=reply)
+        if self.trace:
+            self.trace("Model", "demo.request", {"messages": messages})
         prompts = [message["content"] for message in messages if message["role"] == "user"]
         reply = f"You said: {self.message}"
         if len(prompts) > 1:
             reply += f"\n\nPrevious message: {prompts[-2]}"
+        if self.trace:
+            self.trace("Model", "demo.response", {"content": reply})
         return LLMResponse(content=reply)
 
 
-async def run_nanobot(message, turns):
+async def run_nanobot(message, turns, provider=None, trace=None):
     captured = []
     with TemporaryDirectory(prefix="nanobot-web-") as directory:
         root = Path(directory)
@@ -83,7 +101,7 @@ async def run_nanobot(message, turns):
         loop = AgentLoop.from_config(
             config,
             context_builder=ContextBuilder(workspace),
-            provider=WebDemoModel(message),
+            provider=WebDemoModel(message, provider, trace),
             tool_registry=ToolRegistry(),
             session_manager=sessions,
         )
@@ -119,18 +137,23 @@ class RequestError(Exception):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, through_turn, external_runtimes=None):
+    def __init__(self, base_url, member_id, through_turn, external_runtimes=None, provider=None):
         self.turns_url = f"{base_url.rstrip('/')}/agent-store/v1/conversations/{member_id}/turns"
         self.member_id = member_id
         self.through_turn = through_turn
         self.pending = None
         self.lock = Lock()
         self.external_runtimes = external_runtimes or {}
+        self.provider = provider
+        self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
     def read_window(self):
         if self.through_turn == 0:
             return []
-        _, body = request(f"{self.turns_url}?limit={WINDOW_SIZE}&throughTurn={self.through_turn}")
+        path = f"/agent-store/v1/conversations/{self.member_id}/turns?limit={WINDOW_SIZE}&throughTurn={self.through_turn}"
+        with self.trace.step("Demo → Actionbase", "GET turn window", method="GET", path=path) as observed:
+            status, body = request(f"{self.turns_url}?limit={WINDOW_SIZE}&throughTurn={self.through_turn}")
+            observed.update(status=status, response=body)
         return body["turns"]
 
     def state(self):
@@ -139,40 +162,58 @@ class Conversation:
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
                 "turns": self.read_window(),
+                "providerModes": [
+                    {"id": "demo", "label": "Local stub", "enabled": True},
+                    {"id": "live", "label": f"Live API · {self.provider.model}" if self.provider else "Live API",
+                     "enabled": self.provider is not None},
+                ],
                 "runtimes": [
-                    {"id": name, "label": label,
+                    {"id": name, "label": label, "liveEnabled": self.provider is not None,
                      "enabled": name == "nanobot" or name in self.external_runtimes}
                     for name, label in RUNTIME_NAMES.items()
                 ],
             }
 
-    def append(self, message, through_turn, runtime="nanobot"):
+    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo"):
         with self.lock:
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
+            if provider_mode not in {"demo", "live"} or (provider_mode == "live" and self.provider is None):
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
+            provider = self.provider if provider_mode == "live" else None
             if self.pending:
-                if (message, runtime) != self.pending[:2]:
-                    raise RequestError(HTTPStatus.CONFLICT, "Retry the previous message with the same runtime.")
+                if (message, runtime, provider_mode) != self.pending[:3]:
+                    raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
             else:
                 history = self.read_window()
-                if runtime == "nanobot":
-                    event_id, payload = asyncio.run(run_nanobot(message, history))
-                else:
-                    run_turn, executable = self.external_runtimes[runtime]
-                    try:
-                        event_id, payload = run_turn(message, history, executable)
-                    except (OSError, RuntimeError, SubprocessError, ValueError) as error:
-                        label = RUNTIME_NAMES[runtime]
-                        raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
-                self.pending = (message, runtime, {
+                def model_trace(component, action, detail):
+                    self.trace.record(component, action, **detail)
+
+                try:
+                    with self.trace.step(runtime, "Run turn", provider=provider_mode,
+                                         turnNumber=through_turn + 1, contextTurns=len(history)) as observed:
+                        if runtime == "nanobot":
+                            event_id, payload = asyncio.run(run_nanobot(message, history, provider, model_trace))
+                        else:
+                            run_turn, executable = self.external_runtimes[runtime]
+                            event_id, payload = run_turn(message, history, executable,
+                                                         provider=provider, trace=model_trace)
+                        observed.update(eventId=event_id, messages=payload["messages"])
+                except (OSError, RuntimeError, SubprocessError, ValueError, ModelError) as error:
+                    label = RUNTIME_NAMES[runtime]
+                    raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
+                self.pending = (message, runtime, provider_mode, {
                     "eventId": event_id,
                     "turnNumber": self.through_turn + 1,
                     "payload": {**payload, "runtime": runtime},
                 })
-            event = self.pending[2]
-            status, ack = request(self.turns_url, body=event)
+            event = self.pending[3]
+            with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
+                                 eventId=event["eventId"], request=event) as observed:
+                status, ack = request(self.turns_url, body=event)
+                observed.update(status=status, response=ack)
             if status != 202 or ack.get("eventId") != event["eventId"]:
                 raise RuntimeError("Agent Store returned an unexpected acknowledgment")
             self.through_turn = event["turnNumber"]
@@ -217,6 +258,8 @@ def create_handler(conversation):
             def get():
                 if self.path == "/api/state":
                     self.json_reply(HTTPStatus.OK, conversation.state())
+                elif self.path == "/api/trace":
+                    self.json_reply(HTTPStatus.OK, {"events": conversation.trace.snapshot()})
                 elif self.path in ASSETS:
                     name, content_type = ASSETS[self.path]
                     page = Path(__file__).with_name("nanobot_web") / name
@@ -239,6 +282,7 @@ def create_handler(conversation):
                     message = payload.get("message")
                     through_turn = payload.get("throughTurn")
                     runtime = payload.get("runtime", "nanobot")
+                    provider_mode = payload.get("provider", "demo")
                     if not isinstance(message, str) or not 1 <= len(message.strip()) <= MAX_MESSAGE:
                         raise ValueError("invalid message")
                     if type(through_turn) is not int or through_turn < 0:
@@ -247,9 +291,15 @@ def create_handler(conversation):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a message of 1–2,000 characters.") from None
                 if not isinstance(runtime, str) or runtime not in RUNTIME_NAMES:
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
+                if not isinstance(provider_mode, str) or provider_mode not in {"demo", "live"}:
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
                 if message.lstrip().startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
-                self.json_reply(HTTPStatus.ACCEPTED, conversation.append(message.strip(), through_turn, runtime))
+                with conversation.trace.step("Browser → Demo", "POST /api/turns",
+                                             runtime=runtime, turnNumber=through_turn + 1) as observed:
+                    result = conversation.append(message.strip(), through_turn, runtime, provider_mode)
+                    observed["status"] = 202
+                self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)
 
     return Handler
@@ -290,8 +340,12 @@ def main():
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     logger.disable("nanobot")
+    try:
+        provider = LiveProvider.from_environment()
+    except (ModelError, ValueError) as error:
+        parser.error(str(error))
     conversation = Conversation(args.base_url, args.member_id, args.through_turn,
-                                configure_runtimes(parser, args.runtime))
+                                configure_runtimes(parser, args.runtime), provider)
     with ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(conversation)) as server:
         print(f"Open http://127.0.0.1:{server.server_port} (member {args.member_id})", flush=True)
         try:

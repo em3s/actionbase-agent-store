@@ -65,6 +65,7 @@ Start the [test services](.agents/README.md) with a disposable Redis instance, a
 export ACTIONBASE_AGENT_STORE_STORAGE=slatedb
 export ACTIONBASE_AGENT_STORE_SLATE_URL=s3://actionbase-agent-store-test
 export ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI=redis://127.0.0.1:16379
+export ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS=10
 export ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:19092
 export ACTIONBASE_AGENT_STORE_KAFKA_TOPIC=nanobot-demo
 export ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID=nanobot-demo
@@ -92,6 +93,9 @@ Open `http://127.0.0.1:8090`, send a message, and then ask what you said. The
 demo model recalls the previous message from the context loaded from Agent
 Store. **Reload history** reads the same turn window a chat UI would use.
 To select another runtime, follow the [runtime setup](examples/README.md).
+The [trace inspector](examples/README.md#inspect-a-turn) shows each turn's
+model, HTTP, Kafka, Redis, and SlateDB activity. The demo supports a local
+stub and a [live model API](examples/README.md#use-a-live-model).
 
 ## What is covered
 

@@ -6,6 +6,7 @@ const send = document.querySelector("#send");
 const reload = document.querySelector("#reload");
 const status = document.querySelector("#status");
 const runtime = document.querySelector("#runtime");
+const provider = document.querySelector("#provider");
 const title = document.querySelector("#title");
 const intro = document.querySelector("#intro");
 const runtimeNote = document.querySelector("#runtime-note");
@@ -13,11 +14,32 @@ const nanobotIntro = intro.textContent;
 let throughTurn = null;
 let busy = false;
 let runtimeLabels = new Map([["nanobot", "nanobot"]]);
+let runtimeLiveEnabled = new Set();
+let providerModes = [{id: "demo", label: "Demo", enabled: true}];
+
+const traceStatus = document.querySelector("#trace-status");
+const traceTabs = [...document.querySelectorAll(".trace-tabs [role=tab]")];
+const traceView = document.querySelector("#trace-view");
+const traceTimeLabel = document.querySelector("#trace-time-label");
+const traceList = document.querySelector("#trace-events");
+const requestEvents = document.querySelector("#request-events");
+const pipelineEvents = document.querySelector("#pipeline-events");
+const traceEmpty = document.querySelector("#trace-empty");
+const traceDetail = document.querySelector("#trace-detail");
+const traceDetailEmpty = document.querySelector("#trace-detail-empty");
+const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
+const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
+let traceEvents = [];
+let traceSnapshot;
+let traceMode = "timeline";
+let selectedTrace;
+let traceRequest;
 
 function setBusy(value) {
   busy = value;
   send.disabled = busy || throughTurn === null;
   runtime.disabled = busy || throughTurn === null;
+  provider.disabled = busy || throughTurn === null;
   reload.disabled = busy;
   message.readOnly = busy;
 }
@@ -40,16 +62,38 @@ async function call(path, options) {
 
 function updateRuntime() {
   const name = runtimeLabels.get(runtime.value);
-  const builtIn = runtime.value === "nanobot";
   title.textContent = `Chat with ${name}`;
-  intro.textContent = builtIn ? nanobotIntro : "This runtime reads the shared Agent Store history before each reply.";
-  runtimeNote.textContent = builtIn ? "Local demo model" : "Configured runtime";
   message.placeholder = `Tell ${name} something to remember…`;
+  renderProviders();
+}
+
+function updateProvider() {
+  const demo = provider.value === "demo";
+  intro.textContent = demo && runtime.value === "nanobot"
+    ? nanobotIntro : "This runtime reads the shared Agent Store history before each reply.";
+  runtimeNote.textContent = demo ? "Local demo model" : "Live API model";
+}
+
+function renderProviders() {
+  const selected = provider.value || "demo";
+  const options = providerModes.map(({id, label, enabled}) => {
+    const available = enabled && (id !== "live" || runtimeLiveEnabled.has(runtime.value));
+    let text = label;
+    if (!enabled) text = `${label} (setup required)`;
+    else if (!available) text = `${label} (unsupported by runtime)`;
+    const option = new Option(text, id);
+    option.disabled = !available;
+    return option;
+  });
+  provider.replaceChildren(...options);
+  provider.value = options.some((option) => option.value === selected && !option.disabled) ? selected : "demo";
+  updateProvider();
 }
 
 function renderRuntimes(runtimes) {
   const selected = runtime.value;
   runtimeLabels = new Map(runtimes.map(({id, label}) => [id, label]));
+  runtimeLiveEnabled = new Set(runtimes.filter(({liveEnabled}) => liveEnabled).map(({id}) => id));
   runtime.replaceChildren(...runtimes.map(({id, label, enabled}) => {
     const option = new Option(enabled ? label : `${label} (setup required)`, id);
     option.disabled = !enabled;
@@ -103,6 +147,7 @@ async function refresh() {
   }
   throughTurn = state.throughTurn;
   member.textContent = `Member ${state.memberId}`;
+  providerModes = state.providerModes ?? providerModes;
   renderRuntimes(state.runtimes);
   render(state.turns);
   const count = state.turns.length;
@@ -132,7 +177,7 @@ form.addEventListener("submit", async (event) => {
     const result = await call("/api/turns", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({message: text, throughTurn, runtime: runtime.value}),
+      body: JSON.stringify({message: text, throughTurn, runtime: runtime.value, provider: provider.value}),
     });
     accepted = true;
     throughTurn = result.throughTurn;
@@ -143,9 +188,181 @@ form.addEventListener("submit", async (event) => {
   } finally {
     setBusy(false);
     message.focus();
+    refreshTrace();
   }
 });
 
+function renderTraceDetail() {
+  traceDetailEmpty.hidden = Boolean(selectedTrace);
+  traceDetail.hidden = !selectedTrace;
+  if (!selectedTrace) return;
+  const submission = selectedTrace.eventId && (isPipelineStep(selectedTrace) || selectedTrace.component === "Actionbase")
+    ? traceEvents.findLast((event) =>
+      event.eventId === selectedTrace.eventId && event.memberId === selectedTrace.memberId
+      && event.component === "Demo → Actionbase" && event.action === "POST turn completed")
+    : undefined;
+  const details = submission?.detail.request ? {
+    ...selectedTrace,
+    relatedRequest: {
+      source: "Turn submitted by the browser demo (Demo → Actionbase)",
+      body: submission.detail.request,
+    },
+  } : selectedTrace;
+  const contents = JSON.stringify(details, null, 2);
+  if (traceDetail.textContent !== contents) traceDetail.textContent = contents;
+}
+
+function inspectTrace(event, row) {
+  selectedTrace = event;
+  traceList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+  row?.setAttribute("aria-pressed", "true");
+  renderTraceDetail();
+  traceDetail.scrollTop = 0;
+}
+
+function isPipelineStep({component, action}) {
+  return pipelineComponents.has(component) || (component === "Actionbase" && action === "merge");
+}
+
+function traceOutcome({component, action, detail}) {
+  if (component === "Redis") {
+    if (action === "read") return detail.status;
+    if (action === "cache.append" && Number.isInteger(detail.configuredTtlSeconds)) {
+      return `TTL setting ${detail.configuredTtlSeconds} s`;
+    }
+  }
+  if (component === "Actionbase" && action === "merge" && Number.isInteger(detail.servedFromRedis)) {
+    return `Redis ${detail.servedFromRedis} · SlateDB ${detail.servedFromSlateDB}`;
+  }
+  return undefined;
+}
+
+function renderTraceLane(list, events) {
+  const scrollTop = list.scrollTop;
+  const lastRowVisible = list.scrollHeight - scrollTop - list.clientHeight < 24;
+  const first = traceEvents[0]?.at ?? 0;
+  const extent = (traceEvents.at(-1)?.at ?? first) - first;
+  const rows = document.createDocumentFragment();
+  const activeRow = list.contains(document.activeElement) ? document.activeElement : null;
+  let focusRow;
+  for (const [index, trace] of events.entries()) {
+    const elapsed = trace.at - first;
+    const item = document.createElement("li");
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "trace-row";
+    row.setAttribute("aria-pressed", trace === selectedTrace ? "true" : "false");
+    row.setAttribute("aria-controls", "trace-detail");
+    row.addEventListener("click", () => inspectTrace(trace, row));
+    if (activeRow === list.children[index]?.firstElementChild) focusRow = row;
+
+    const label = document.createElement("span");
+    label.className = "trace-label";
+    const component = document.createElement("span");
+    component.className = "trace-component";
+    component.textContent = trace.component;
+    const action = document.createElement("span");
+    action.className = "trace-action";
+    action.textContent = trace.action;
+    label.append(component, action);
+    const outcome = traceOutcome(trace);
+    if (outcome) {
+      const status = document.createElement("span");
+      status.className = "trace-outcome";
+      status.textContent = outcome;
+      label.append(status);
+    }
+
+    const clock = document.createElement("span");
+    clock.className = "trace-clock";
+    if (traceMode === "timeline") {
+      const bar = document.createElement("progress");
+      bar.max = Math.max(extent, 1);
+      bar.value = elapsed;
+      bar.setAttribute("aria-hidden", "true");
+      clock.textContent = `+${elapsed.toLocaleString("en-US")} ms`;
+      clock.append(bar);
+    } else {
+      clock.textContent = `${timeFormat.format(trace.at)}.${String(trace.at % 1000).padStart(3, "0")}`;
+    }
+    row.append(label, clock);
+    item.append(row);
+    rows.append(item);
+  }
+  list.replaceChildren(rows);
+  list.nextElementSibling.hidden = events.length > 0;
+  list.scrollTop = lastRowVisible ? list.scrollHeight : scrollTop;
+  if (activeRow) (focusRow ?? traceTabs.find((tab) => tab.dataset.view === traceMode)).focus({preventScroll: true});
+}
+
+function renderTrace() {
+  const requests = [];
+  const pipeline = [];
+  for (const event of traceEvents) {
+    (isPipelineStep(event) ? pipeline : requests).push(event);
+  }
+  traceList.hidden = traceEvents.length === 0;
+  traceEmpty.hidden = !traceList.hidden;
+  renderTraceLane(requestEvents, requests);
+  renderTraceLane(pipelineEvents, pipeline);
+}
+
+function selectTraceTab(tab) {
+  traceMode = tab.dataset.view;
+  for (const traceTab of traceTabs) {
+    traceTab.setAttribute("aria-selected", String(traceTab === tab));
+    traceTab.tabIndex = traceTab === tab ? 0 : -1;
+  }
+  traceView.setAttribute("aria-labelledby", tab.id);
+  traceTimeLabel.textContent = traceMode === "timeline" ? "Elapsed" : "Local time";
+  renderTrace();
+}
+
+function refreshTrace() {
+  if (traceRequest) return traceRequest;
+  traceRequest = call("/api/trace", {cache: "no-store", signal: AbortSignal.timeout(5000)})
+    .then(({events}) => {
+      const snapshot = JSON.stringify(events);
+      traceStatus.textContent = `${events.length} ${events.length === 1 ? "event" : "events"} · Recording`;
+      traceStatus.classList.remove("error");
+      traceEmpty.textContent = "No events recorded yet.";
+      if (snapshot === traceSnapshot) return;
+      traceSnapshot = snapshot;
+      traceEvents = events.sort((left, right) => left.at - right.at);
+      if (selectedTrace) {
+        const selected = JSON.stringify(selectedTrace);
+        selectedTrace = traceEvents.find((event) => JSON.stringify(event) === selected);
+        renderTraceDetail();
+      }
+      renderTrace();
+    })
+    .catch(() => {
+      traceStatus.textContent = "Connection lost · Retrying";
+      traceStatus.classList.add("error");
+      traceEmpty.textContent = "Waiting for the trace endpoint…";
+    })
+    .finally(() => { traceRequest = null; });
+  return traceRequest;
+}
+
+async function pollTrace() {
+  await refreshTrace();
+  setTimeout(pollTrace, busy ? 200 : 1000);
+}
+
+for (const [index, tab] of traceTabs.entries()) {
+  tab.addEventListener("click", () => selectTraceTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? traceTabs[0]
+      : event.key === "End" ? traceTabs.at(-1) : traceTabs[1 - index];
+    selectTraceTab(next);
+    next.focus();
+  });
+}
 reload.addEventListener("click", load);
 runtime.addEventListener("change", updateRuntime);
+provider.addEventListener("change", updateProvider);
 load();
+pollTrace();

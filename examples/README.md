@@ -59,6 +59,37 @@ history to read the stored conversation through Agent Store.
 To reopen a conversation after restarting the demo, pass its
 `--member-id` and the last accepted turn as `--through-turn`.
 
+## Inspect a turn
+
+Set `ACTIONBASE_AGENT_STORE_TRACE_FILE` to the same absolute JSONL path in
+the Agent Store, external worker, and web demo environments before starting
+them. Use a private local file, for example `mktemp` with a restrictive
+umask. Embedded workers use the server's setting.
+
+**Timeline** shows elapsed time. **Logs** shows wall-clock timestamps.
+Both views separate the request path from the data pipeline.
+Select a row to inspect the payload or details observed at that step.
+The demo records model requests and replies, the Actionbase HTTP request,
+and the returned turn window. Server and worker records add Kafka
+partitions and offsets, Redis outcomes, and SlateDB durability. Keep the
+demo local. Its panel can display the text of your conversation.
+
+For a cache-expiry demo, set
+`ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS=10` on the Agent
+Store server before starting it. Send a message and reload history while
+the turn is cached. After ten seconds without a new turn, reload again.
+The new read shows a Redis miss and a SlateDB hit for the same history.
+The default TTL is one hour. The browser contract's `--expire-cache`
+option checks this sequence without deleting the Redis key.
+
+## Use a live model
+
+Set `ACTIONBASE_DEMO_API_KEY` and `ACTIONBASE_DEMO_MODEL` in the web demo's
+environment. The default endpoint is OpenAI. Set `ACTIONBASE_DEMO_API_BASE`
+to use another OpenAI-compatible Chat Completions endpoint. Choose **Live API**
+in the model selector. **Local stub** remains available in the same session.
+The web demo keeps the bearer key on the server and excludes it from traces.
+
 The [browser contract](../contracts/README.md#optional-browser-contract)
 accepts the same runtime flags and verifies that each runtime can continue
 the conversation after a cold restart.

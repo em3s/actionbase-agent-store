@@ -75,9 +75,32 @@ private fun HttpClient.apply(endpoint: URI, token: String, body: ByteArray) {
         .header("Content-Type", "application/json")
         .POST(HttpRequest.BodyPublishers.ofByteArray(body))
         .build()
-    val response = send(request, HttpResponse.BodyHandlers.ofInputStream())
-    response.body().use {
-        check(response.statusCode() == 204) { "Internal apply returned HTTP ${response.statusCode()}" }
+    val events = ConversationTrace.events(body)
+    events.forEach { event ->
+        event.record("Streaming worker", "apply.request") {
+            mapOf("path" to endpoint.path, "batchSize" to events.size)
+        }
+    }
+    val startedAt = System.nanoTime()
+    var status: Int? = null
+    try {
+        val response = send(request, HttpResponse.BodyHandlers.ofInputStream())
+        status = response.statusCode()
+        response.body().use {
+            check(status == 204) { "Internal apply returned HTTP $status" }
+        }
+    } finally {
+        val duration = elapsedMillis(startedAt)
+        events.forEach { event ->
+            event.record("Streaming worker", "apply.http") {
+                mapOf(
+                    "path" to endpoint.path,
+                    "batchSize" to events.size,
+                    "status" to (status ?: "unavailable"),
+                    "durationMs" to duration,
+                )
+            }
+        }
     }
 }
 

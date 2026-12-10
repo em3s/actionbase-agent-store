@@ -51,6 +51,12 @@ fun main(args: Array<String>) {
             "ACTIONBASE_AGENT_STORE_CONVERSATION_MAX_TURNS must be between 1 and 10000"
         }
     } else 0
+    val cacheTtlSeconds = if (conversationWrite) {
+        val value = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS") ?: "3600"
+        requireNotNull(value.toIntOrNull()?.takeIf { it > 0 }) {
+            "ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS must be positive"
+        }
+    } else 3600
     val storage = if (mode == "memory") MemoryAgentStoreStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
@@ -61,7 +67,8 @@ fun main(args: Array<String>) {
     val ingress = if (conversationWrite) ConversationIngress(
         checkNotNull(relaySettings).bootstrapServers,
         relaySettings.topic,
-        createConversationCache(checkNotNull(conversationRedis), maxCachedTurns),
+        createConversationCache(checkNotNull(conversationRedis), maxCachedTurns, cacheTtlSeconds),
+        cacheTtlSeconds,
     ) else null
     val relayFailed = AtomicBoolean(false)
     val apply: (ByteArray) -> Unit = { bytes -> applyRelayEvent(bytes, storage, api::apply) }

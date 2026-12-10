@@ -10,14 +10,17 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def run_turn(message, turns, executable):
+def run_turn(message, turns, executable, *, provider=None, trace=None):
     from .stub_model import openai_stub
 
     python = shutil.which(executable)
     if not python:
         raise RuntimeError("Set the Hermes executable to its installed Python interpreter.")
     history = [item for turn in turns for item in turn["payload"]["messages"]]
-    with TemporaryDirectory(prefix="hermes-demo-") as home, openai_stub(message, turns) as base_url:
+    with (
+        TemporaryDirectory(prefix="hermes-demo-") as home,
+        openai_stub(message, turns, provider=provider, trace=trace) as base_url,
+    ):
         hermes_home = Path(home, ".hermes")
         hermes_home.mkdir()
         Path(hermes_home, "config.yaml").write_text(json.dumps({

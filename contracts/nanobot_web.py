@@ -7,6 +7,7 @@
 
 import argparse
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 from urllib.error import URLError
 from urllib.request import urlopen
+from unittest.mock import patch
 
 from playwright.sync_api import Error as PlaywrightError, expect as browser_expect, sync_playwright
 
@@ -43,7 +45,7 @@ RUNTIME_LABELS = {
 
 class NanobotBrowserContract(ExternalWorkerContract):
     def __init__(self, server, kafka_bin, bootstrap, store_port, demo_port, browser_channel,
-                 runtime, runtime_paths, logs):
+                 runtime, runtime_paths, logs, expire_cache=False):
         super().__init__(server, kafka_bin, bootstrap, store_port, logs)
         self.demo_port = demo_port
         self.demo_url = f"http://127.0.0.1:{demo_port}"
@@ -51,6 +53,9 @@ class NanobotBrowserContract(ExternalWorkerContract):
         self.browser_channel = browser_channel
         self.runtime = runtime
         self.runtime_paths = runtime_paths
+        self.expire_cache = expire_cache
+        if expire_cache:
+            self.external["ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS"] = "10"
 
     @contextmanager
     def demo(self, through_turn):
@@ -111,6 +116,42 @@ class NanobotBrowserContract(ExternalWorkerContract):
         else:
             browser_expect(page.locator(".message-body")).to_have_count(0)
 
+    def verify_trace(self, page):
+        expected = {
+            ("Kafka", "publish.ack"), ("Kafka", "offset.commit"),
+            ("Redis", "cache.append"), ("SlateDB", "persist"),
+            ("Streaming worker", "apply.http"),
+        }
+
+        def observed():
+            with urlopen(f"{self.demo_url}/api/trace", timeout=2) as response:
+                events = json.load(response)["events"]
+            actors = {(event["component"], event["action"]) for event in events}
+            turn = next((event for event in events
+                         if event["component"] == "Demo → Actionbase"
+                         and event["action"] == "POST turn completed"), None)
+            return expected <= actors and turn is not None and THIRD[0] in json.dumps(turn)
+
+        eventually("the recorded pipeline trace and turn payload", observed)
+        browser_expect(page.get_by_text("publish.ack", exact=True).first).to_be_visible()
+
+    def verify_demo_expiry(self, page, transcript):
+        def has_source(redis_rows, slate_rows=None):
+            with urlopen(f"{self.demo_url}/api/trace", timeout=2) as response:
+                events = json.load(response)["events"]
+            return any(event["action"] == "merge"
+                       and event["detail"].get("throughTurn") == 2
+                       and event["detail"].get("servedFromRedis") == redis_rows
+                       and (slate_rows is None or event["detail"].get("servedFromSlateDB") == slate_rows)
+                       for event in events)
+
+        eventually("the warm read uses Redis", lambda: has_source(2))
+        eventually("the demo Redis stream expires",
+                   lambda: self.cache("inspect", member=self.member)["ttl"] == -2, timeout=20)
+        page.locator("#reload").click()
+        self.transcript(page, transcript)
+        eventually("the refreshed history comes from SlateDB", lambda: has_source(0, 2))
+
     def submit(self, page, pair, previous=()):
         page.locator("#runtime").select_option(self.runtime)
         page.locator("#message").fill(pair[0])
@@ -140,7 +181,10 @@ class NanobotBrowserContract(ExternalWorkerContract):
                             cache = self.cache("inspect", member=self.member)
                             expect([entry["id"] for entry in cache["entries"]], ["1-1", "2-1"],
                                    "the browser turns were cached before removal")
-                            expect(self.cache("clear", member=self.member), 1, "only this member's test stream removed")
+                            if self.expire_cache:
+                                self.verify_demo_expiry(page, (*FIRST, *SECOND))
+                            else:
+                                expect(self.cache("clear", member=self.member), 1, "only this member's test stream removed")
                             expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
                                    "Redis has no cached turns before restart")
 
@@ -152,6 +196,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                                    "browser rehydration did not use a warm Redis stream")
                             self.submit(page, THIRD, (*FIRST, *SECOND))
                             self.wait_offset(3, worker)
+                            self.verify_trace(page)
                             expect(errors, [], "browser runtime errors")
                 finally:
                     browser.close()
@@ -173,6 +218,8 @@ def main():
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Add a real runtime to the browser test. Repeat to test multiple runtimes.")
     parser.add_argument("--only", choices=tuple(RUNTIME_LABELS), help="Test only this configured runtime.")
+    parser.add_argument("--expire-cache", action="store_true",
+                        help="Use a ten-second cache TTL and verify live refresh after natural expiry.")
     parser.add_argument(
         "--server", type=Path,
         default=REPO / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
@@ -201,10 +248,11 @@ def main():
         logs = Path(tempfile.mkdtemp(prefix=f"agent-store-{target}-browser-contract-"))
         contract = NanobotBrowserContract(
             args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap,
-            args.store_port, args.demo_port, args.browser_channel, target, runtime_paths, logs,
+            args.store_port, args.demo_port, args.browser_channel, target, runtime_paths, logs, args.expire_cache,
         )
         try:
-            contract.run()
+            with patch.dict(os.environ, {"ACTIONBASE_AGENT_STORE_TRACE_FILE": str(logs / "trace.jsonl")}):
+                contract.run()
         except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
             print(f"{RUNTIME_LABELS[target]} browser contract failed: {error}\n"
                   f"Topic: {contract.topic}\nLogs: {logs}", file=sys.stderr)

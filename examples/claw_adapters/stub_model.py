@@ -1,10 +1,12 @@
-"""Local deterministic model used to verify what a demo runtime sends."""
+"""Loopback model for demo runtimes, with optional live provider forwarding."""
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Lock, Thread
 from urllib.parse import urlsplit
+
+from .provider import ModelError, trace_event
 
 MAX_REQUEST_BYTES = 1024 * 1024
 COMPLETIONS = "/v1/chat/completions"
@@ -80,7 +82,7 @@ def _verify_messages(messages, expected_history, message):
 
 
 @contextmanager
-def openai_stub(message, turns, *, model="demo-model"):
+def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     Accepts structured chat history, the demo JSON prompt, or a role-labelled
@@ -92,9 +94,11 @@ def openai_stub(message, turns, *, model="demo-model"):
     reply = f"You said: {message}"
     if history:
         reply += f"\n\nPrevious message: {history[-2]['content']}"
+    conversation = [*history, {"role": "user", "content": message}]
     proof_lock = Lock()
     verified = 0
     rejection = None
+    provider_failure = None
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -122,7 +126,7 @@ def openai_stub(message, turns, *, model="demo-model"):
             }]})
 
         def do_POST(self):
-            nonlocal verified, rejection
+            nonlocal verified, rejection, provider_failure
             if urlsplit(self.path).path != COMPLETIONS:
                 self._json(404, {"error": {"message": "Unknown demo endpoint"}})
                 return
@@ -147,9 +151,27 @@ def openai_stub(message, turns, *, model="demo-model"):
 
             with proof_lock:
                 verified += 1
+            if provider is not None:
+                options = body.get("stream_options")
+                try:
+                    content_type, response, _ = provider.request(
+                        conversation, stream=body.get("stream") is True,
+                        include_usage=isinstance(options, dict) and options.get("include_usage") is True,
+                        trace=trace,
+                    )
+                except ModelError as error:
+                    with proof_lock:
+                        provider_failure = error
+                    self._json(502, {"error": {"message": str(error), "type": "model_error"}})
+                    return
+                self._send(200, content_type, response)
+                return
+
+            trace_event(trace, "stub", "Request completion", payload=conversation)
             requested_model = body.get("model")
             model_id = requested_model if isinstance(requested_model, str) and requested_model else model
             metadata = {"id": "chatcmpl-local-demo", "created": 0, "model": model_id}
+            trace_event(trace, "stub", "Completion received", status=200, payload=reply)
             if body.get("stream") is True:
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
@@ -179,9 +201,11 @@ def openai_stub(message, turns, *, model="demo-model"):
             yield f"http://127.0.0.1:{server.server_port}/v1"
             with proof_lock:
                 if rejection:
-                    raise AssertionError(f"Local model rejected the runtime request: {rejection}")
+                    raise RuntimeError(f"Local model rejected the runtime request: {rejection}")
                 if not verified:
-                    raise AssertionError("The runtime did not complete a verified call to the local model")
+                    raise RuntimeError("The runtime did not complete a verified call to the local model")
         finally:
             server.shutdown()
             thread.join()
+            if provider_failure is not None:
+                raise provider_failure

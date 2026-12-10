@@ -56,13 +56,29 @@ internal fun startKafkaPartitionRelay(
                 for (partition in polled.partitions()) {
                     if (stopping.get()) break
                     val records = polled.records(partition)
+                    val traced = if (ConversationTrace.enabled) {
+                        records.mapNotNull { record ->
+                            ConversationTrace.events(record.value()).singleOrNull()?.let { it to record.offset() }
+                        }
+                    } else emptyList()
+                    val nextOffset = records.last().offset() + 1
+                    traced.forEach { (event, offset) ->
+                        event.record("Kafka", "consume") {
+                            mapOf("partition" to partition.partition(), "offset" to offset, "batchSize" to records.size)
+                        }
+                    }
                     try {
                         apply(records.map { requireNotNull(it.value()) { "Kafka event value is required" } })
-                        consumer.commitSync(mapOf(partition to OffsetAndMetadata(records.last().offset() + 1)))
+                        consumer.commitSync(mapOf(partition to OffsetAndMetadata(nextOffset)))
                     } catch (failure: WakeupException) {
                         throw failure
                     } catch (failure: Exception) {
                         throw IllegalStateException("Kafka apply failed at $partition from offset ${records.first().offset()}", failure)
+                    }
+                    traced.forEach { (event, offset) ->
+                        event.record("Kafka", "offset.commit") {
+                            mapOf("partition" to partition.partition(), "offset" to offset, "nextOffset" to nextOffset)
+                        }
                     }
                 }
             }

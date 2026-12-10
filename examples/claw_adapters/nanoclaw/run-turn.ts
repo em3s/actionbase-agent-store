@@ -1,10 +1,38 @@
 import { Database } from "bun:sqlite";
 import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from "./mailbox-schema";
 
 type Message = { role: "user" | "assistant"; content: string };
 
-const input = await Bun.stdin.json() as { message: string; history: Message[] };
+// In live mode, model requests use this line protocol so the container can
+// keep its isolated network and the provider key can stay on the host.
+const stdin = createInterface({ input: process.stdin });
+const lines = stdin[Symbol.asyncIterator]();
+const input = JSON.parse((await lines.next()).value) as {
+  message: string; history: Message[]; live?: boolean;
+};
+if (!input.live) stdin.close();
+
+let modelQueue = Promise.resolve();
+function liveCompletion(): Promise<string> {
+  const request = modelQueue.then(async () => {
+    console.log(JSON.stringify({ providerRequest: true }));
+    const response = await lines.next();
+    if (response.done) throw new Error("The host model bridge disconnected");
+    const { reply } = JSON.parse(response.value);
+    if (typeof reply !== "string" || !reply.trim()) throw new Error("The host model did not return text");
+    return reply;
+  });
+  modelQueue = request.then(() => {}, () => {});
+  return request;
+}
+
+function textContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.flatMap(block => typeof block?.text === "string" ? [block.text] : []).join("\n");
+}
 const messageId = crypto.randomUUID();
 const timestamp = new Date().toISOString();
 const inbox = new Database("/workspace/inbound.db");
@@ -42,6 +70,7 @@ function escapeXml(text: string): string {
 }
 
 const previous = input.history.findLast(item => item.role === "user")?.content;
+const modelCalls: string[] = [];
 const endpoint = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -53,8 +82,7 @@ const endpoint = Bun.serve({
       model: string; stream?: boolean; messages: { role: string; content: unknown }[];
     };
     const prompt = body.messages.filter(item => item.role === "user")
-      .flatMap(item => typeof item.content === "string" ? [item.content] :
-        Array.isArray(item.content) ? item.content.map(block => block.text ?? "") : [])
+      .map(item => textContent(item.content))
       .join("\n");
     if (!prompt.includes(escapeXml(input.message)) ||
         (previous && (!prompt.includes("<dm-history") || !prompt.includes(escapeXml(previous))))) {
@@ -63,7 +91,19 @@ const endpoint = Bun.serve({
       }, { status: 400 });
     }
 
-    const reply = `You said: ${input.message}${previous ? `\n\nPrevious message: ${previous}` : ""}`;
+    let reply: string;
+    if (input.live) {
+      try {
+        reply = await liveCompletion();
+      } catch {
+        return Response.json({
+          type: "error", error: { type: "api_error", message: "The host model bridge failed" },
+        }, { status: 502 });
+      }
+    } else {
+      reply = `You said: ${input.message}${previous ? `\n\nPrevious message: ${previous}` : ""}`;
+      modelCalls.push(reply);
+    }
     const text = `<message to="web">${escapeXml(reply)}</message>`;
     const message = {
       id: "msg_agent_store_demo",
@@ -121,7 +161,7 @@ try {
     if (row) {
       const content = JSON.parse(row.content);
       if (content.failureNotice || typeof content.text !== "string") break;
-      console.log(JSON.stringify({ inReplyTo: row.in_reply_to, text: content.text }));
+      console.log(JSON.stringify({ inReplyTo: row.in_reply_to, text: content.text, modelCalls }));
       process.exitCode = 0;
       break;
     }
@@ -129,6 +169,8 @@ try {
   }
   if (process.exitCode !== 0) throw new Error("NanoClaw did not deliver the demo reply");
 } finally {
+  stdin.close();
+  process.stdin.pause();
   runner.kill();
   await runner.exited;
   endpoint.stop(true);
