@@ -104,7 +104,10 @@ Graph contracts run against both Redis and SlateDB on MinIO. The conversation co
 
 ## Direction
 
-The throughput goal is tens of thousands of conversation turns per minute.
+[Actionbase reports a production peak of about two million requests per minute](https://kakao.github.io/actionbase/operations/benchmarks/#production-traffic).
+Agent Store targets comparable request throughput for conversation workloads.
+The plan is to shard by conversation ID, keeping each conversation on one
+Kafka partition and one SlateDB shard, with one writer per shard.
 
 Conversations are the first workload. The longer-term goal is one primary database API for an entire agent service, with no separate MySQL or PostgreSQL application database. That includes indexing, querying, durable updates, and recovery for conversations and the service's other data.
 
