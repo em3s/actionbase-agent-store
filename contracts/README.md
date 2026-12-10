@@ -154,3 +154,12 @@ parent. That case runs against the v3 reference baseline:
 ```sh
 python3 -B contracts/metadata_lifecycle.py check --with-inactive-child --base-url http://127.0.0.1:18731
 ```
+
+## Table lifecycle
+
+`table_lifecycle.py check` verifies comment and active-state updates,
+listing filters, graph rejection while the table or parent is unavailable,
+and metadata deletion. It recreates the table at the original datastore
+address and checks that the written edges return with the new descriptor.
+The dual-backend runner repeats the reads after restarting the server,
+and exercises database deletion with an inactive child descriptor.

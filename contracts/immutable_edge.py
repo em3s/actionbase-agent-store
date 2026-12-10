@@ -27,7 +27,7 @@ class Contract:
         self.tables = f"/graph/v3/databases/{quote(database, safe='')}/tables"
         self.edges = f"{self.tables}/{TABLE}/edges"
 
-    def request(self, method, path, expected_status=200, body=None):
+    def request(self, method, path, expected_status=200, body=None, *, empty_response=False):
         headers = {"Accept": "application/json"}
         data = None
         if body is not None:
@@ -45,6 +45,8 @@ class Contract:
                 status = error.code
                 payload = error.read()
         expect(status, expected_status, f"{method} {path} ({payload[:600]!r})")
+        if empty_response:
+            expect(payload, b"", f"{method} {path} body")
         if status == 200 and payload:
             return json.loads(payload)
         return None

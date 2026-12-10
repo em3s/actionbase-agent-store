@@ -2,10 +2,7 @@
 """Check v3 database updates, deactivation guards, deletion, and persisted status."""
 
 import argparse
-import json
 import sys
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from immutable_edge import Contract, expect
@@ -29,18 +26,7 @@ class DatabaseLifecycleContract(Contract):
         return f"{DATABASES}/{self.name(suffix)}"
 
     def expect_empty(self, method, path, status, body=None):
-        data = json.dumps(body).encode() if body is not None else None
-        headers = {"Content-Type": "application/json"} if body is not None else {}
-        if self.authorization:
-            headers["Authorization"] = self.authorization
-        request = Request(self.base_url + path, data=data, headers=headers, method=method)
-        try:
-            response = urlopen(request, timeout=15)
-        except HTTPError as error:
-            response = error
-        with response:
-            expect(response.status, status, f"{method} {path} status")
-            expect(response.read(), b"", f"{method} {path} body")
+        self.request(method, path, expected_status=status, body=body, empty_response=True)
 
     def descriptor(self, body, suffix, active, comment):
         expect(body["database"], self.name(suffix), f"{suffix} descriptor name")

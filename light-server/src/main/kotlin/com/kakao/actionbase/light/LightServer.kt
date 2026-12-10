@@ -38,7 +38,8 @@ fun main() {
     val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
-    val api = ImmutableEdgeApi(storage)
+    val catalog = MetadataCatalog(storage)
+    val api = ImmutableEdgeApi(storage, catalog)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
     val ingress = if (conversationWrite) ConversationIngress(
         checkNotNull(relaySettings).bootstrapServers,
@@ -55,7 +56,7 @@ fun main() {
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, mode, relayFailed.get(), conversationRead, ingress)
+                val response = route(exchange, api, catalog, mode, relayFailed.get(), conversationRead, ingress)
                 if (response is StatusResponse) {
                     val body = response.body
                     if (body == null) exchange.sendResponseHeaders(response.status, -1)
@@ -117,6 +118,7 @@ private data class StatusResponse(val status: Int, val body: Any? = null)
 private fun route(
     exchange: HttpExchange,
     api: ImmutableEdgeApi,
+    catalog: MetadataCatalog,
     storageMode: String,
     relayFailed: Boolean,
     conversationRead: ConversationRead?,
@@ -145,26 +147,33 @@ private fun route(
         return mapOf("type" to storageMode.uppercase(), "configuration" to emptyMap<String, Any>())
     }
     if (path.take(3) != listOf("graph", "v3", "databases")) throw HttpFailure(404, "Unknown route")
-    if (path.size == 3 && method == "POST") return api.createDatabase(exchange.body())
-    if (path.size == 3 && method == "GET") return api.databases(exchange.queryParameters()["status"])
+    if (path.size == 3 && method == "POST") return catalog.createDatabase(exchange.body())
+    if (path.size == 3 && method == "GET") return catalog.databases(exchange.queryParameters()["status"])
     val database = path.getOrNull(3) ?: throw HttpFailure(404, "Unknown route")
-    if (path.size == 4 && method == "GET") return api.database(database)
+    if (path.size == 4 && method == "GET") return catalog.database(database)
     if (path.size == 4 && method == "PUT") {
-        return api.updateDatabase(database, exchange.body()) ?: StatusResponse(404)
+        return catalog.updateDatabase(database, exchange.body()) ?: StatusResponse(404)
     }
     if (path.size == 4 && method == "DELETE") {
-        api.deleteDatabase(database)
+        catalog.deleteDatabase(database)
         return StatusResponse(204)
     }
     if (path.getOrNull(4) != "tables") throw HttpFailure(404, "Unknown route")
-    if (path.size == 5 && method == "POST") return api.createTable(database, exchange.body())
-    if (path.size == 5 && method == "GET") return api.tables(database, exchange.queryParameters()["status"])
+    if (path.size == 5 && method == "POST") return catalog.createTable(database, exchange.body())
+    if (path.size == 5 && method == "GET") return catalog.tables(database, exchange.queryParameters()["status"])
     val table = path.getOrNull(5) ?: throw HttpFailure(404, "Unknown route")
-    if (path.size == 6 && method == "GET") return api.table(database, table)
+    if (path.size == 6 && method == "GET") return catalog.table(database, table)
+    if (path.size == 6 && method == "PUT") {
+        return catalog.updateTable(database, table, exchange.body()) ?: StatusResponse(404)
+    }
+    if (path.size == 6 && method == "DELETE") {
+        catalog.deleteTable(database, table)
+        return StatusResponse(204)
+    }
     if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
     if (path.size == 7 && method == "POST") return api.append(database, table, exchange.body())
     if (path.size == 8 && path[7] == "get" && method == "POST") {
-        api.table(database, table)
+        catalog.activeTable(database, table)
         throw HttpFailure(400, "Point lookup is unavailable for immutable edges")
     }
     if (path.size == 9 && path[7] == "scan" && method == "GET") {
