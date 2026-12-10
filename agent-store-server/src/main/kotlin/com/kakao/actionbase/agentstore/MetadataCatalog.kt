@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -6,8 +6,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 
 internal class MetadataCatalog(
-    private val storage: LightStorage,
-    val tenant: String = System.getenv("LIGHT_TENANT") ?: "local",
+    private val storage: AgentStoreStorage,
+    val tenant: String = System.getenv("ACTIONBASE_AGENT_STORE_TENANT") ?: "local",
 ) {
     private data class CatalogChange<out T>(
         val result: T,

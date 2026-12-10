@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
@@ -13,31 +13,32 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal val json = ObjectMapper()
+private val edgePointParameter = Regex("(source|target)(?:\\[\\d*\\])?")
 internal class HttpFailure(val status: Int, message: String) : RuntimeException(message)
 
 fun main() {
-    val mode = System.getenv("LIGHT_STORAGE") ?: "memory"
+    val mode = System.getenv("ACTIONBASE_AGENT_STORE_STORAGE") ?: "memory"
     val relaySettings = RelaySettings.fromEnvironment(mode)
-    val conversationRedis = System.getenv("LIGHT_CONVERSATION_REDIS_URI")
+    val conversationRedis = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI")
     if (conversationRedis != null) {
-        require(mode == "slatedb") { "Conversation reads require LIGHT_STORAGE=slatedb" }
-        require(conversationRedis.isNotBlank()) { "LIGHT_CONVERSATION_REDIS_URI must be nonblank" }
+        require(mode == "slatedb") { "Conversation reads require ACTIONBASE_AGENT_STORE_STORAGE=slatedb" }
+        require(conversationRedis.isNotBlank()) { "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI must be nonblank" }
     }
-    val writeSetting = System.getenv("LIGHT_CONVERSATION_WRITE_ENABLED")
+    val writeSetting = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED")
     require(writeSetting == null || writeSetting == "true" || writeSetting == "false") {
-        "LIGHT_CONVERSATION_WRITE_ENABLED must be true or false"
+        "ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED must be true or false"
     }
     val conversationWrite = writeSetting == "true"
     val maxCachedTurns = if (conversationWrite) {
         require(conversationRedis != null && relaySettings != null) { "Conversation writes require Redis and Kafka configuration" }
-        val value = System.getenv("LIGHT_CONVERSATION_MAX_TURNS") ?: "100"
+        val value = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_MAX_TURNS") ?: "100"
         requireNotNull(value.toIntOrNull()?.takeIf { it in 1..10_000 }) {
-            "LIGHT_CONVERSATION_MAX_TURNS must be between 1 and 10000"
+            "ACTIONBASE_AGENT_STORE_CONVERSATION_MAX_TURNS must be between 1 and 10000"
         }
     } else 0
-    val storage = if (mode == "memory") MemoryLightStorage() else createStorage(mode)
+    val storage = if (mode == "memory") MemoryAgentStoreStorage() else createStorage(mode)
     val executor = Executors.newVirtualThreadPerTaskExecutor()
-    val server = HttpServer.create(InetSocketAddress(System.getenv("LIGHT_HOST") ?: "127.0.0.1", System.getenv("LIGHT_PORT")?.toInt() ?: 8080), 0)
+    val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
     val catalog = MetadataCatalog(storage)
     val api = ImmutableEdgeApi(storage, catalog)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
@@ -72,7 +73,7 @@ fun main() {
             } catch (failure: IllegalArgumentException) {
                 exchange.respond(400, mapOf("message" to failure.message))
             } catch (failure: Exception) {
-                System.getLogger("ActionbaseLight").log(System.Logger.Level.ERROR, "Request failed", failure)
+                System.getLogger("ActionbaseAgentStore").log(System.Logger.Level.ERROR, "Request failed", failure)
                 exchange.respond(500, mapOf("message" to "Request failed"))
             }
         }
@@ -100,14 +101,14 @@ fun main() {
 private data class RelaySettings(val bootstrapServers: String, val topic: String, val groupId: String) {
     companion object {
         fun fromEnvironment(mode: String): RelaySettings? {
-            val bootstrap = System.getenv("LIGHT_KAFKA_BOOTSTRAP_SERVERS")
-            val topic = System.getenv("LIGHT_KAFKA_TOPIC")
-            val group = System.getenv("LIGHT_KAFKA_GROUP_ID")
+            val bootstrap = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS")
+            val topic = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_TOPIC")
+            val group = System.getenv("ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID")
             if (bootstrap == null && topic == null && group == null) return null
-            require(mode == "slatedb") { "Kafka relay requires LIGHT_STORAGE=slatedb" }
-            require(!bootstrap.isNullOrBlank()) { "LIGHT_KAFKA_BOOTSTRAP_SERVERS is required" }
-            require(!topic.isNullOrBlank()) { "LIGHT_KAFKA_TOPIC is required" }
-            require(!group.isNullOrBlank()) { "LIGHT_KAFKA_GROUP_ID is required" }
+            require(mode == "slatedb") { "Kafka relay requires ACTIONBASE_AGENT_STORE_STORAGE=slatedb" }
+            require(!bootstrap.isNullOrBlank()) { "ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS is required" }
+            require(!topic.isNullOrBlank()) { "ACTIONBASE_AGENT_STORE_KAFKA_TOPIC is required" }
+            require(!group.isNullOrBlank()) { "ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID is required" }
             return RelaySettings(bootstrap, topic, group)
         }
     }
@@ -130,7 +131,7 @@ private fun route(
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
     }
-    if (path.size == 5 && path.take(3) == listOf("light", "v1", "conversations") && path[4] == "turns") {
+    if (path.size == 5 && path.take(3) == listOf("agent-store", "v1", "conversations") && path[4] == "turns") {
         if (method == "GET") {
             val reader = conversationRead ?: throw HttpFailure(404, "Unknown route")
             return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true))
@@ -173,9 +174,21 @@ private fun route(
     }
     if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
     if (path.size == 7 && method == "POST") return api.append(database, table, exchange.body())
-    if (path.size == 8 && path[7] == "get" && method == "POST") {
+    if (path.size == 8 && path[7] == "sync" && method == "POST") {
+        val parameters = exchange.queryParts().groupBy({ it.first }, { it.second })
+        parameters.validateOptionalBoolean("lock")
+        parameters.validateOptionalBoolean("force")
+        return api.append(database, table, exchange.body())
+    }
+    if (path.size == 8 && path[7] == "get" && (method == "GET" || method == "POST")) {
+        if (method == "GET") {
+            val names = exchange.queryParts().mapNotNull { (name, value) ->
+                value?.let { edgePointParameter.matchEntire(name)?.groupValues?.get(1) }
+            }
+            require("source" in names && "target" in names) { "source and target are required" }
+        }
         catalog.activeTable(database, table)
-        throw HttpFailure(400, "Point lookup is unavailable for immutable edges")
+        throw HttpFailure(400, "point get is not supported on immutable edge tables; use scan")
     }
     if (path.size == 9 && path[7] == "scan" && method == "GET") {
         return api.scan(database, table, path[8], exchange.queryParameters())
@@ -202,12 +215,29 @@ private fun aliasRoute(exchange: HttpExchange, path: List<String>, database: Str
     }
 }
 
-private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map<String, String> = buildMap {
-    for (item in requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty)) {
+private fun HttpExchange.queryParts(): List<Pair<String, String?>> =
+    requestURI.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).map { item ->
         val key = URLDecoder.decode(item.substringBefore('='), UTF_8)
-        val value = URLDecoder.decode(item.substringAfter('=', missingDelimiterValue = ""), UTF_8)
+        val value = item.indexOf('=').takeIf { it >= 0 }?.let {
+            URLDecoder.decode(item.substring(it + 1), UTF_8)
+        }
+        key to value
+    }
+
+private fun Map<String, List<String?>>.validateOptionalBoolean(name: String) {
+    val values = this[name] ?: this["$name[]"] ?: return
+    val first = values.first()
+    if (first == null && values.size == 1) return
+    val value = first?.trim { it <= ' ' }?.lowercase()
+    require(value in setOf("true", "false", "on", "off", "yes", "no", "1", "0")) {
+        "$name must be a boolean"
+    }
+}
+
+private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map<String, String> = buildMap {
+    for ((key, value) in queryParts()) {
         require(!rejectDuplicates || !containsKey(key)) { "Duplicate query parameter" }
-        put(key, value)
+        put(key, value.orEmpty())
     }
 }
 

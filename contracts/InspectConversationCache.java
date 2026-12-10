@@ -9,12 +9,12 @@ import java.util.Map;
 class InspectConversationCache {
     public static void main(String[] args) throws Exception {
         var json = new ObjectMapper();
-        var prefix = System.getenv("LIGHT_CONVERSATION_REDIS_PREFIX");
+        var prefix = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX");
         if (prefix == null || !prefix.matches("conversation_write_contract:[0-9a-f]{12}")) {
             throw new IllegalArgumentException("Expected an isolated conversation write test key prefix");
         }
         var key = prefix + ":member:" + Long.parseLong(args[1]);
-        var uri = URI.create(System.getenv("LIGHT_CONVERSATION_REDIS_URI"));
+        var uri = URI.create(System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI"));
         try (var redis = new JedisPooled(uri)) {
             var result = switch (args[0]) {
                 case "inspect" -> {

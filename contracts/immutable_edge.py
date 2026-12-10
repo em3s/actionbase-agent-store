@@ -12,6 +12,20 @@ from uuid import uuid4
 TABLE = "immutable_log"
 INDEX = "seq_asc"
 EVENTS = [(1002, "m3", "c"), (1000, "m1", "a"), (1001, "m2", "b")]
+SYNC_ACCEPTED = (
+    "", "?lock=true&force=false", "?lock=false&force=true",
+    "?lock=TRUE&force=FALSE", "?lock=on&force=off", "?lock=yes&force=no",
+    "?lock=1&force=0", "?lock=%20false%20&force=++true++",
+    "?lock&force", "?unknown=x&LOCK=not_a_bool", "?lock=true&lock=bad",
+    "?lock=false&lock=true", "?force=true&force=false",
+    "?lock%5B%5D=no&force%5B%5D=yes",
+)
+SYNC_REJECTED = (
+    "?lock=bad", "?force=bad", "?lock=", "?force=", "?lock=%20%20",
+    "?lock=bad&lock=true", "?force=bad&force=false", "?lock&lock=true",
+    "?lock=&lock=true", "?lock=true,false", "?force%5B%5D=bad",
+)
+
 
 
 def expect(actual, expected, description):
@@ -118,6 +132,52 @@ class Contract:
             "bulk insert results",
         )
 
+    def sync_mutation(self, number, suffix, status):
+        target = f"sync_{number}"
+        response = self.request(
+            "POST", f"{self.edges}/sync{suffix}", expected_status=status,
+            body={
+                "mutations": [
+                    {
+                        "type": "INSERT",
+                        "edge": {
+                            "version": number, "source": 2, "target": target,
+                            "properties": {"seq": number, "payload": target},
+                        },
+                    }
+                ],
+                "lock": "ignored body field",
+                "force": [],
+            },
+        )
+        if status == 200:
+            expect(
+                response["results"], [{"source": 2, "target": target, "status": "CREATED", "count": 1}],
+                f"SYNC mutation {suffix or '(default)'}",
+            )
+
+    def seed_sync(self):
+        for number, suffix in enumerate(SYNC_ACCEPTED, 2001):
+            self.sync_mutation(number, suffix, 200)
+        for number, suffix in enumerate(SYNC_REJECTED, 3001):
+            self.sync_mutation(number, suffix, 400)
+
+    def verify_sync(self):
+        scan = f"{self.edges}/scan/{INDEX}?start=2&direction=OUT&limit=100"
+        response = self.request("GET", scan)
+        expect(
+            response["edges"],
+            [
+                {
+                    "version": number, "source": 2, "target": f"sync_{number}",
+                    "properties": {"seq": number, "payload": f"sync_{number}"}, "context": {},
+                }
+                for number in range(2001, 2001 + len(SYNC_ACCEPTED))
+            ],
+            "exact rows from accepted SYNC requests",
+        )
+        expect(response["hasNext"], False, "SYNC scan has no additional rows")
+
     def scan(self, limit, offset=None):
         query = {"start": 1, "direction": "OUT", "limit": limit}
         if offset is not None:
@@ -160,6 +220,10 @@ class Contract:
         ]
         for body in invalid_tables:
             self.request("POST", self.tables, expected_status=400, body=body)
+        for query in ("", "?source=1", "?target=m1", "?source=1&target=m1",
+                      "?source=1&source=2&target=m1&target=m2",
+                      "?source=1,2&target=m1,m2", "?source%5B%5D=1&target%5B%5D=m1"):
+            self.request("GET", f"{self.edges}/get{query}", expected_status=400)
         self.request(
             "POST", f"{self.edges}/get",
             expected_status=400, body={"source": [1], "target": ["m1"]},
@@ -200,10 +264,12 @@ def main():
     try:
         if args.command in ("check", "seed"):
             contract.seed()
+            contract.seed_sync()
         if args.command == "check":
             contract.reject_unsupported_operations()
         if args.command in ("check", "verify"):
             contract.verify()
+            contract.verify_sync()
     except (AssertionError, KeyError, TypeError, ValueError, OSError) as error:
         print(f"{args.command} failed for {database}: {error}", file=sys.stderr)
         return 1

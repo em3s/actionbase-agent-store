@@ -17,7 +17,7 @@ from kafka_relay import RelayContract, eventually
 
 MEMBER = 4242
 FAILED_MEMBER = 4243
-WRITE_PATH = "/light/v1/conversations/{}/turns"
+WRITE_PATH = "/agent-store/v1/conversations/{}/turns"
 TURNS = [
     {"eventId": f"conversation-event-{turn}", "turnNumber": turn, "payload": {"text": f"turn {turn}"}}
     for turn in range(1, 4)
@@ -28,9 +28,9 @@ class ConversationWriteContract(RelayContract):
     def __init__(self, server, kafka_bin, bootstrap, port, logs):
         super().__init__(server, kafka_bin, bootstrap, port, logs)
         self.write_env = {
-            "LIGHT_CONVERSATION_WRITE_ENABLED": "true",
-            "LIGHT_CONVERSATION_REDIS_PREFIX": f"conversation_write_contract:{self.run_id}",
-            "LIGHT_CONVERSATION_MAX_TURNS": "2",
+            "ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED": "true",
+            "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX": f"conversation_write_contract:{self.run_id}",
+            "ACTIONBASE_AGENT_STORE_CONVERSATION_MAX_TURNS": "2",
         }
 
     def cache(self, action, member=MEMBER):
@@ -154,7 +154,7 @@ class ConversationWriteContract(RelayContract):
             expect(self.cache("clear"), 1, "clear only this test's Redis stream")
             self.read()
 
-        read_only_env = {**self.write_env, "LIGHT_CONVERSATION_WRITE_ENABLED": "false"}
+        read_only_env = {**self.write_env, "ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED": "false"}
         with self.process("conversation-restart", extra_env=read_only_env):
             self.read()
             expect(self.cache("inspect"), {"ttl": -2, "entries": []}, "restart must read only SlateDB")
@@ -189,12 +189,12 @@ def main():
     parser.add_argument("--port", type=int, default=18884)
     parser.add_argument(
         "--server", type=Path,
-        default=Path(__file__).resolve().parents[1] / "light-server/build/install/actionbase-light/bin/actionbase-light",
+        default=Path(__file__).resolve().parents[1] / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
     )
     args = parser.parse_args()
     if not os.access(args.server, os.X_OK):
         parser.error(f"server launcher is not executable: {args.server}")
-    for name in ("LIGHT_SLATE_URL", "LIGHT_CONVERSATION_REDIS_URI"):
+    for name in ("ACTIONBASE_AGENT_STORE_SLATE_URL", "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI"):
         if not os.getenv(name):
             parser.error(f"set {name} to the associated test service")
     logs = Path(tempfile.mkdtemp(prefix="actionbase-conversation-write-contract-"))

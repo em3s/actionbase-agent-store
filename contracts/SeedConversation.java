@@ -1,8 +1,8 @@
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.kakao.actionbase.light.ExternalStorageKt;
-import com.kakao.actionbase.light.LightStorage;
-import com.kakao.actionbase.light.StorageRow;
+import com.kakao.actionbase.agentstore.ExternalStorageKt;
+import com.kakao.actionbase.agentstore.AgentStoreStorage;
+import com.kakao.actionbase.agentstore.StorageRow;
 import redis.clients.jedis.JedisPooled;
 import redis.clients.jedis.StreamEntryID;
 
@@ -18,12 +18,12 @@ class SeedConversation {
     public static void main(String[] args) throws Exception {
         ObjectMapper json = new ObjectMapper();
         JsonNode fixture = json.readTree(System.in);
-        String prefix = System.getenv("LIGHT_CONVERSATION_REDIS_PREFIX");
-        String redisUri = System.getenv("LIGHT_CONVERSATION_REDIS_URI");
+        String prefix = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX");
+        String redisUri = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI");
         byte[] range = "conversation\0".getBytes(StandardCharsets.UTF_8);
 
         try (JedisPooled redis = new JedisPooled(URI.create(redisUri));
-             LightStorage slate = ExternalStorageKt.createStorage("slatedb")) {
+             AgentStoreStorage slate = ExternalStorageKt.createStorage("slatedb")) {
             for (JsonNode record : fixture.get("hot")) {
                 long member = record.get("memberId").longValue();
                 long turn = record.get("turnNumber").longValue();

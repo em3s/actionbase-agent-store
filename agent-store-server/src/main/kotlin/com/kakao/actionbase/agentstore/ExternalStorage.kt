@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import io.slatedb.uniffi.Db
 import io.slatedb.uniffi.DbBuilder
@@ -17,20 +17,20 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 
-fun createStorage(mode: String): LightStorage =
+fun createStorage(mode: String): AgentStoreStorage =
     when (mode) {
         "redis" -> RedisStorage(
-            URI.create(System.getenv("LIGHT_REDIS_URI") ?: "redis://127.0.0.1:16379"),
-            System.getenv("LIGHT_REDIS_KEYSPACE") ?: "actionbase-light",
+            URI.create(System.getenv("ACTIONBASE_AGENT_STORE_REDIS_URI") ?: "redis://127.0.0.1:16379"),
+            System.getenv("ACTIONBASE_AGENT_STORE_REDIS_KEYSPACE") ?: "actionbase-agent-store",
         )
         "slatedb" -> SlateStorage.open(
-            requireNotNull(System.getenv("LIGHT_SLATE_URL")) { "LIGHT_SLATE_URL is required" },
-            System.getenv("LIGHT_SLATE_PATH") ?: "actionbase-light",
+            requireNotNull(System.getenv("ACTIONBASE_AGENT_STORE_SLATE_URL")) { "ACTIONBASE_AGENT_STORE_SLATE_URL is required" },
+            System.getenv("ACTIONBASE_AGENT_STORE_SLATE_PATH") ?: "actionbase-agent-store",
         )
         else -> error("Unsupported external storage mode: $mode")
     }
 
-private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
+private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
     init {
         require(keyspace.isNotEmpty() && '{' !in keyspace && '}' !in keyspace)
     }
@@ -165,7 +165,7 @@ private class RedisStorage(uri: URI, keyspace: String) : LightStorage {
     }
 }
 
-private class SlateStorage(private val store: ObjectStore, private val db: Db) : LightStorage {
+private class SlateStorage(private val store: ObjectStore, private val db: Db) : AgentStoreStorage {
     private val lifecycle = ReentrantReadWriteLock()
     private var closed = false
 

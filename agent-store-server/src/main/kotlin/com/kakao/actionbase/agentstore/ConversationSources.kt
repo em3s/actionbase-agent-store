@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.databind.JsonNode
 import redis.clients.jedis.JedisPooled
@@ -20,7 +20,7 @@ interface ConversationCache : AutoCloseable {
 
 class ConversationCacheConflict : IllegalStateException("Conflicting cached conversation turn")
 
-fun createConversationSources(redisUri: String, storage: LightStorage): ConversationSources {
+fun createConversationSources(redisUri: String, storage: AgentStoreStorage): ConversationSources {
     val prefix = redisConversationPrefix()
     return RedisAndSlateConversationSources(JedisPooled(URI.create(redisUri)), storage, prefix)
 }
@@ -32,7 +32,7 @@ fun createConversationCache(redisUri: String, maxTurns: Int): ConversationCache 
 }
 
 private fun redisConversationPrefix(): String =
-    (System.getenv("LIGHT_CONVERSATION_REDIS_PREFIX") ?: "actionbase-light:turns").also {
+    (System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX") ?: "actionbase-agent-store:turns").also {
         require(it.isNotBlank()) { "Conversation Redis prefix must not be blank" }
     }
 
@@ -90,7 +90,7 @@ private class RedisConversationCache(
 
 private class RedisAndSlateConversationSources(
     private val redis: JedisPooled,
-    private val storage: LightStorage,
+    private val storage: AgentStoreStorage,
     private val redisPrefix: String,
 ) : ConversationSources {
     override fun readHot(member: Long, from: Long, through: Long): List<ConversationTurn> {

@@ -14,8 +14,8 @@ def main():
     parser.add_argument(
         "--datastore-type",
         choices=("MEMORY", "REDIS", "SLATEDB"),
-        default=os.getenv("LIGHT_DATASTORE_TYPE", "MEMORY"),
-        help="Expected datastore type, defaulting to LIGHT_DATASTORE_TYPE or MEMORY",
+        default=os.getenv("ACTIONBASE_AGENT_STORE_DATASTORE_TYPE", "MEMORY"),
+        help="Expected datastore type, defaulting to ACTIONBASE_AGENT_STORE_DATASTORE_TYPE or MEMORY",
     )
     parser.add_argument("--authorization", help="Optional Authorization header value")
     args = parser.parse_args()

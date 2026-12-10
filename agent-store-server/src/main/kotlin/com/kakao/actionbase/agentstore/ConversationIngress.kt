@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
@@ -76,7 +76,7 @@ internal class ConversationIngress(
 
 internal fun applyRelayEvent(
     bytes: ByteArray,
-    storage: LightStorage,
+    storage: AgentStoreStorage,
     defaultApply: (ByteArray) -> Unit,
 ) {
     val payload: JsonNode = conversationEventReader.readTree(bytes)

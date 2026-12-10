@@ -1,8 +1,8 @@
 import com.fasterxml.jackson.databind.node.TextNode;
-import com.kakao.actionbase.light.ConversationRead;
-import com.kakao.actionbase.light.ConversationSources;
-import com.kakao.actionbase.light.ConversationTurn;
-import com.kakao.actionbase.light.HttpFailure;
+import com.kakao.actionbase.agentstore.ConversationRead;
+import com.kakao.actionbase.agentstore.ConversationSources;
+import com.kakao.actionbase.agentstore.ConversationTurn;
+import com.kakao.actionbase.agentstore.HttpFailure;
 
 import java.util.List;
 import java.util.Map;

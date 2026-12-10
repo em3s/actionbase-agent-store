@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
@@ -11,7 +11,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 internal class ImmutableEdgeApi(
-    private val storage: LightStorage,
+    private val storage: AgentStoreStorage,
     private val catalog: MetadataCatalog = MetadataCatalog(storage),
 ) {
     private data class MutationResult(val source: JsonNode, val target: JsonNode, val status: String, val count: Int)

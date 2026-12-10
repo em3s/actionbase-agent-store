@@ -80,7 +80,7 @@ class AliasLifecycleContract(Contract):
 
     def unresolved(self, database, alias):
         # Upstream may retain a previous runtime binding or return an empty
-        # synthetic label. Light resolves only the current persisted target.
+        # synthetic label. Agent Store resolves only the current persisted target.
         if not self.reference:
             self.scan(database, alias, status=400)
             self.mutate(database, alias, "must_not_be_written", 2000, status=400)
@@ -197,7 +197,11 @@ class AliasLifecycleContract(Contract):
                         "dangling", "does_not_exist", True, "alias dangling")
         self.descriptor(self.request("GET", aliases + "/muted"), self.database,
                         "muted", "left", False, "alias muted")
+        alias_edges = self.tables_in(self.database) + "/head/edges"
         self.request("GET", self.tables_in(self.database) + "/head", expected_status=404)
+        self.request("GET", alias_edges + "/get?source=1&target=right_row", expected_status=400)
+        self.request("POST", alias_edges + "/get", expected_status=400,
+                     body={"source": [1], "target": ["right_row"]})
         self.scan(self.database, "head", ["right_row"])
         self.scan(self.other, "head", ["other_namespace_row"])
         self.scan(self.database, "muted", status=400)

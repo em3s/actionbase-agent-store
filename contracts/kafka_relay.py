@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Kafka replay and fail-stop offsets against Light with SlateDB."""
+"""Exercise Kafka replay and fail-stop offsets against Agent Store with SlateDB."""
 
 import argparse
 from contextlib import contextmanager
@@ -35,7 +35,7 @@ class RelayContract:
         self.port = port
         self.logs = logs
         self.run_id = uuid4().hex[:12]
-        self.topic = f"actionbase-light-contract-{self.run_id}"
+        self.topic = f"actionbase-agent-store-contract-{self.run_id}"
         self.initial_group = f"{self.topic}-initial"
         self.replay_group = f"{self.topic}-replay"
         self.base_url = f"http://127.0.0.1:{port}"
@@ -89,17 +89,17 @@ class RelayContract:
             listener.bind(("127.0.0.1", self.port))
         env = {
             **os.environ,
-            "LIGHT_STORAGE": "slatedb",
-            "LIGHT_HOST": "127.0.0.1",
-            "LIGHT_PORT": str(self.port),
-            "LIGHT_SLATE_PATH": f"{os.getenv('LIGHT_SLATE_PATH', 'relay_contract')}/{self.run_id}",
+            "ACTIONBASE_AGENT_STORE_STORAGE": "slatedb",
+            "ACTIONBASE_AGENT_STORE_HOST": "127.0.0.1",
+            "ACTIONBASE_AGENT_STORE_PORT": str(self.port),
+            "ACTIONBASE_AGENT_STORE_SLATE_PATH": f"{os.getenv('ACTIONBASE_AGENT_STORE_SLATE_PATH', 'relay_contract')}/{self.run_id}",
         }
         if extra_env:
             env.update(extra_env)
         options = {
-            "LIGHT_KAFKA_BOOTSTRAP_SERVERS": self.bootstrap,
-            "LIGHT_KAFKA_TOPIC": topic or self.topic,
-            "LIGHT_KAFKA_GROUP_ID": group,
+            "ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS": self.bootstrap,
+            "ACTIONBASE_AGENT_STORE_KAFKA_TOPIC": topic or self.topic,
+            "ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID": group,
         }
         if group:
             env.update(options)
@@ -112,10 +112,10 @@ class RelayContract:
             try:
                 def ready():
                     if process.poll() is not None:
-                        raise AssertionError(f"Light exited during {phase}; see {log_path}")
+                        raise AssertionError(f"Agent Store exited during {phase}; see {log_path}")
                     return self.health() == 200
 
-                eventually(f"Light readiness during {phase}", ready)
+                eventually(f"Agent Store readiness during {phase}", ready)
                 yield
             finally:
                 if process.poll() is None:
@@ -191,13 +191,13 @@ def main():
     parser.add_argument("--port", type=int, default=18882)
     parser.add_argument(
         "--server", type=Path,
-        default=Path(__file__).resolve().parents[1] / "light-server/build/install/actionbase-light/bin/actionbase-light",
+        default=Path(__file__).resolve().parents[1] / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
     )
     args = parser.parse_args()
     if not os.access(args.server, os.X_OK):
         parser.error(f"server launcher is not executable: {args.server}")
-    if not os.getenv("LIGHT_SLATE_URL"):
-        parser.error("set LIGHT_SLATE_URL to the SlateDB S3 bucket URL")
+    if not os.getenv("ACTIONBASE_AGENT_STORE_SLATE_URL"):
+        parser.error("set ACTIONBASE_AGENT_STORE_SLATE_URL to the SlateDB S3 bucket URL")
 
     logs = Path(tempfile.mkdtemp(prefix="actionbase-relay-contract-"))
     contract = RelayContract(args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap, args.port, logs)

@@ -1,11 +1,11 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import java.util.Arrays
 import java.util.TreeMap
 
 data class StorageRow(val key: ByteArray, val value: ByteArray)
 
-interface LightStorage : AutoCloseable {
+interface AgentStoreStorage : AutoCloseable {
     fun get(key: ByteArray): ByteArray?
     fun putIfAbsent(key: ByteArray, value: ByteArray): Boolean
     fun write(rows: List<StorageRow>, delete: List<ByteArray> = emptyList())
@@ -21,7 +21,7 @@ interface LightStorage : AutoCloseable {
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow>
 }
 
-internal class MemoryLightStorage : LightStorage {
+internal class MemoryAgentStoreStorage : AgentStoreStorage {
     private val entries = TreeMap<ByteArray, ByteArray>(Arrays::compareUnsigned)
 
     @Synchronized

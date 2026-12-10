@@ -1,4 +1,4 @@
-# Actionbase Light v3 HTTP contracts
+# Actionbase Agent Store v3 HTTP contracts
 
 Use upstream commit `e0a0fb9` as the wire reference. Capture HTTP requests and
 observed responses, then run each contract against each implementation as that
@@ -15,8 +15,14 @@ queue v1 and aggregation v1 are outside this surface.
 `immutable_edge.py` exercises database and table creation, unordered bulk
 append, sorted indexed scan and cursor pagination. It checks descriptor and
 mutation response fields, scan order and envelope, and the HTTP 400 responses
-for unsupported immutable-edge schemas, POST point lookup and row
+for unsupported immutable-edge schemas, GET and POST point lookup, and row
 update/delete. Range deletion has its own endpoint and remains a future contract.
+
+The synchronous append check uses a separate source partition and exercises the
+upstream `lock` and `force` query parsing rules on a SYNC table, including
+case, common Boolean spellings, first values, bare flags, and invalid values.
+It verifies that rejected requests add no rows and that accepted writes remain
+readable after restart. ASYNC mode and forced WAL behavior are outside this check.
 
 Run against a disposable instance. Each seed creates a fresh database and a
 table in that database's storage namespace. The fixture is retained so it can be
@@ -35,23 +41,23 @@ and the indexed-scan pagination contract in
 `website/src/content/docs/api-references/query.mdx` at the reference commit.
 An offset is opaque. The checker passes it back to the server that issued it.
 
-## Run both Light backends
+## Run both Agent Store backends
 
 Start Redis and an S3-compatible service with a test bucket, then build the
-Light server distribution. Run the same contract against both backends and
+Agent Store server distribution. Run the same contract against both backends and
 restart each server process to verify that the previously written rows are
 still readable.
 
 ```sh
-export LIGHT_REDIS_URI=redis://127.0.0.1:16379
-export LIGHT_SLATE_URL=s3://actionbase-light
+export ACTIONBASE_AGENT_STORE_REDIS_URI=redis://127.0.0.1:16379
+export ACTIONBASE_AGENT_STORE_SLATE_URL=s3://actionbase-agent-store
 export AWS_ENDPOINT=http://127.0.0.1:19000 AWS_ALLOW_HTTP=true AWS_REGION=us-east-1
 # Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY for the local test service.
 bash contracts/run_first_slice.sh
 ```
 
 The runner uses Java 25 via `JAVA_HOME`, Python 3 and curl. It defaults to port
-18880, configurable via `LIGHT_PORT`, and accepts the installed launcher as
+18880, configurable via `ACTIONBASE_AGENT_STORE_PORT`, and accepts the installed launcher as
 its optional positional argument. Each run isolates fixture data in a unique
 Redis keyspace and SlateDB path, which are reused across that run's restarts.
 The runner stops the server processes it starts and leaves the external
@@ -93,20 +99,20 @@ The runner then puts a different payload under the same event ID and sends a
 valid record behind it. It checks that health reports HTTP 503, the next
 committed offset stays at the conflicting record, and neither later record
 changes the stored rows. The runner prints topic and log details and stops
-the Light processes it started. Kafka and SlateDB fixtures are retained for
+the Agent Store processes it started. Kafka and SlateDB fixtures are retained for
 inspection.
 
 ## Conversation reads
 
-Set `LIGHT_CONVERSATION_REDIS_URI` and the SlateDB/AWS environment for the test
+Set `ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI` and the SlateDB/AWS environment for the test
 services. The runner seeds an isolated Redis Stream prefix and SlateDB path
-using the test-only `SeedConversation.java`, then starts the Light listener.
+using the test-only `SeedConversation.java`, then starts the Agent Store listener.
 No HTTP write operation is used to create the fixtures.
 
 ```sh
-export LIGHT_CONVERSATION_REDIS_URI=redis://127.0.0.1:16379
+export ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI=redis://127.0.0.1:16379
 python3 -B contracts/conversation_read.py
-"${JAVA_HOME}/bin/java" --class-path 'light-server/build/install/actionbase-light/lib/*' \
+"${JAVA_HOME}/bin/java" --class-path 'agent-store-server/build/install/actionbase-agent-store/lib/*' \
     contracts/ConversationReadDeadline.java
 ```
 
@@ -172,7 +178,7 @@ that a valid retarget changes the graph target and that active aliases block
 deactivation of their target tables. The dual-backend runner repeats the
 metadata and graph reads after restart.
 
-Light stores alias retarget metadata even if the target is missing or inactive.
+Agent Store stores alias retarget metadata even if the target is missing or inactive.
 Graph requests resolve only the current active target and return HTTP 400 for
 an unresolved alias. The upstream process can retain its previous warm
 binding or read a synthetic empty label in those cases. Use `--reference`

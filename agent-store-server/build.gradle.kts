@@ -28,5 +28,5 @@ kotlin {
 
 application {
     applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
-    mainClass = "com.kakao.actionbase.light.LightServerKt"
+    mainClass = "com.kakao.actionbase.agentstore.AgentStoreServerKt"
 }

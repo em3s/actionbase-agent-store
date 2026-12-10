@@ -2,20 +2,20 @@
 set -euo pipefail
 
 contract_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-server=${1:-"$contract_dir/../light-server/build/install/actionbase-light/bin/actionbase-light"}
+server=${1:-"$contract_dir/../agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store"}
 if [[ ! -x "$server" ]]; then
-    printf 'Light server launcher is not executable: %s\n' "$server" >&2
+    printf 'Agent Store server launcher is not executable: %s\n' "$server" >&2
     exit 1
 fi
 
-export LIGHT_PORT=${LIGHT_PORT:-18880}
-export LIGHT_REDIS_URI=${LIGHT_REDIS_URI:-redis://127.0.0.1:16379}
-: "${LIGHT_SLATE_URL:?Set LIGHT_SLATE_URL to the SlateDB S3 bucket URL}"
+export ACTIONBASE_AGENT_STORE_PORT=${ACTIONBASE_AGENT_STORE_PORT:-18880}
+export ACTIONBASE_AGENT_STORE_REDIS_URI=${ACTIONBASE_AGENT_STORE_REDIS_URI:-redis://127.0.0.1:16379}
+: "${ACTIONBASE_AGENT_STORE_SLATE_URL:?Set ACTIONBASE_AGENT_STORE_SLATE_URL to the SlateDB S3 bucket URL}"
 
 run_id=$(python3 -c 'from uuid import uuid4; print(uuid4().hex[:12])')
-export LIGHT_REDIS_KEYSPACE="${LIGHT_REDIS_KEYSPACE:-first_slice}_$run_id"
-export LIGHT_SLATE_PATH="${LIGHT_SLATE_PATH:-first_slice}/$run_id"
-base_url="http://127.0.0.1:$LIGHT_PORT"
+export ACTIONBASE_AGENT_STORE_REDIS_KEYSPACE="${ACTIONBASE_AGENT_STORE_REDIS_KEYSPACE:-first_slice}_$run_id"
+export ACTIONBASE_AGENT_STORE_SLATE_PATH="${ACTIONBASE_AGENT_STORE_SLATE_PATH:-first_slice}/$run_id"
+base_url="http://127.0.0.1:$ACTIONBASE_AGENT_STORE_PORT"
 logs=$(mktemp -d "${TMPDIR:-/tmp}/actionbase-first-slice.XXXXXXXX")
 server_pid=
 active_log=
@@ -56,7 +56,7 @@ start_server() {
     active_log="$logs/$backend-$phase.log"
 
     # Refuse to send fixture writes to a server that predates this run.
-    python3 - "$LIGHT_PORT" <<'PY'
+    python3 - "$ACTIONBASE_AGENT_STORE_PORT" <<'PY'
 import socket
 import sys
 
@@ -65,13 +65,13 @@ with socket.socket() as address:
     address.bind(("127.0.0.1", int(sys.argv[1])))
 PY
 
-    LIGHT_STORAGE="$backend" "$server" >"$active_log" 2>&1 &
+    ACTIONBASE_AGENT_STORE_STORAGE="$backend" "$server" >"$active_log" 2>&1 &
     server_pid=$!
 
     local deadline=$((SECONDS + 45))
     while (( SECONDS < deadline )); do
         if ! kill -0 "$server_pid" 2>/dev/null; then
-            printf 'Light server exited during %s %s\n' "$backend" "$phase" >&2
+            printf 'Agent Store server exited during %s %s\n' "$backend" "$phase" >&2
             return 1
         fi
         if curl --fail --silent --max-time 1 "$base_url/health" >/dev/null; then
@@ -79,7 +79,7 @@ PY
         fi
         sleep 0.2
     done
-    printf 'Light server readiness timed out during %s %s\n' "$backend" "$phase" >&2
+    printf 'Agent Store server readiness timed out during %s %s\n' "$backend" "$phase" >&2
     return 1
 }
 

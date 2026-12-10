@@ -39,6 +39,10 @@ class TableLifecycleContract(Contract):
             ],
         }
         self.request("POST", self.edges, expected_status=400, body=body)
+        self.request("POST", self.edges + "/sync", expected_status=400, body=body)
+        self.request("GET", self.edges + "/get?source=1&target=m1", expected_status=400)
+        self.request("POST", self.edges + "/get", expected_status=400,
+                     body={"source": [1], "target": ["m1"]})
         self.request("GET", f"{self.edges}/scan/{INDEX}?start=1&direction=OUT&limit=10", expected_status=400)
 
     def seed(self):

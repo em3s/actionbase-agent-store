@@ -53,7 +53,7 @@ class ConversationContract(Contract):
         super().__init__(base_url, "", None)
 
     def turns_path(self, member, limit, through_turn):
-        return f"/light/v1/conversations/{member}/turns?limit={limit}&throughTurn={through_turn}"
+        return f"/agent-store/v1/conversations/{member}/turns?limit={limit}&throughTurn={through_turn}"
 
     def read_turns(self, member, limit, through):
         url = self.base_url + self.turns_path(member, limit, through)
@@ -112,8 +112,8 @@ class ConversationContract(Contract):
         ):
             self.request("GET", self.turns_path(member, limit, through), expected_status=400)
 
-        self.request("GET", "/light/v1/conversations/701/turns?limit=2", expected_status=400)
-        self.request("GET", "/light/v1/conversations/701/turns?throughTurn=2", expected_status=400)
+        self.request("GET", "/agent-store/v1/conversations/701/turns?limit=2", expected_status=400)
+        self.request("GET", "/agent-store/v1/conversations/701/turns?throughTurn=2", expected_status=400)
         for extra_query in ("limit=4", "extra=1"):
             self.request("GET", f"{self.turns_path(701, 2, 2)}&{extra_query}", expected_status=400)
 
@@ -121,12 +121,12 @@ class ConversationContract(Contract):
 def fixture_environment(port):
     run_id = uuid4().hex[:12]
     env = os.environ.copy()
-    for key in ("LIGHT_KAFKA_BOOTSTRAP_SERVERS", "LIGHT_KAFKA_TOPIC", "LIGHT_KAFKA_GROUP_ID"):
+    for key in ("ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS", "ACTIONBASE_AGENT_STORE_KAFKA_TOPIC", "ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID"):
         env.pop(key, None)
     env.update(
-        LIGHT_STORAGE="slatedb", LIGHT_HOST="127.0.0.1", LIGHT_PORT=str(port),
-        LIGHT_SLATE_PATH=f"{env.get('LIGHT_SLATE_PATH', 'conversation_contract')}/{run_id}",
-        LIGHT_CONVERSATION_REDIS_PREFIX=f"{env.get('LIGHT_CONVERSATION_REDIS_PREFIX', 'conversation_contract')}:{run_id}",
+        ACTIONBASE_AGENT_STORE_STORAGE="slatedb", ACTIONBASE_AGENT_STORE_HOST="127.0.0.1", ACTIONBASE_AGENT_STORE_PORT=str(port),
+        ACTIONBASE_AGENT_STORE_SLATE_PATH=f"{env.get('ACTIONBASE_AGENT_STORE_SLATE_PATH', 'conversation_contract')}/{run_id}",
+        ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX=f"{env.get('ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX', 'conversation_contract')}:{run_id}",
     )
     return env
 
@@ -153,13 +153,13 @@ def contract_run(server, port, env, logs):
             deadline = time.monotonic() + 45
             while True:
                 if process.poll() is not None:
-                    raise AssertionError("Light exited before readiness")
+                    raise AssertionError("Agent Store exited before readiness")
                 try:
                     contract.request("GET", "/health")
                     break
                 except (URLError, TimeoutError):
                     if time.monotonic() >= deadline:
-                        raise AssertionError("timed out waiting for Light readiness")
+                        raise AssertionError("timed out waiting for Agent Store readiness")
                     time.sleep(0.2)
             contract.run()
         finally:
@@ -177,12 +177,12 @@ def main():
     parser.add_argument("--port", type=int, default=18883)
     parser.add_argument(
         "--server", type=Path,
-        default=Path(__file__).resolve().parents[1] / "light-server/build/install/actionbase-light/bin/actionbase-light",
+        default=Path(__file__).resolve().parents[1] / "agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store",
     )
     args = parser.parse_args()
     if not os.access(args.server, os.X_OK):
         parser.error(f"server launcher is not executable: {args.server}")
-    for name in ("LIGHT_SLATE_URL", "LIGHT_CONVERSATION_REDIS_URI"):
+    for name in ("ACTIONBASE_AGENT_STORE_SLATE_URL", "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI"):
         if not os.getenv(name):
             parser.error(f"set {name} to the associated test service")
     logs = Path(tempfile.mkdtemp(prefix="actionbase-conversation-contract-"))
@@ -192,7 +192,7 @@ def main():
     except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Conversation read contract failed: {error}\nLogs: {logs}", file=sys.stderr)
         return 1
-    print(f"Conversation read contract passed. SlateDB path: {env['LIGHT_SLATE_PATH']}. Logs: {logs}")
+    print(f"Conversation read contract passed. SlateDB path: {env['ACTIONBASE_AGENT_STORE_SLATE_PATH']}. Logs: {logs}")
     return 0
 
 

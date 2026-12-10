@@ -1,4 +1,4 @@
-package com.kakao.actionbase.light
+package com.kakao.actionbase.agentstore
 
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
@@ -56,7 +56,7 @@ fun startKafkaRelay(
         } finally {
             consumer.close(Duration.ofSeconds(5))
         }
-    }, "light-kafka-relay")
+    }, "agent-store-kafka-relay")
     worker.start()
     return AutoCloseable {
         if (stopping.compareAndSet(false, true)) consumer.wakeup()
