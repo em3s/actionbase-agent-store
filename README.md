@@ -31,8 +31,8 @@ flowchart TB
     Kafka -.->|Consume turns| Worker["Async streaming worker"]
     Worker -.->|Apply turn| Store
     subgraph Downstream["Downstream sinks"]
-        Olap[("OLAP")]
-        Search[("Full-text search")]
+        Olap[("OLAP<br/>e.g. ClickHouse")]
+        Search[("Full-text search<br/>e.g. OpenSearch")]
         Iceberg[("Iceberg tables<br/>Event archive")]
     end
     Kafka -.-> Olap
