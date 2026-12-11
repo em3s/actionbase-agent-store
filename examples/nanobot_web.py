@@ -59,6 +59,7 @@ SESSION_KEY = "web:demo"
 MAX_TOOL_ROUNDS = 4
 MAX_CALLS_PER_ROUND = 8
 TENANT_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 EXPLORER_PAGE_SIZE = 20
 EXPLORER_CURSOR = re.compile(r"[A-Za-z0-9_-]{1,2048}")
 EXPLORER_MEMORY_RUNTIMES = ("zeroclaw",)
@@ -256,9 +257,10 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
 
 
 class RequestError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, delivery_uncertain=False):
         super().__init__(message)
         self.status = status
+        self.delivery_uncertain = delivery_uncertain
 
 
 def explorer_parameters(query):
@@ -504,7 +506,7 @@ class Conversation:
             "tools": tools,
         }
 
-    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo"):
+    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo", request_id=None):
         with self.lock:
             self.ensure_cursor()
             if through_turn != self.through_turn:
@@ -521,15 +523,16 @@ class Conversation:
             turn_number = through_turn + 1
             with self.trace.step("Browser → Demo", "POST /api/turns",
                                  runtime=runtime, turnNumber=turn_number) as observed:
-                result = self._append_turn(message, turn_number, runtime, provider_mode, provider)
+                result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
                 observed["status"] = 202
                 return result
 
-    def _append_turn(self, message, turn_number, runtime, provider_mode, provider):
-        turn_request = (turn_number, message, runtime, provider_mode)
+    def _append_turn(self, message, turn_number, runtime, provider_mode, provider, request_id):
+        turn_request = (turn_number, message, runtime, provider_mode, request_id)
         if self.pending:
             if turn_request != self.pending[0]:
-                raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
+                raise RequestError(HTTPStatus.CONFLICT,
+                                   "A previous delivery is unconfirmed. Reload history or retry the original request.")
         else:
             history = self.read_window(turn_number)
             workspace_state = self.read_workspace()
@@ -579,10 +582,13 @@ class Conversation:
             except (OSError, RuntimeError, SubprocessError, ValueError) as error:
                 label = RUNTIME_NAMES[runtime]
                 raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
+            event_payload = {**payload, "runtime": runtime}
+            if request_id is not None:
+                event_payload["requestId"] = request_id
             self.pending = (turn_request, {
                 "eventId": event_id,
                 "turnNumber": turn_number,
-                "payload": {**payload, "runtime": runtime},
+                "payload": event_payload,
             }, workspace_receipt)
         event = self.pending[1]
         workspace_receipt = self.pending[2]
@@ -592,9 +598,11 @@ class Conversation:
                 try:
                     status, ack = request(self.turns_url, body=event)
                 except ValueError:
-                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.") from None
+                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.",
+                                       delivery_uncertain=True) from None
                 if status != 202 or not isinstance(ack, dict) or ack.get("eventId") != event["eventId"]:
-                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.")
+                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.",
+                                       delivery_uncertain=True)
                 observed.update(status=status, response=ack)
         except (OSError, HTTPException, RequestError) as error:
             # The Kafka append may have succeeded before the response failed.
@@ -602,7 +610,8 @@ class Conversation:
             if isinstance(error, RequestError):
                 raise
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
-                               "Turn acknowledgment unavailable. Reload history before sending another message.") from error
+                               "Turn acknowledgment unavailable. Reload history before sending another message.",
+                               delivery_uncertain=True) from error
         self.through_turn = event["turnNumber"]
         self.pending = None
         result = {"throughTurn": self.through_turn, "runtime": runtime}
@@ -638,7 +647,10 @@ def create_handler(conversation=None, *, tenants=None):
                 self.check_origin()
                 action()
             except RequestError as error:
-                self.json_reply(error.status, {"error": str(error)})
+                body = {"error": str(error)}
+                if error.delivery_uncertain:
+                    body["deliveryUncertain"] = True
+                self.json_reply(error.status, body)
             except (URLError, TimeoutError):
                 self.json_reply(HTTPStatus.SERVICE_UNAVAILABLE, {
                     "error": "Agent Store is unavailable. Check the server and retry.",
@@ -758,6 +770,7 @@ def create_handler(conversation=None, *, tenants=None):
                     through_turn = payload.get("throughTurn")
                     runtime = payload.get("runtime", "nanobot")
                     provider_mode = payload.get("provider", "demo")
+                    request_id = payload.get("requestId")
                     if not isinstance(message, str) or not 1 <= len(message.strip()) <= MAX_MESSAGE:
                         raise ValueError("invalid message")
                     if type(through_turn) is not int or through_turn < 0:
@@ -770,9 +783,11 @@ def create_handler(conversation=None, *, tenants=None):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
                 if message.lstrip().startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
-                if payload.keys() - {"message", "throughTurn", "runtime", "provider"}:
+                if payload.keys() - {"message", "throughTurn", "runtime", "provider", "requestId"}:
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Unexpected chat request fields.")
-                result = scoped.append(message.strip(), through_turn, runtime, provider_mode)
+                if "requestId" in payload and (not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id)):
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid chat request ID.")
+                result = scoped.append(message.strip(), through_turn, runtime, provider_mode, request_id)
                 self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)
 

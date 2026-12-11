@@ -386,6 +386,25 @@ locally. The nanobot contract uses a local OpenAI-compatible fixture to check
 server-managed model settings after restart. The browser dependency is used
 only by this explicit command.
 
+### Same member in two browser tabs
+
+```sh
+uv run --no-env-file contracts/same_member_browser.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+With the same disposable Kafka, Redis, and SlateDB services, this contract
+runs both standalone and shared demo layouts. Two browser contexts submit
+identical messages at the same cursor. One send succeeds and the other
+receives `409`. Reload preserves the rejected draft for an explicit retry.
+The contract then discards one successful response at the browser boundary
+and verifies Reload recovers the saved turn without another model call or
+Kafka event. Editing the draft before Reload leaves the original send intact
+and preserves the edited text once history reloads. The contract checks the
+original request identities in durable v3 rows,
+cold restart recovery, and isolation from a second member. The default
+loopback ports are 18912 through 18914. Use `--store-port`, `--demo-port`,
+and `--peer-port` to select alternatives.
+
 ### Single and shared demo processes
 
 Run the parity check with the five external runtimes configured in

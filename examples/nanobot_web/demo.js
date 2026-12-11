@@ -116,10 +116,16 @@ function setStatus(text, error = false) {
 
 async function call(path, options) {
   const response = await fetch(path, options);
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch (error) {
+    if (response.ok) throw error;
+  }
   if (!response.ok) {
-    const error = new Error(result.error || "The demo request failed.");
+    const error = new Error(result?.error || "The demo request failed.");
     error.status = response.status;
+    error.deliveryUncertain = result?.deliveryUncertain === true || (result === undefined && response.status >= 500);
     throw error;
   }
   return result;
@@ -583,13 +589,9 @@ function reconcileSubmittedMessage(state) {
   if (!pendingTurn) return;
   const {request, draft, turn, delivery} = pendingTurn;
   if (state.throughTurn < turn) return;
-  if (delivery === "failed") {
-    const stored = state.turns.find((item) => item.turn === turn);
-    const saved = stored && (stored.payload.runtime ?? "nanobot") === request.runtime
-      && stored.payload.messages.some((row) => row.role === "user" && row.content === request.message);
-    if (!saved) return;
-    if (message.value === draft) message.value = "";
-  }
+  const saved = state.turns.some((item) => item.turn === turn && item.payload.requestId === request.requestId);
+  if (!saved) return;
+  if (delivery === "failed" && message.value === draft) message.value = "";
   pendingTurn = undefined;
 }
 
@@ -666,6 +668,16 @@ form.addEventListener("submit", async (event) => {
   const text = message.value.trim();
   if (send.disabled || !text) return;
   const request = {message: text, throughTurn, runtime: runtime.value, provider: provider.value};
+  const previous = pendingTurn?.request;
+  const retry = pendingTurn?.deliveryUncertain && previous.throughTurn === request.throughTurn;
+  if (retry && (previous.message !== request.message || previous.runtime !== request.runtime
+    || previous.provider !== request.provider)) {
+    setStatus("Previous delivery is unconfirmed. Reload history or retry the original message, runtime, and model.", true);
+    return;
+  }
+  request.requestId = retry ? previous.requestId : Array.from(
+    crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
   setBusy(true);
   showSubmittedMessage(request);
   expectedTraceTurn = throughTurn + 1;
@@ -680,6 +692,9 @@ form.addEventListener("submit", async (event) => {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(request),
     });
+    if (!Number.isSafeInteger(result?.throughTurn) || result.throughTurn !== request.throughTurn + 1) {
+      throw new Error("Turn acknowledgment unavailable. Reload history before sending another message.");
+    }
     accepted = true;
     throughTurn = result.throughTurn;
     setDelivery("accepted", "Sent · Waiting for history");
@@ -691,6 +706,8 @@ form.addEventListener("submit", async (event) => {
   } catch (error) {
     if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
     if (!accepted) {
+      pendingTurn.deliveryUncertain = error.status !== 409
+        && (retry || error.deliveryUncertain || error.status === undefined);
       setDelivery("failed", "Send failed");
       message.value = pendingTurn.draft;
       expectedTraceTurn = undefined;
