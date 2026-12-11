@@ -1,0 +1,173 @@
+package com.kakao.actionbase.agentstore
+
+import com.fasterxml.jackson.databind.JsonNode
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.util.HexFormat
+
+internal const val SESSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_SESSION_TOKEN"
+internal const val MAX_CHECKPOINT_EVENT_BYTES = 512 * 1024
+private const val MAX_CHECKPOINT_STATE_BYTES = 128 * 1024
+private const val CHECKPOINT_RUNTIME = "nanobot"
+private const val CHECKPOINT_FORMAT = "nanobot-0.5.0-completed-v1"
+private const val CHECKPOINT_INDEX = "by_turn"
+private const val CHECKPOINT_STORAGE = "datastore://$MANAGED_DATABASE/$MANAGED_SESSION_TABLE"
+
+internal fun managedCheckpointSchema(): JsonNode = json.createObjectNode().apply {
+    put("type", "immutableEdge")
+    put("direction", "OUT")
+    putObject("source").put("type", "long")
+    putObject("target").put("type", "string")
+    val properties = putArray("properties")
+    properties.addObject().put("name", "turn").put("type", "long")
+    listOf("event_id", "runtime", "format", "state", "sha256").forEach { property ->
+        properties.addObject().put("name", property).put("type", "string")
+    }
+    putArray("indexes").addObject().put("index", CHECKPOINT_INDEX)
+        .putArray("fields").addObject().put("field", "turn").put("order", "ASC")
+}
+
+internal data class NativeCheckpoint(val runtime: String, val format: String, val state: JsonNode) {
+    fun jsonValue(): JsonNode = json.createObjectNode().apply {
+        put("runtime", runtime)
+        put("format", format)
+        set<JsonNode>("state", state)
+    }
+
+    companion object {
+        fun parse(value: JsonNode): NativeCheckpoint {
+            require(value.isObject && value.fieldNames().asSequence().toSet() == setOf("runtime", "format", "state")) {
+                "Invalid native checkpoint"
+            }
+            val runtime = value.text("runtime")
+            val format = value.text("format")
+            requireCheckpointScope(runtime, format)
+            val state = value.path("state")
+            require(state.isObject) { "Native checkpoint state must be an object" }
+            require(!state.has("format") || state.path("format").textValue() == format) {
+                "Native checkpoint state format does not match"
+            }
+            val canonical = state.canonicalCheckpointState()
+            if (json.writeValueAsBytes(canonical).size > MAX_CHECKPOINT_STATE_BYTES) {
+                throw HttpFailure(413, "Native checkpoint state is too large")
+            }
+            return NativeCheckpoint(runtime, format, canonical)
+        }
+    }
+}
+
+internal class SessionCheckpointTable(
+    private val storage: AgentStoreStorage,
+    private val tenant: String = System.getenv("ACTIONBASE_AGENT_STORE_TENANT") ?: "local",
+) {
+    fun row(member: Long, turn: Long, eventId: String, checkpoint: NativeCheckpoint): StorageRow {
+        val state = json.writeValueAsString(checkpoint.state)
+        val edge = json.createObjectNode().apply {
+            put("version", turn)
+            put("source", member)
+            put("target", target(checkpoint.runtime, checkpoint.format))
+            putObject("properties").apply {
+                put("turn", turn)
+                put("event_id", eventId)
+                put("runtime", checkpoint.runtime)
+                put("format", checkpoint.format)
+                put("state", state)
+                put("sha256", checkpointHash(state))
+            }
+            putObject("context")
+        }
+        return StorageRow(key(member, turn, checkpoint.runtime, checkpoint.format), json.writeValueAsBytes(edge))
+    }
+
+    fun read(member: Long, turn: Long, eventId: String, runtime: String, format: String): Map<String, Any> {
+        val bytes = storage.get(key(member, turn, runtime, format))
+            ?: throw HttpFailure(409, "Native checkpoint is unavailable for this turn")
+        val properties: JsonNode
+        val state: JsonNode
+        try {
+            val edge = conversationEventReader.readTree(bytes)
+            properties = edge.path("properties")
+            check(edge.path("version").longValue() == turn && edge.path("source").longValue() == member &&
+                edge.path("target").textValue() == target(runtime, format) && properties.path("turn").longValue() == turn &&
+                properties.text("runtime") == runtime && properties.text("format") == format)
+            val encoded = properties.text("state")
+            check(checkpointHash(encoded) == properties.text("sha256"))
+            state = conversationEventReader.readTree(encoded)
+            check(state.isObject && (!state.has("format") || state.path("format").textValue() == format) &&
+                encoded.toByteArray(UTF_8).size <= MAX_CHECKPOINT_STATE_BYTES)
+        } catch (_: Exception) {
+            throw HttpFailure(503, "Native checkpoint is temporarily unavailable")
+        }
+        if (properties.text("event_id") != eventId) throw HttpFailure(409, "Native checkpoint provenance does not match")
+        return mapOf("runtime" to runtime, "format" to format, "turnNumber" to turn, "eventId" to eventId, "state" to state)
+    }
+
+    private fun key(member: Long, turn: Long, runtime: String, format: String): ByteArray {
+        val memberKey = scalarKey("long", json.nodeFactory.numberNode(member))
+        val prefix = immutableIndexPrefix(
+            tenant, MANAGED_DATABASE, MANAGED_SESSION_TABLE, CHECKPOINT_STORAGE, CHECKPOINT_INDEX, "OUT", memberKey,
+        )
+        return prefix + indexSegment("long", json.nodeFactory.numberNode(turn), descending = false) +
+            scalarKey("string", json.nodeFactory.textNode(target(runtime, format)))
+    }
+
+    private fun target(runtime: String, format: String): String = "$runtime:$format"
+}
+
+internal class SessionCheckpointEndpoint(
+    token: String,
+    storage: AgentStoreStorage,
+    private val conversationHead: ConversationHead,
+) {
+    private val authorization = BearerAuthorization(token)
+    private val turns = ConversationTurnTable(storage)
+    private val checkpoints = SessionCheckpointTable(storage)
+
+    fun authorized(header: String?): Boolean = authorization.authorized(header)
+
+    fun read(member: String, params: Map<String, String>): Map<String, Any> {
+        require(params.keys == setOf("runtime", "format", "throughTurn", "eventId")) {
+            "Checkpoint read requires runtime, format, throughTurn and eventId"
+        }
+        val id = positiveMemberId(member)
+        val runtime = params.getValue("runtime")
+        val format = params.getValue("format")
+        requireCheckpointScope(runtime, format)
+        val turnText = params.getValue("throughTurn")
+        val turn = turnText.toLongOrNull()
+        require(turnText.all { it in '0'..'9' } && turn != null && turn > 0) { "Invalid checkpoint turn number" }
+        val eventId = params.getValue("eventId")
+        require(conversationEventIdPattern.matches(eventId)) { "Invalid checkpoint event ID" }
+
+        fun durable(): ConversationTurn? = turns.read(id, turn, turn).singleOrNull()
+        val stored = durable() ?: run {
+            if (conversationHead.awaiting(id, turn, eventId)) {
+                throw HttpFailure(503, "Native checkpoint turn is awaiting durable apply")
+            }
+            durable()
+        }
+        if (stored?.eventId != eventId || stored.payload.path("runtime").textValue() != runtime) {
+            throw HttpFailure(409, "Native checkpoint provenance does not match a durable turn")
+        }
+        return checkpoints.read(id, turn, eventId, runtime, format)
+    }
+}
+
+private fun requireCheckpointScope(runtime: String, format: String) {
+    if (runtime != CHECKPOINT_RUNTIME || format != CHECKPOINT_FORMAT) {
+        throw HttpFailure(409, "Native checkpoint format is not supported")
+    }
+}
+
+private fun JsonNode.canonicalCheckpointState(): JsonNode = when {
+    isObject -> json.createObjectNode().also { sorted ->
+        fieldNames().asSequence().sorted().forEach { field ->
+            sorted.set<JsonNode>(field, path(field).canonicalCheckpointState())
+        }
+    }
+    isArray -> json.createArrayNode().also { array -> forEach { array.add(it.canonicalCheckpointState()) } }
+    else -> this
+}
+
+private fun checkpointHash(text: String): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray(UTF_8)))

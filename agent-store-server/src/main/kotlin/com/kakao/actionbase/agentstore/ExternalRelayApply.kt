@@ -9,13 +9,9 @@ internal class ExternalRelayApply(
     private val applyEvent: (ByteArray) -> Unit,
     private val applyTurns: (ByteArray) -> Unit,
 ) {
-    private val tokenHash = hash(token)
+    private val authorization = BearerAuthorization(token)
 
-    fun authorized(header: String?): Boolean {
-        if (header == null || !header.substringBefore(' ').equals("Bearer", ignoreCase = true)) return false
-        val supplied = header.substringAfter(' ', missingDelimiterValue = "").trimStart(' ')
-        return MessageDigest.isEqual(tokenHash, hash(supplied))
-    }
+    fun authorized(header: String?): Boolean = authorization.authorized(header)
 
     fun apply(bytes: ByteArray, batch: Boolean) {
         try {
@@ -29,6 +25,16 @@ internal class ExternalRelayApply(
         } catch (_: Exception) {
             throw HttpFailure(503, "Durable apply failed")
         }
+    }
+}
+
+internal class BearerAuthorization(token: String) {
+    private val tokenHash = hash(token)
+
+    fun authorized(header: String?): Boolean {
+        if (header == null || !header.substringBefore(' ').equals("Bearer", ignoreCase = true)) return false
+        val supplied = header.substringAfter(' ', missingDelimiterValue = "").trimStart(' ')
+        return MessageDigest.isEqual(tokenHash, hash(supplied))
     }
 
     private fun hash(text: String): ByteArray = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(UTF_8))

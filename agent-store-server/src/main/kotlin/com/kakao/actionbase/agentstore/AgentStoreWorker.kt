@@ -1,5 +1,6 @@
 package com.kakao.actionbase.agentstore
 
+import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
 import java.io.ByteArrayOutputStream
 import java.net.URI
@@ -110,10 +111,13 @@ private fun applyPartition(
     applyTurns: (ByteArray) -> Unit,
 ) {
     val parsed = events.map { bytes ->
-        val payload: JsonNode = conversationEventReader.readTree(bytes)
+        val payload: JsonNode = try {
+            conversationEventReader.readTree(bytes)
+        } catch (_: JsonProcessingException) {
+            throw IllegalArgumentException("Kafka event is not valid JSON")
+        }
         require(payload.isObject) { "Kafka event must be an object" }
-        payload.takeIf { it.path("kind").textValue() == "conversation" }
-            ?.let(json::writeValueAsBytes)
+        bytes.takeIf { payload.path("kind").textValue() == "conversation" }
     }
     val batch = ByteArrayOutputStream()
     fun flush() {

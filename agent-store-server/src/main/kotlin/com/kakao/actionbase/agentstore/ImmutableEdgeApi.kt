@@ -156,6 +156,7 @@ internal class ImmutableEdgeApi(
         delete: Boolean,
     ): IndexScanSelection {
         val descriptor = catalog.activeTable(database, table)
+        requirePublicEdgeRead(descriptor)
         val schema = descriptor.path("schema")
         val indexMetadata = requireNotNull(schema.optionalArray("indexes").find { it.name("index") == index }) {
             "Unknown index"

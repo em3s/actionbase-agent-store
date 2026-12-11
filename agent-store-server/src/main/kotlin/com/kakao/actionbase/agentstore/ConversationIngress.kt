@@ -40,10 +40,13 @@ internal class ConversationIngress(
         ByteArraySerializer(),
     )
 
-    fun append(member: String, body: JsonNode): Any {
+    fun append(member: String, body: JsonNode, privateCheckpoint: Boolean = false): Any {
         val memberId = positiveMemberId(member)
-        val event = ConversationEvent.fromRequest(memberId, body)
+        val event = ConversationEvent.fromRequest(memberId, body, privateCheckpoint)
         val bytes = event.encode()
+        if (event.checkpoint != null && bytes.size > MAX_CHECKPOINT_EVENT_BYTES) {
+            throw HttpFailure(413, "Native checkpoint event is too large")
+        }
         val record = ProducerRecord(topic, memberId.toString().toByteArray(UTF_8), bytes)
         val trace = event.trace()
         trace.record("Actionbase", "append")
@@ -76,7 +79,7 @@ internal class ConversationIngress(
         }
         val cachingAt = System.nanoTime()
         val cached = try {
-            cache.append(memberId, event.turnNumber, bytes)
+            cache.append(memberId, event.turnNumber, if (event.checkpoint == null) bytes else event.encode(includeCheckpoint = false))
         } catch (_: Exception) {
             trace.record("Redis", "cache.append") {
                 mapOf("status" to "failed", "durationMs" to elapsedMillis(cachingAt))
@@ -102,12 +105,19 @@ internal class ConversationIngress(
     }
 }
 
-internal fun pendingConversationTurn(bytes: ByteArray, memberId: Long): Long {
+internal fun pendingConversationTurn(
+    bytes: ByteArray,
+    memberId: Long,
+    turn: Long? = null,
+    eventId: String? = null,
+): Long {
     val payload: JsonNode = conversationEventReader.readTree(bytes)
     require(payload.isObject) { "Kafka event must be an object" }
     if (!payload.has("kind")) return 0L
     val event = ConversationEvent.fromEnvelope(payload)
-    return if (event.memberId == memberId) event.turnNumber else 0L
+    return if (event.memberId == memberId && (turn == null || event.turnNumber == turn) &&
+        (eventId == null || event.eventId == eventId)
+    ) event.turnNumber else 0L
 }
 
 internal fun applyRelayEvent(
@@ -122,9 +132,15 @@ internal fun applyRelayEvent(
         return
     }
     val event = ConversationEvent.fromEnvelope(payload)
-    val write = event.immutableWrite(ConversationTurnTable(storage))
+    val writes = event.immutableWrites(ConversationTurnTable(storage), SessionCheckpointTable(storage))
     persistTurns(listOf(event)) {
-        if (storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)) "durable" else "replayed"
+        if (writes.size == 1) {
+            val write = writes.single()
+            if (storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)) "durable" else "replayed"
+        } else {
+            storage.writeImmutableBatch(writes)
+            "durable"
+        }
     }
 }
 
@@ -133,7 +149,8 @@ internal fun applyRelayTurns(bytes: ByteArray, storage: AgentStoreStorage) {
     require(payload.isArray && payload.size() in 1..64) { "Apply turns requires an array of 1 to 64 events" }
     val events = payload.map { ConversationEvent.fromEnvelope(it) }
     val table = ConversationTurnTable(storage)
-    val writes = events.map { it.immutableWrite(table) }
+    val checkpoints = SessionCheckpointTable(storage)
+    val writes = events.flatMap { it.immutableWrites(table, checkpoints) }
     persistTurns(events) {
         storage.writeImmutableBatch(writes)
         "durable"
@@ -157,23 +174,32 @@ private inline fun persistTurns(events: List<ConversationEvent>, persist: () -> 
     }
 }
 
-private data class ConversationEvent(val eventId: String, val memberId: Long, val turnNumber: Long, val payload: JsonNode) {
+private data class ConversationEvent(
+    val eventId: String,
+    val memberId: Long,
+    val turnNumber: Long,
+    val payload: JsonNode,
+    val checkpoint: NativeCheckpoint?,
+) {
     fun trace(): ConversationTraceEvent = ConversationTraceEvent(memberId, eventId, turnNumber)
 
-    fun immutableWrite(table: ConversationTurnTable): ImmutableWrite {
+    fun immutableWrites(table: ConversationTurnTable, checkpoints: SessionCheckpointTable): List<ImmutableWrite> {
         val encoded = encode()
         val markerKey = ("conversation-event\u0000" + eventId + "\u0000").toByteArray(UTF_8)
         val marker = StorageRow(markerKey, MessageDigest.getInstance("SHA-256").digest(encoded))
-        return table.write(memberId, ConversationTurn(eventId, turnNumber, payload.canonicalPayload()), marker)
+        val turn = table.write(memberId, ConversationTurn(eventId, turnNumber, payload.canonicalPayload()), marker)
+        val native = checkpoint ?: return listOf(turn)
+        return listOf(turn, ImmutableWrite(marker, checkpoints.row(memberId, turnNumber, eventId, native)))
     }
 
-    fun encode(): ByteArray = json.writeValueAsBytes(
+    fun encode(includeCheckpoint: Boolean = true): ByteArray = json.writeValueAsBytes(
         json.createObjectNode().apply {
             put("eventId", eventId)
             put("kind", "conversation")
             put("memberId", memberId)
             set<JsonNode>("payload", payload.canonicalPayload())
             put("turnNumber", turnNumber)
+            if (includeCheckpoint && checkpoint != null) set<JsonNode>("checkpoint", checkpoint.jsonValue())
         },
     )
 
@@ -181,14 +207,15 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
         private val requestFields = setOf("eventId", "turnNumber", "payload")
         private val envelopeFields = requestFields + setOf("kind", "memberId")
 
-        fun fromRequest(memberId: Long, body: JsonNode): ConversationEvent {
-            require(body.isObject && body.fieldNames().asSequence().toSet() == requestFields) { "Invalid conversation request" }
+        fun fromRequest(memberId: Long, body: JsonNode, privateCheckpoint: Boolean): ConversationEvent {
+            val fields = if (privateCheckpoint) requestFields + "checkpoint" else requestFields
+            require(body.isObject && body.fieldNames().asSequence().toSet() == fields) { "Invalid conversation request" }
             return fromBody(memberId, body)
         }
 
         fun fromEnvelope(body: JsonNode): ConversationEvent {
             require(body.isObject &&
-                body.fieldNames().asSequence().toSet() == envelopeFields &&
+                body.fieldNames().asSequence().toSet() == (if (body.has("checkpoint")) envelopeFields + "checkpoint" else envelopeFields) &&
                 body.path("kind").textValue() == "conversation"
             ) {
                 "Invalid conversation event envelope"
@@ -199,7 +226,12 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
         private fun fromBody(memberId: Long, body: JsonNode): ConversationEvent {
             val id = body.path("eventId").textValue()
             require(id != null && conversationEventIdPattern.matches(id)) { "Invalid conversation event ID" }
-            return ConversationEvent(id, memberId, body.positiveLong("turnNumber"), body.path("payload"))
+            val payload = body.path("payload")
+            val checkpoint = body.get("checkpoint")?.let(NativeCheckpoint::parse)
+            require(checkpoint == null || payload.path("runtime").textValue() == checkpoint.runtime) {
+                "Native checkpoint runtime does not match the conversation"
+            }
+            return ConversationEvent(id, memberId, body.positiveLong("turnNumber"), payload, checkpoint)
         }
 
         private fun JsonNode.positiveLong(field: String): Long {

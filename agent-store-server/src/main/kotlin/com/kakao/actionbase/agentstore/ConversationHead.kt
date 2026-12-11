@@ -12,6 +12,9 @@ internal class ConversationHead(
 ) {
     private val turns = ConversationTurnTable(storage)
 
+    fun awaiting(memberId: Long, turn: Long, eventId: String): Boolean =
+        queue?.pending(memberId, turn, eventId) == turn
+
     fun read(member: String): Map<String, Long> {
         val memberId = positiveMemberId(member)
         // A relay commits only after applying durable rows. Read those rows after observing
@@ -33,7 +36,7 @@ internal class KafkaConversationHead(bootstrapServers: String, private val topic
         ConsumerConfig.MAX_POLL_RECORDS_CONFIG to 64,
     )
 
-    fun pending(memberId: Long): Long {
+    fun pending(memberId: Long, turn: Long? = null, eventId: String? = null): Long {
         val started = System.nanoTime()
         fun remaining(): Duration {
             val nanos = RECOVERY_TIME.toNanos() - (System.nanoTime() - started)
@@ -79,7 +82,7 @@ internal class KafkaConversationHead(bootstrapServers: String, private val topic
                         val value = checkNotNull(record.value()) { "Kafka recovery requires event data" }
                         readBytes += value.size.toLong() + maxOf(0, record.serializedKeySize())
                         check(readBytes <= MAX_RECOVERY_BYTES) { "Kafka recovery bytes exceed bound" }
-                        head = maxOf(head, pendingConversationTurn(value, memberId))
+                        head = maxOf(head, pendingConversationTurn(value, memberId, turn, eventId))
                         next++
                         remaining()
                     }

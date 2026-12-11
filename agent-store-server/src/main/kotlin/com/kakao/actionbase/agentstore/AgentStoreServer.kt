@@ -75,6 +75,11 @@ fun main(args: Array<String>) {
     val conversationHead = ConversationHead(storage, relaySettings?.let {
         KafkaConversationHead(it.bootstrapServers, it.topic, it.groupId)
     })
+    val checkpointEndpoint = System.getenv(SESSION_TOKEN_SETTING)?.let { token ->
+        require(token.isNotEmpty() && token.all { it in '!'..'~' }) { "$SESSION_TOKEN_SETTING must be a printable bearer token" }
+        require(token != applyToken) { "Session checkpoint and relay apply tokens must be distinct" }
+        SessionCheckpointEndpoint(token, storage, conversationHead)
+    }
     val api = ImmutableEdgeApi(storage, catalog)
     val mutable = MutableEdgeApi(storage, catalog, workspaces)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
@@ -98,7 +103,7 @@ fun main(args: Array<String>) {
             try {
                 val response = route(
                     exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead,
-                    ingress, externalApply, workspaces, memories, conversationHead,
+                    ingress, externalApply, workspaces, memories, conversationHead, checkpointEndpoint,
                 )
                 if (response is StatusResponse) {
                     val body = response.body
@@ -171,6 +176,7 @@ private fun route(
     workspaces: AgentWorkspace,
     memories: AgentMemory,
     conversationHead: ConversationHead,
+    checkpointEndpoint: SessionCheckpointEndpoint?,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
@@ -195,6 +201,35 @@ private fun route(
             "POST" -> memories.store(path[3], params, exchange.body(conversationEventReader, MAX_MEMORY_JSON_BYTES))
             "DELETE" -> memories.forget(path[3], params)
             else -> throw HttpFailure(405, "Method not allowed")
+        }
+    }
+    if (path.size == 6 && path.take(4) == listOf("agent-store", "internal", "v1", "sessions")) {
+        val endpoint = checkpointEndpoint ?: throw HttpFailure(404, "Unknown route")
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        if (!endpoint.authorized(exchange.requestHeaders["Authorization"]?.singleOrNull())) {
+            exchange.responseHeaders.set("WWW-Authenticate", "Bearer")
+            throw HttpFailure(401, "Authentication required")
+        }
+        try {
+            if (method == "GET" && path[5] == "checkpoint") {
+                return endpoint.read(path[4], exchange.queryParameters(rejectDuplicates = true))
+            }
+            if (method == "POST" && path[5] == "turns") {
+                require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+                val writer = ingress ?: throw HttpFailure(404, "Unknown route")
+                if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
+                val body = exchange.body(conversationEventReader, MAX_CHECKPOINT_EVENT_BYTES)
+                return StatusResponse(202, writer.append(path[4], body, privateCheckpoint = true))
+            }
+            throw HttpFailure(404, "Unknown route")
+        } catch (failure: HttpFailure) {
+            throw failure
+        } catch (_: JsonProcessingException) {
+            throw HttpFailure(400, "Invalid native checkpoint JSON")
+        } catch (_: IllegalArgumentException) {
+            throw HttpFailure(400, "Invalid native checkpoint request")
+        } catch (_: Exception) {
+            throw HttpFailure(503, "Native checkpoint request is temporarily unavailable")
         }
     }
     if (method == "POST" && path.size == 4 && path.take(3) == listOf("agent-store", "internal", "v1") &&
@@ -281,6 +316,7 @@ private fun route(
             require("source" in names && "target" in names) { "source and target are required" }
         }
         val descriptor = catalog.activeTable(database, table)
+        requirePublicEdgeRead(descriptor)
         if (descriptor.text("type") == "edge") {
             val query = if (method == "GET") exchange.edgePointQuery() else exchange.body()
             return mutable.get(descriptor, query)
