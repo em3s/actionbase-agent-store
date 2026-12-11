@@ -156,6 +156,55 @@ def _snapshot(value):
     return revision, dict(files)
 
 
+def managed_replacement(arguments):
+    """Validate the exact portable arguments shared by staging and checkpoint storage."""
+    if (not isinstance(arguments, dict) or arguments.keys() != {"path", "content"}
+            or not isinstance(arguments["path"], str) or PATH_KEYS.get(arguments["path"]) not in WRITE_KEYS
+            or not isinstance(arguments["content"], str)):
+        raise WorkspaceWriteError("The managed replacement requires a managed file path and text.")
+    _snapshot({"revision": 0, "files": {PATH_KEYS[arguments["path"]]: arguments["content"]}})
+    return arguments
+
+
+def managed_write_result(arguments):
+    return f"Successfully wrote {len(arguments['content'])} characters to {arguments['path']}"
+
+
+class StagedWorkspaceWrite(WriteFileTool):
+    """Run the stock writer against RAM until the checkpoint authority commits the replacement."""
+
+    def __init__(self, snapshot, *, root):
+        super().__init__(file_states=FileStates())
+        self.revision, self._base_files = _snapshot(snapshot)
+        self._files = _WorkspaceView(Path(root), self._base_files.copy())
+        self._staged = None
+        self._lock = asyncio.Lock()
+
+    async def execute(self, **arguments):
+        async with self._lock:
+            if self._staged is not None:
+                return ToolResult.error("Only one managed replacement is allowed.")
+            try:
+                change = managed_replacement(arguments)
+                expected = self._expected_files(change)
+                _snapshot({"revision": self.revision, "files": expected})
+                result = await super().execute(**change)
+            except WorkspaceWriteError:
+                return ToolResult.error("The managed replacement was invalid.")
+            if is_tool_error_result(result) or self._files.files != expected:
+                return ToolResult.error("Nanobot could not stage the managed replacement.")
+            self._staged = change.copy()
+            return managed_write_result(change)
+
+    def _expected_files(self, change):
+        return self._base_files | {PATH_KEYS[change["path"]]: change["content"]}
+
+    def expected_revision(self, change):
+        if self._staged != change or self._files.files != self._expected_files(change):
+            raise WorkspaceWriteError("The workspace replacement does not match the staged tool result.")
+        return self.revision
+
+
 class WorkspaceFileTools:
     """Provide the stock tool shapes and read receipts with Actionbase as the file store."""
 

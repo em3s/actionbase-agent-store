@@ -7,12 +7,13 @@
 
 import asyncio
 from copy import deepcopy
+import json
 from unittest.mock import patch
 import os
 
 from postgres_store import PostgresRepository, identity, member, rejects
-from nanobot_inflight import FORMAT, ReadBoundaryError
-from turn_admission import AdmissionError
+from nanobot_inflight import FORMAT, WRITE_FORMAT, ReadBoundaryError
+from turn_admission import AdmissionError, request_fingerprint
 from turn_tool_checkpoint import snapshot
 
 
@@ -52,9 +53,10 @@ def save(repo, args, state):
     asyncio.run(repo.inflight_checkpoint.save(*args, FORMAT, state))
 
 
-def new_repo(dsn, member_id=None):
+def new_repo(dsn, member_id=None, *, write=False):
     return PostgresRepository(dsn, member_id or member(), admission=True, checkpoints_runtime="nanobot",
-                              recover_nanobot_read=True, inflight_secrets=(CREDENTIAL,))
+                              recover_nanobot_read=not write, recover_nanobot_write=write,
+                              inflight_secrets=(CREDENTIAL,))
 
 
 def verify(dsn):
@@ -155,9 +157,108 @@ def verify(dsn):
         assert stored(candidate, attempt) == (None, None), retirement
 
 
+def write_request():
+    return {**identity(PROMPT, "nanobot"), "inputHash": request_fingerprint(PROMPT, "nanobot", "live:recover-write")}
+
+
+def write_state(event_id, content, path="USER.md"):
+    state = snapshot(event_id, PROMPT)
+    frame = state["runtimeCheckpoint"]
+    frame["assistant_message"]["tool_calls"][0]["function"] = {
+        "name": "write_file", "arguments": json.dumps({"path": path, "content": content}, ensure_ascii=False),
+    }
+    frame["completed_tool_results"][0].update(name="write_file",
+                                             content=f"Successfully wrote {len(content)} characters to {path}")
+    return state
+
+
+def save_write(repo, args, state, revision):
+    return asyncio.run(repo.inflight_checkpoint.save(*args, WRITE_FORMAT, state, workspace_revision=revision))
+
+
+def verify_write(dsn):
+    repo = new_repo(dsn, write=True)
+    seed = repo.replace_workspace({"revision": 0, "files": {"USER.md": "before", "SOUL.md": "unchanged"}})
+    request = write_request()
+    args = admitted(repo, request)
+    state = write_state(args[2], "저장한 테스트 선호 🐈")
+    rejects(ReadBoundaryError, 409, save_write, repo, args, state, 0)
+    assert stored(repo, request) == (None, None) and repo.read_workspace() == seed
+    assert save_write(repo, args, state, 1) == save_write(repo, args, state, 1) == 2
+    saved = {"revision": 2, "files": {"USER.md": "저장한 테스트 선호 🐈", "SOUL.md": "unchanged"}}
+    assert repo.read_workspace() == saved and repo.head() == 0
+    rejects(ReadBoundaryError, 409, save_write, repo, args, state, 2)
+    rejects(ReadBoundaryError, 409, save_write, repo, args, write_state(args[2], "different"), 1)
+    rejects(AdmissionError, 409, repo.admission.replace_workspace, args[1], saved)
+    peer = new_repo(dsn, write=True)
+    rejects(ReadBoundaryError, 409, peer.inflight_checkpoint.read, *args)
+    legacy_identity = {**request, "inputHash": request_fingerprint(PROMPT, "nanobot", "live")}
+    rejects(ReadBoundaryError, 409, repo.inflight_checkpoint.read, legacy_identity, *args[1:])
+
+    expire(repo, args, effects=True)
+    reopened = new_repo(dsn, repo.member_id, write=True)
+    assert rejects(AdmissionError, 503, reopened.admission.recover, request, 0).delivery_uncertain
+    resumed = admitted(reopened, request)
+    assert resumed[1] != args[1] and resumed[2] == args[2]
+    rejects(ReadBoundaryError, 409, reopened.inflight_checkpoint.read, *args)
+    assert reopened.inflight_checkpoint.read(*resumed) == {"format": WRITE_FORMAT, "state": state, "workspaceRevision": 2}
+    assert save_write(reopened, resumed, state, 1) == 2
+    turn = {"eventId": resumed[2], "turnNumber": 1, "payload": {
+        "runtime": "nanobot", "requestId": request["requestId"], "messages": [
+            {"role": "user", "content": PROMPT}, {"role": "assistant", "content": "Fixture reply."},
+        ],
+    }}
+    rejects(AdmissionError, 409, reopened.admission.complete, request, resumed[1], 0, turn, None, 1)
+    receipt = reopened.admission.complete(request, resumed[1], 0, turn, None, 2)
+    assert receipt["workspaceRevision"] == 2 and reopened.admission.recover(request, 0) == receipt
+    assert stored(repo, request) == (None, None) and reopened.head() == 1 and reopened.read_workspace() == saved
+
+    competing = new_repo(dsn, write=True)
+    other = write_request()
+    expired = admitted(competing, other)
+    assert save_write(competing, expired, write_state(expired[2], "Restore only once."), 0) == 1
+    expire(competing, expired, effects=True)
+    newer = admitted(competing, write_request())
+    assert competing.inflight_checkpoint.read(*newer) is None
+    assert competing.admission.recover(other, 0)["hasEffects"] is True
+    assert competing.read_workspace() == {"revision": 1, "files": {"USER.md": "Restore only once."}}
+    assert stored(competing, other) == (None, None)
+
+    unrelated = new_repo(dsn, write=True)
+    other = write_request()
+    orphan = admitted(unrelated, other)
+    unrelated.admission.replace_workspace(orphan[1], {"revision": 0, "files": {"USER.md": "Unrelated effect."}})
+    rejects(ReadBoundaryError, 409, save_write, unrelated, orphan, write_state(orphan[2], "would misclassify"), 1)
+    expire(unrelated, orphan, effects=True)
+    assert unrelated.admission.recover(other, 0)["hasEffects"] is True
+    assert unrelated.admission.claim(other, 0)["status"] == "interrupted"
+
+    candidate = new_repo(dsn, write=True)
+    request = write_request()
+    fields = admitted(candidate, request)
+    transport = candidate.inflight_checkpoint
+    bound = transport._bound_attempt
+    checks = 0
+
+    def expire_after_write(connection, *args):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            connection.execute("UPDATE agent_demo.turn_attempts SET deadline = clock_timestamp() - interval '1 second' "
+                               "WHERE member_id = %s AND request_id = %s AND owner_token = %s",
+                               (candidate.member_id, request["requestId"], fields[1]))
+        return bound(connection, *args)
+
+    with patch.object(transport, "_bound_attempt", side_effect=expire_after_write):
+        rejects(ReadBoundaryError, 409, save_write, candidate, fields, write_state(fields[2], "Rollback"), 0)
+    assert checks == 2 and stored(candidate, request) == (None, None)
+    assert candidate.read_workspace() == {"revision": 0, "files": {}}
+
+
 if __name__ == "__main__":
     dsn = os.environ.get("ACTIONBASE_DEMO_POSTGRES_DSN")
     if not dsn:
         raise SystemExit("Set ACTIONBASE_DEMO_POSTGRES_DSN to an isolated PostgreSQL fixture.")
     verify(dsn)
-    print("PostgreSQL in-flight contract passed owner fencing, exact replay, cleanup, privacy, and scoped recovery.")
+    verify_write(dsn)
+    print("PostgreSQL in-flight read/write passed owner fencing, exact replay, atomic workspace CAS, and cleanup.")

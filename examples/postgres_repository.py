@@ -114,11 +114,14 @@ class PostgresRepository:
     admission = None
 
     def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False, mixed_native=False,
-                 recover_nanobot_read=False, inflight_secrets=()):
+                 recover_nanobot_read=False, recover_nanobot_write=False, inflight_secrets=()):
         if mixed_native and (not admission or checkpoints_runtime is not None):
             raise RepositoryError(400, "Mixed native checkpoints require admission and their own restore mode.")
-        if recover_nanobot_read and (not admission or mixed_native or checkpoints_runtime != "nanobot"):
-            raise RepositoryError(400, "Native read recovery requires Nanobot checkpoint admission.")
+        if recover_nanobot_read and recover_nanobot_write:
+            raise RepositoryError(400, "Choose one Nanobot recovery mode.")
+        recover_tool = recover_nanobot_read or recover_nanobot_write
+        if recover_tool and (not admission or mixed_native or checkpoints_runtime != "nanobot"):
+            raise RepositoryError(400, "Native tool recovery requires Nanobot checkpoint admission.")
         self.member_id = checked_int(member_id, 1, MAX_BIGINT, "member ID")
         if not dsn:
             raise RepositoryError(400, "Set ACTIONBASE_DEMO_POSTGRES_DSN for PostgreSQL.")
@@ -144,7 +147,7 @@ class PostgresRepository:
             from postgres_admission import PostgresAdmission
 
             self.admission = PostgresAdmission(self)
-        if recover_nanobot_read:
+        if recover_tool:
             from postgres_inflight import PostgresInflightCheckpoint
 
             try:
@@ -153,7 +156,7 @@ class PostgresRepository:
                 raise RepositoryError(400, "Configure a valid PostgreSQL DSN.") from None
             passwords = tuple(value for value in (password, os.getenv("PGPASSWORD")) if value)
             self.inflight_checkpoint = PostgresInflightCheckpoint(
-                self.admission, reject_secrets=(*inflight_secrets, *passwords),
+                self.admission, recover_write=recover_nanobot_write, reject_secrets=(*inflight_secrets, *passwords),
             )
         self.initialize()
 
@@ -281,10 +284,13 @@ class PostgresRepository:
 
     def read_workspace(self):
         with self.connection() as connection:
-            row = connection.execute(
-                "SELECT workspace_revision, workspace_files FROM agent_demo.members WHERE member_id = %s",
-                (self.member_id,),
-            ).fetchone()
+            return self.read_workspace_in_transaction(connection)
+
+    def read_workspace_in_transaction(self, connection):
+        row = connection.execute(
+            "SELECT workspace_revision, workspace_files FROM agent_demo.members WHERE member_id = %s",
+            (self.member_id,),
+        ).fetchone()
         if row is None:
             return {"revision": 0, "files": {}}
         return {"revision": row[0], "files": json.loads(row[1])}

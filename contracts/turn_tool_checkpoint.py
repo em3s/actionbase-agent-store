@@ -188,7 +188,7 @@ class ToolCheckpointContract(RelayContract):
         self.call(abandoned, read, 409, old_owner)
 
 
-def main():
+def main(contract_type=ToolCheckpointContract):
     repository = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", type=Path, default=repository /
@@ -199,7 +199,7 @@ def main():
     args = parser.parse_args()
     logs = Path(mkdtemp(prefix="agent-store-tool-checkpoint-"))
     try:
-        ToolCheckpointContract(args, logs).run()
+        contract_type(args, logs).run()
     except Exception:
         print(f"Tool checkpoint evidence: {logs}")
         raise

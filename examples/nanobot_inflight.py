@@ -1,4 +1,4 @@
-"""Pinned Nanobot 0.5.0 host seam for one durable managed read."""
+"""Pinned Nanobot 0.5.0 host seam for one durable managed file operation."""
 
 from asyncio import to_thread
 from contextlib import contextmanager
@@ -23,9 +23,13 @@ from nanobot.utils.cancellation import shield_and_drain
 from nanobot.webui.recovery import RecoveryCoordinator
 from nanobot.webui.session_identity import webui_session_key
 from nanobot_checkpoint import _NoRedirect
-from workspace_file_tools import _ReadFile
+from workspace_file_tools import (
+    _ReadFile, StagedWorkspaceWrite, WorkspaceWriteError, managed_replacement, managed_write_result,
+)
 
 FORMAT = "nanobot-0.5.0-read-checkpoint-v1"
+WRITE_FORMAT = "nanobot-0.5.0-write-checkpoint-v1"
+TOOL_NAMES = {FORMAT: "read_file", WRITE_FORMAT: "write_file"}
 MAX_STATE_BYTES = 64 * 1024
 MAX_HTTP_BYTES = 128 * 1024
 SAFE_PATHS = {"USER.md", "memory/MEMORY.md"}
@@ -34,7 +38,7 @@ REQUEST = r"[A-Za-z0-9_.:-]{1,128}"
 
 
 class ReadBoundaryError(RuntimeError):
-    """The validated read boundary could not be stored or restored."""
+    """The validated native boundary could not be stored or restored."""
 
     def __init__(self, message, *, status=409, preserve_attempt=False):
         super().__init__(message)
@@ -46,15 +50,16 @@ class ReadBoundaryError(RuntimeError):
 class ReadCheckpointProgress:
     save_attempted: bool = False
     saved: bool = False
+    workspace_revision: int | None = None
 
 
 def _refuse():
-    return ReadBoundaryError("The saved native read does not match the admitted input.")
+    return ReadBoundaryError("The saved native checkpoint does not match the admitted input.")
 
 
 def _require_pinned():
     if version("nanobot-ai") != "0.5.0":
-        raise ReadBoundaryError("This saved read requires Nanobot 0.5.0.")
+        raise ReadBoundaryError("This saved checkpoint requires Nanobot 0.5.0.")
 
 
 def checkpoint_owner_fields(identity, owner):
@@ -74,25 +79,39 @@ def _unique_object(fields):
     return value
 
 
-def _read_call(call):
+def _tool_call(call, format_name):
     if (not isinstance(call, dict) or call.keys() != {"type", "id", "function"} or call["type"] != "function"
             or not isinstance(call["id"], str) or not re.fullmatch(REQUEST, call["id"])):
         raise _refuse()
     function = call["function"]
     if (not isinstance(function, dict) or function.keys() != {"name", "arguments"}
-            or function["name"] != "read_file" or not isinstance(function["arguments"], str)
-            or len(function["arguments"]) > 512):
+            or function["name"] != TOOL_NAMES.get(format_name) or not isinstance(function["arguments"], str)
+            or len(function["arguments"]) > (512 if format_name == FORMAT else MAX_STATE_BYTES)):
         raise _refuse()
     try:
         arguments = json.loads(function["arguments"], object_pairs_hook=_unique_object)
-        if not isinstance(arguments, dict) or arguments.keys() != {"path"} or arguments["path"] not in SAFE_PATHS:
+        if format_name == WRITE_FORMAT:
+            managed_replacement(arguments)
+        elif (not isinstance(arguments, dict) or arguments.keys() != {"path"}
+              or arguments["path"] not in SAFE_PATHS):
             raise _refuse()
-    except (TypeError, ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError, WorkspaceWriteError):
         raise _refuse() from None
-    return call["id"]
+    return call["id"], arguments
 
 
-def _reject_known_secrets(state, reject_secrets):
+def managed_write_fields(state):
+    """Extract the proposed workspace replacement from a validated typed write state."""
+    try:
+        calls = state["runtimeCheckpoint"]["assistant_message"]["tool_calls"]
+        if not isinstance(calls, list) or len(calls) != 1:
+            raise _refuse()
+        return _tool_call(calls[0], WRITE_FORMAT)[1]
+    except (KeyError, TypeError, IndexError):
+        raise _refuse() from None
+
+
+def _reject_known_secrets(state, reject_secrets, arguments):
     if (not isinstance(reject_secrets, (tuple, list))
             or not all(isinstance(secret, str) and secret for secret in reject_secrets)):
         raise ReadBoundaryError("Invalid native checkpoint credential policy.")
@@ -104,16 +123,18 @@ def _reject_known_secrets(state, reject_secrets):
     call = assistant["tool_calls"][0]
     result = checkpoint["completed_tool_results"][0]
     fields = (state["generation"], pending["content"], pending["timestamp"], pending["input_id"], checkpoint["model"],
-              assistant["content"] or "", call["id"], call["function"]["arguments"], result["content"])
+              assistant["content"] or "", call["id"], call["function"]["arguments"], result["content"],
+              arguments.get("content", ""))
     for secret in reject_secrets:
         forms = {secret, json.dumps(secret, ensure_ascii=True)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]}
         if any(form in field for form in forms for field in fields):
-            raise ReadBoundaryError("The saved native read includes a host credential.")
+            raise ReadBoundaryError("The saved native checkpoint includes a host credential.")
 
 
-def validate_state(state, *, event_id, original_text, model, reject_secrets=()):
-    """Return a detached, JSON-bounded, read-only native state."""
-    if (not isinstance(event_id, str) or not re.fullmatch(REQUEST, event_id)
+def validate_state(state, *, event_id, original_text, model, reject_secrets=(), format_name=FORMAT):
+    """Return a detached, JSON-bounded state for the selected managed operation."""
+    if (not isinstance(format_name, str) or format_name not in TOOL_NAMES
+            or not isinstance(event_id, str) or not re.fullmatch(REQUEST, event_id)
             or not isinstance(original_text, str) or not original_text or not isinstance(model, str)
             or not 1 <= len(model) <= 128
             or not isinstance(state, dict) or state.keys() != KEYS
@@ -122,7 +143,7 @@ def validate_state(state, *, event_id, original_text, model, reject_secrets=()):
     try:
         encoded = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         if len(encoded) > MAX_STATE_BYTES:
-            raise ReadBoundaryError("The saved native read exceeds its size limit.", status=413)
+            raise ReadBoundaryError("The saved native checkpoint exceeds its size limit.", status=413)
         state = json.loads(encoded)
         pending = state["pendingUser"]
         if (not isinstance(pending, dict)
@@ -151,53 +172,60 @@ def validate_state(state, *, event_id, original_text, model, reject_secrets=()):
             raise _refuse()
         call = assistant["tool_calls"][0]
         result = checkpoint["completed_tool_results"][0]
-        call_id = _read_call(call)
+        call_id, arguments = _tool_call(call, format_name)
         if (result.keys() != {"role", "name", "tool_call_id", "content"}
-                or result["role"] != "tool" or result["name"] != "read_file"
-                or result["tool_call_id"] != call_id or not isinstance(result["content"], str)):
+                or result["role"] != "tool" or result["name"] != TOOL_NAMES[format_name]
+                or result["tool_call_id"] != call_id or not isinstance(result["content"], str)
+                or format_name == WRITE_FORMAT and result["content"] != managed_write_result(arguments)):
             raise _refuse()
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise _refuse() from None
-    _reject_known_secrets(state, reject_secrets)
+    _reject_known_secrets(state, reject_secrets, arguments)
     return state
 
 
-def encode_checkpoint_state(state, *, event_id, original_text, model, reject_secrets=()):
+def encode_checkpoint_state(state, *, event_id, original_text, model, reject_secrets=(), format_name=FORMAT):
     """Encode a validated checkpoint as canonical, bounded UTF-8 for storage."""
     validated = validate_state(state, event_id=event_id, original_text=original_text, model=model,
-                               reject_secrets=reject_secrets)
+                               reject_secrets=reject_secrets, format_name=format_name)
     return json.dumps(validated, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
-def decode_checkpoint_state(data, *, event_id, original_text, model, reject_secrets=()):
+def decode_checkpoint_state(data, *, event_id, original_text, model, reject_secrets=(), format_name=FORMAT):
     """Revalidate stored bytes without treating corruption as an absent checkpoint."""
     try:
         if not isinstance(data, bytes):
             raise ValueError
         if len(data) > MAX_STATE_BYTES:
-            raise ReadBoundaryError("The saved native read exceeds its size limit.", status=413)
+            raise ReadBoundaryError("The saved native checkpoint exceeds its size limit.", status=413)
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
         return validate_state(value, event_id=event_id, original_text=original_text, model=model,
-                              reject_secrets=reject_secrets)
+                              reject_secrets=reject_secrets, format_name=format_name)
     except ReadBoundaryError as error:
         raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
     except (ValueError, RecursionError):
-        raise ReadBoundaryError("The stored native read checkpoint is invalid.", status=503, preserve_attempt=True) from None
+        raise ReadBoundaryError("The stored native checkpoint is invalid.", status=503, preserve_attempt=True) from None
 
 
-def validate_checkpoint_envelope(reply, *, event_id, original_text, model, reject_secrets=()):
-    """Validate a private read reply, where only the explicit absent status means no checkpoint."""
+def _valid_revision(revision, *, allow_zero):
+    return type(revision) is int and (0 if allow_zero else 1) <= revision < 2**63
+
+
+def validate_checkpoint_envelope(reply, *, event_id, original_text, model, reject_secrets=(), format_name=FORMAT):
+    """Validate a private reply, where only the explicit absent status means no checkpoint."""
     if reply == {"status": "absent"}:
         return None
-    if not isinstance(reply, dict) or reply.keys() != {"format", "state"} or reply["format"] != FORMAT:
-        raise ReadBoundaryError("Actionbase returned an invalid native read checkpoint.", status=503,
+    keys = {"format", "state", "workspaceRevision"} if format_name == WRITE_FORMAT else {"format", "state"}
+    if (not isinstance(reply, dict) or reply.keys() != keys or reply["format"] != format_name
+            or format_name == WRITE_FORMAT and not _valid_revision(reply["workspaceRevision"], allow_zero=False)):
+        raise ReadBoundaryError("Actionbase returned an invalid native checkpoint.", status=503,
                                 preserve_attempt=True)
     try:
         state = validate_state(reply["state"], event_id=event_id, original_text=original_text, model=model,
-                               reject_secrets=reject_secrets)
+                               reject_secrets=reject_secrets, format_name=format_name)
     except ReadBoundaryError as error:
         raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
-    return {"format": FORMAT, "state": state}
+    return {**reply, "state": state}
 
 
 def portable_runtime(loop):
@@ -221,7 +249,7 @@ async def _run_input(loop, inbound):
     response = await loop._process_message(inbound, hooks=[capture])
     result = result_from_response(response, capture)
     if result.error or result.failure_error_kind or not result.content.strip():
-        raise ReadBoundaryError("Nanobot did not complete the admitted read turn.", status=502)
+        raise ReadBoundaryError("Nanobot did not complete the admitted turn.", status=502)
     return response
 
 
@@ -229,12 +257,27 @@ async def run_admitted_read_input(loop, chat_id, event_id, original_text):
     return await _run_input(loop, admitted_input(chat_id, event_id, original_text))
 
 
+def capture_read(manager, key, registry, *, event_id, original_text, model, save, reject_secrets=()):
+    return _capture_tool(manager, key, registry, event_id=event_id, original_text=original_text, model=model,
+                         save=save, format_name=FORMAT, reject_secrets=reject_secrets)
+
+
+def capture_write(manager, key, registry, *, event_id, original_text, model, save, reject_secrets=()):
+    return _capture_tool(manager, key, registry, event_id=event_id, original_text=original_text, model=model,
+                         save=save, format_name=WRITE_FORMAT, reject_secrets=reject_secrets)
+
+
 @contextmanager
-def capture_read(manager, key, registry, *, event_id, original_text, model, save):
-    """Await the private backend write before the stock runner advances."""
+def _capture_tool(manager, key, registry, *, event_id, original_text, model, save, format_name, reject_secrets):
+    """Await checkpoint persistence before the stock runner advances."""
     _require_pinned()
-    if set(registry.tool_names) != {"read_file"} or not isinstance(registry.get("read_file"), _ReadFile):
-        raise ReadBoundaryError("Recoverable execution requires the single managed read tool.")
+    tool_name = TOOL_NAMES[format_name]
+    tool_type = StagedWorkspaceWrite if format_name == WRITE_FORMAT else _ReadFile
+    if set(registry.tool_names) != {tool_name}:
+        raise ReadBoundaryError("Recoverable execution requires one managed file tool.")
+    tool = registry.get(tool_name)
+    if not isinstance(tool, tool_type):
+        raise ReadBoundaryError("Recoverable execution requires one managed file tool.")
     owner = manager.state
     native = owner.checkpoint_view
     progress = ReadCheckpointProgress()
@@ -244,7 +287,7 @@ def capture_read(manager, key, registry, *, event_id, original_text, model, save
             calls = payload.get("pending_tool_calls")
             if not isinstance(calls, list) or len(calls) != 1 or payload.get("iteration") != 0:
                 raise _refuse()
-            _read_call(calls[0])
+            _tool_call(calls[0], format_name)
         await native(draft, payload)
         if draft.key != key or payload.get("phase") != "tools_completed":
             return
@@ -254,16 +297,30 @@ def capture_read(manager, key, registry, *, event_id, original_text, model, save
             raise _refuse()
         state = validate_state({"generation": saved.generation, "pendingUser": saved.messages[-1],
                                 "runtimeCheckpoint": saved.metadata[RUNTIME_CHECKPOINT_KEY]},
-                               event_id=event_id, original_text=original_text, model=model)
+                               event_id=event_id, original_text=original_text, model=model, format_name=format_name,
+                               reject_secrets=reject_secrets)
+        save_kwargs = {}
+        if format_name == WRITE_FORMAT:
+            try:
+                revision = tool.expected_revision(managed_write_fields(state))
+                if not _valid_revision(revision, allow_zero=True) or revision == 2**63 - 1:
+                    raise _refuse()
+            except WorkspaceWriteError:
+                raise _refuse() from None
+            save_kwargs["workspace_revision"] = revision
         # Save is a host-only coroutine which must fail if the fence/expected
         # head no longer matches. Returning means the backend acknowledged it.
         progress.save_attempted = True
         try:
-            await save(FORMAT, state)
+            committed = await save(format_name, state, **save_kwargs)
+            if format_name == WRITE_FORMAT:
+                if not _valid_revision(committed, allow_zero=False) or committed != revision + 1:
+                    raise ReadBoundaryError("The native write checkpoint has an invalid workspace receipt.", status=503)
+                progress.workspace_revision = committed
         except ReadBoundaryError as error:
             raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
         except Exception:
-            raise ReadBoundaryError("Actionbase did not confirm the native read checkpoint.", status=503,
+            raise ReadBoundaryError("Actionbase did not confirm the native checkpoint.", status=503,
                                     preserve_attempt=True) from None
         progress.saved = True
 
@@ -274,13 +331,16 @@ def capture_read(manager, key, registry, *, event_id, original_text, model, save
         owner.checkpoint_view = native
 
 
-def hydrate_read(manager, key, envelope, *, event_id, original_text, model):
+def hydrate_read(manager, key, envelope, *, event_id, original_text, model, format_name=FORMAT, reject_secrets=()):
     """Attach the still-pending original user to a fresh RAM owner and completed base."""
     _require_pinned()
-    if (manager._state is not None or not isinstance(envelope, dict)
-            or envelope.keys() != {"format", "state"} or envelope["format"] != FORMAT):
+    if manager._state is not None:
         raise _refuse()
-    state = validate_state(envelope["state"], event_id=event_id, original_text=original_text, model=model)
+    envelope = validate_checkpoint_envelope(envelope, event_id=event_id, original_text=original_text, model=model,
+                                            format_name=format_name, reject_secrets=reject_secrets)
+    if envelope is None:
+        raise _refuse()
+    state = envelope["state"]
     base = manager._store.load(key)
     pending = state["pendingUser"]
     if base is None:
@@ -341,7 +401,7 @@ async def continue_saved_read(loop, manager, registry, chat_id):
 class NanobotInflightTransport:
     """Access the private checkpoint for one admitted member and owner."""
 
-    def __init__(self, base_url, member_id, session_token, admission_token, *, timeout=10):
+    def __init__(self, base_url, member_id, session_token, admission_token, *, timeout=10, format_name=FORMAT):
         endpoint = urlsplit(base_url)
         if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username is not None
                 or endpoint.query or endpoint.fragment):
@@ -351,41 +411,58 @@ class NanobotInflightTransport:
         for token in (session_token, admission_token):
             if not isinstance(token, str) or not token or any(not 33 <= ord(char) <= 126 for char in token):
                 raise ValueError("Configure valid host credentials for native checkpoints.")
+        if not isinstance(format_name, str) or format_name not in TOOL_NAMES:
+            raise ValueError("Configure a supported native checkpoint format.")
         self._url = f"{base_url.rstrip('/')}/agent-store/internal/v1/admission/{member_id}"
         self._headers = {"Authorization": f"Bearer {admission_token}",
                          "X-Actionbase-Session": f"Bearer {session_token}", "Content-Type": "application/json"}
         self._timeout = timeout
+        self._format_name = format_name
+        self._reject_secrets = (session_token, admission_token) if format_name == WRITE_FORMAT else ()
 
     def _request(self, operation, payload):
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         if len(data) > MAX_HTTP_BYTES:
-            raise ReadBoundaryError("The saved native read exceeds its size limit.", status=413)
+            raise ReadBoundaryError("The saved native checkpoint exceeds its size limit.", status=413)
         request = Request(f"{self._url}/tool-checkpoint-{operation}", data=data, method="POST", headers=self._headers)
         try:
             with build_opener(_NoRedirect()).open(request, timeout=self._timeout) as response:
                 raw = response.read(MAX_HTTP_BYTES + 1)
                 if response.status != 200 or len(raw) > MAX_HTTP_BYTES:
                     raise ValueError
-            return json.loads(raw)
+            return json.loads(raw, object_pairs_hook=_unique_object)
         except HTTPError as error:
             error.close()
             status = error.code if error.code in {409, 413} else 503
-            raise ReadBoundaryError("Actionbase did not confirm the native read checkpoint.", status=status,
+            raise ReadBoundaryError("Actionbase did not confirm the native checkpoint.", status=status,
                                     preserve_attempt=True) from None
         except (OSError, HTTPException, ValueError, RecursionError):
-            raise ReadBoundaryError("Actionbase did not confirm the native read checkpoint.", status=503,
+            raise ReadBoundaryError("Actionbase did not confirm the native checkpoint.", status=503,
                                     preserve_attempt=True) from None
 
-    async def save(self, identity, owner, event_id, original_text, model, format_name, state):
-        if format_name != FORMAT:
+    async def save(self, identity, owner, event_id, original_text, model, format_name, state, *, workspace_revision=None):
+        if format_name != self._format_name:
             raise _refuse()
-        state = validate_state(state, event_id=event_id, original_text=original_text, model=model)
+        state = validate_state(state, event_id=event_id, original_text=original_text, model=model,
+                               reject_secrets=self._reject_secrets, format_name=format_name)
         payload = {**checkpoint_owner_fields(identity, owner), "state": state}
+        if format_name == WRITE_FORMAT:
+            if not _valid_revision(workspace_revision, allow_zero=True) or workspace_revision == 2**63 - 1:
+                raise _refuse()
+            payload.update(format=WRITE_FORMAT, workspaceRevision=workspace_revision)
+        elif workspace_revision is not None:
+            raise _refuse()
         reply = await shield_and_drain(to_thread(self._request, "save", payload))
-        if reply != {"status": "saved"}:
-            raise ReadBoundaryError("Actionbase did not confirm the native read checkpoint.", status=503,
-                                    preserve_attempt=True)
+        if format_name == WRITE_FORMAT:
+            if (isinstance(reply, dict) and reply.keys() == {"status", "workspaceRevision"}
+                    and reply["status"] == "saved" and _valid_revision(reply["workspaceRevision"], allow_zero=False)
+                    and reply["workspaceRevision"] == workspace_revision + 1):
+                return reply["workspaceRevision"]
+        elif reply == {"status": "saved"}:
+            return None
+        raise ReadBoundaryError("Actionbase did not confirm the native checkpoint.", status=503, preserve_attempt=True)
 
     def read(self, identity, owner, event_id, original_text, model):
         reply = self._request("read", checkpoint_owner_fields(identity, owner))
-        return validate_checkpoint_envelope(reply, event_id=event_id, original_text=original_text, model=model)
+        return validate_checkpoint_envelope(reply, event_id=event_id, original_text=original_text, model=model,
+                                            format_name=self._format_name, reject_secrets=self._reject_secrets)

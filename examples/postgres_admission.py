@@ -41,6 +41,10 @@ def initialize_admission(connection):
             CHECK (octet_length(tool_checkpoint_digest) = 32)
     """)
     connection.execute("""
+        ALTER TABLE agent_demo.turn_attempts ADD COLUMN IF NOT EXISTS tool_checkpoint_revision bigint
+            CHECK (tool_checkpoint_revision > 0)
+    """)
+    connection.execute("""
         CREATE TABLE IF NOT EXISTS agent_demo.turn_tool_checkpoints (
             member_id bigint PRIMARY KEY,
             request_id text NOT NULL,
@@ -118,8 +122,9 @@ class PostgresAdmission:
             DELETE FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s AND request_id {relation} %s
         """, (self.member, request_id))
         connection.execute(f"""
-            UPDATE agent_demo.turn_attempts SET tool_checkpoint_digest = NULL
-            WHERE member_id = %s AND request_id {relation} %s AND tool_checkpoint_digest IS NOT NULL
+            UPDATE agent_demo.turn_attempts SET tool_checkpoint_digest = NULL, tool_checkpoint_revision = NULL
+            WHERE member_id = %s AND request_id {relation} %s
+                AND (tool_checkpoint_digest IS NOT NULL OR tool_checkpoint_revision IS NOT NULL)
         """, (self.member, request_id))
 
     def _retire(self, connection, row, *, retain_read=False):
@@ -148,9 +153,11 @@ class PostgresAdmission:
                     return self._terminal(row)
             active = self._active(connection)
             if active is not None and not active["live"]:
-                retired = self._retire(connection, active, retain_read=active["request_id"] == request_id)
-                if retired["request_id"] == request_id and retired["status"] == "interrupted":
-                    return self._terminal(retired)
+                same_request = active["request_id"] == request_id
+                if not same_request or active["tool_checkpoint_revision"] is None:
+                    retired = self._retire(connection, active, retain_read=same_request)
+                    if same_request and retired["status"] == "interrupted":
+                        return self._terminal(retired)
                 active = None
             if active is not None:
                 if active["request_id"] != request_id:
@@ -182,6 +189,9 @@ class PostgresAdmission:
             if row["status"] not in ACTIVE:
                 return self._terminal(row)
             if not row["live"]:
+                if row["tool_checkpoint_revision"] is not None:
+                    raise AdmissionError(503, "Retry the same request to recover its saved workspace write.",
+                                         delivery_uncertain=True)
                 return self._terminal(self._retire(connection, row, retain_read=True))
             message = "Turn attempt is already running" if row["status"] == "running" else "Another turn attempt is unresolved"
             raise _failure(409, "recover", message)
@@ -244,6 +254,10 @@ class PostgresAdmission:
                     or type(event.get("turnNumber")) is not int or event["turnNumber"] != through_turn + 1
                     or not isinstance(event.get("payload"), dict) or event["payload"].get("requestId") != request_id):
                 raise AdmissionError(409, "Turn event does not match its admission.")
+            saved_revision = row["tool_checkpoint_revision"]
+            if saved_revision is not None and (not row["has_effects"] or row["tool_checkpoint_digest"] is None
+                                               or workspace_revision != saved_revision):
+                raise AdmissionError(409, "The saved workspace write receipt does not match this turn.")
             _, appended = self.repository.append_in_transaction(connection, event, checkpoint)
             receipt = {"status": "completed", "eventId": row["event_id"],
                        "turnNumber": through_turn + 1, "cached": appended["cached"]}
@@ -266,11 +280,12 @@ class PostgresAdmission:
                 if workspace:
                     raise AdmissionError(412, "This turn no longer authorizes the managed workspace edit.") from None
                 raise
-            if row["tool_checkpoint_digest"] is not None or connection.execute(
+            if (row["tool_checkpoint_digest"] is not None or row["tool_checkpoint_revision"] is not None
+                    or connection.execute(
                 "SELECT 1 FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s",
                 (self.member,),
-            ).fetchone() is not None:
-                raise AdmissionError(409, "Checkpointed read turns are read-only.")
+            ).fetchone() is not None):
+                raise AdmissionError(409, "Another managed effect cannot follow a saved tool checkpoint.")
             result = write(connection)
             if not deleting or result["removed"]:
                 connection.execute("""

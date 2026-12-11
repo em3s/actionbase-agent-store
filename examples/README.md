@@ -275,6 +275,29 @@ its request ID. A direct client must retry the original request body and ID. The
 workspace file has since changed.
 [Read recovery contracts](../contracts/README.md#one-recoverable-nanobot-read)
 
+### Recover one in-flight nanobot write
+
+Use the same fixed nanobot and live model setup as
+[Recover one in-flight nanobot read](#recover-one-in-flight-nanobot-read).
+Pass `--recover-nanobot-write` instead. The only tool is `write_file`, which
+replaces `USER.md` or `memory/MEMORY.md` in full.
+
+```sh
+uv run examples/nanobot_web.py --member-id 107 --recover-nanobot-write
+```
+
+```sh
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 107 --recover-nanobot-write
+```
+
+The repository commits the file replacement and private tool result together.
+After an unconfirmed send, retry the unchanged request with the same request
+ID once the prior writer's lease expires. If the write committed, the retry
+resumes with the saved tool result and reports the original workspace revision.
+If another request takes over first, the old turn stays interrupted and the
+committed workspace change remains in place.
+
 ### Resume completed PicoClaw sessions
 
 The default PicoClaw demo restores recent chat as context. The experimental

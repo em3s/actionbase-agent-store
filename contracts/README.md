@@ -493,6 +493,41 @@ uv run --no-env-file contracts/nanobot_inflight_browser.py \
   --backend both --browser-channel chrome
 ```
 
+## One recoverable nanobot write
+
+The separate [`--recover-nanobot-write` mode](../examples/README.md#recover-one-in-flight-nanobot-write)
+allows one authenticated `write_file` call that replaces `USER.md` or
+`memory/MEMORY.md` in full. The current owner and expected workspace
+revision must match. The store commits the replacement and private result
+together and increments the revision once, even for identical content.
+After lease expiry, the same request resumes with the original result
+and revision. Retrying a completed request returns the original receipt.
+Other managed effects keep their existing interruption behavior.
+
+Use the same [Actionbase test services](#external-kafka-worker) and isolated
+`ACTIONBASE_DEMO_POSTGRES_DSN` as for [read recovery](#one-recoverable-nanobot-read).
+The direct contracts check owner fencing, atomic replacement and checkpoint
+storage, and exact replay.
+
+```sh
+python3 -B contracts/turn_tool_write_checkpoint.py \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+uv run --no-env-file contracts/postgres_inflight_store.py
+```
+
+The Chrome fixture kills the demo after it commits the write. It reuses the
+original request in the same tab after the lease expires. It checks one
+workspace revision, one completed turn, the original receipt on duplicate
+delivery, and the same recovered transcript on both backends.
+[Browser contract](nanobot_inflight_write_browser.py)
+
+```sh
+uv run --no-env-file contracts/nanobot_inflight_write_browser.py \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 \
+  --backend both --browser-channel chrome
+```
+
 ## Completed PicoClaw sessions
 
 The [scoped launcher](../examples/README.md#resume-completed-picoclaw-sessions)

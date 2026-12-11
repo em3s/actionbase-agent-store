@@ -56,6 +56,19 @@ internal class AgentWorkspace(
         return updated
     }
 
+    data class PlannedWrite(val guard: StorageGuard, val row: StorageRow, val revision: Long)
+
+    fun planSingleWrite(member: Long, expectedRevision: Long, file: String, value: JsonNode): PlannedWrite {
+        require(file == "USER.md" || file == "MEMORY.md")
+        val text = fileText(value)
+        val key = key(member)
+        val (stored, current) = load(member)
+        if (current.revision != expectedRevision) throw HttpFailure(409, "Workspace revision changed")
+        if (current.revision == Long.MAX_VALUE) throw HttpFailure(409, "Workspace revision limit reached")
+        val updated = WorkspaceSnapshot(current.revision + 1, current.files + (file to text))
+        return PlannedWrite(StorageGuard(key, stored), StorageRow(key, encode(member, updated)), updated.revision)
+    }
+
     private fun load(member: Long, effect: AdmissionEffect? = null): Pair<ByteArray?, WorkspaceSnapshot> {
         val key = key(member)
         val legacyKey = legacyKey(member)

@@ -43,9 +43,10 @@ READ_FORMAT = "nanobot-0.5.0-read-checkpoint-v1"
 
 
 @contextmanager
-def observe_checkpoint(backend):
+def observe_checkpoint(backend, extra_actions=()):
     records = []
     lock = Lock()
+    actions = {"claim", "tool-checkpoint-save", "tool-checkpoint-read", *extra_actions}
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
@@ -61,9 +62,7 @@ def observe_checkpoint(backend):
             with reply:
                 payload = reply.read()
                 action = self.path.rsplit("/", 1)[-1]
-                if self.command == "POST" and reply.status == 200 and action in {
-                    "claim", "tool-checkpoint-save", "tool-checkpoint-read",
-                }:
+                if self.command == "POST" and reply.status == 200 and action in actions:
                     with lock:
                         records.append((action, json.loads(body), json.loads(payload)))
                 try:
@@ -96,6 +95,8 @@ def observe_checkpoint(backend):
 
 
 class InflightBrowser(CrashLeaseContract):
+    recovery_flag = "--recover-nanobot-read"
+
     def __init__(self, args, logs, backend):
         super().__init__(args, logs)
         self.backend = backend
@@ -111,7 +112,7 @@ class InflightBrowser(CrashLeaseContract):
         packages = [] if self.actionbase else ["--with", "psycopg[binary]==3.3.10"]
         command = ["uv", "run", "--no-env-file", *packages, "examples/nanobot_web.py",
                    "--backend", self.backend, "--base-url", upstream,
-                   "--port", str(self.demo_port), "--recover-nanobot-read", "--native-runtime", "nanobot",
+                   "--port", str(self.demo_port), self.recovery_flag, "--native-runtime", "nanobot",
                    "--tenant", f"main={self.member}", "--tenant", f"peer={self.peer}"]
         with (self.logs / f"demo-{phase}.log").open("wb") as log:
             process = subprocess.Popen(command, cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True)
