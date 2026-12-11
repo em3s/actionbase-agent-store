@@ -37,13 +37,14 @@ class ActionbaseRepository:
 
     backend = "actionbase"
 
-    def __init__(self, base_url, member_id, *, checkpoints=None, admission=None):
+    def __init__(self, base_url, member_id, *, checkpoints=None, admission=None, mixed_checkpoints=None):
         base = base_url.rstrip("/")
         api = f"{base}/agent-store/v1"
         self._base = base
         self.member_id = member_id
         self.checkpoints = checkpoints
         self.admission = admission
+        self.mixed_checkpoints = mixed_checkpoints
         self._conversation_path = f"/agent-store/v1/conversations/{member_id}"
         self._workspace_url = f"{api}/workspaces/{member_id}"
         self._memory_url = f"{api}/memories/{member_id}"

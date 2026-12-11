@@ -291,6 +291,25 @@ assigned runtime when reopening a session. This setup supports recovery of
 completed turns with the same runtime for each member. Switching runtimes
 within one member's history and resuming work in flight are outside this mode.
 
+### Switch native runtimes within one conversation
+
+Use a fresh Actionbase member and the pinned PicoClaw launcher built above.
+Set `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
+`ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` to the matching private values on
+the demo and Agent Store hosts before starting them.
+
+```sh
+uv run examples/nanobot_web.py --member-id 303 --mixed-native \
+  --runtime "picoclaw=$runner_dir/picoclaw-native"
+```
+
+Alternate between nanobot and PicoClaw in the runtime selector. Each resumes
+its own native state and receives completed user and assistant messages from
+turns handled by the other runtime. Native state and tool history stay with
+their originating runtime. Reopen the same member with `--mixed-native` after
+a restart. The mode supports those two runtimes on Actionbase and cannot be
+combined with `--native-runtime` or `--tenant-native-runtime`.
+
 ### Check local state isolation on macOS
 
 `examples/strict_workspace.py` starts a process under a macOS Seatbelt
