@@ -129,10 +129,63 @@ Open `/tenants/alpha/` and `/tenants/beta/` at the printed local address. Each
 route uses its own conversation, workspace, cursor, and trace. Keep route
 names and member IDs the same when restarting the demo.
 
-Run one demo writer per member. Member IDs scope the local demo's data.
-Use the routes in a trusted local environment. A route name selects a
-member for the demo. Hosted services need to authenticate the user and
-enforce which member they can read and write.
+Run one demo writer per member. The default demo trusts its local callers.
+A route name selects a member, and member IDs scope the demo's data.
+
+### Require a login per member
+
+Pass `--tenant-auth-file` with an explicit `--member-id` or with one or more
+`--tenant` options to enable HTTP Basic authentication. The file is a JSON
+object keyed by decimal member ID. Give each configured member a distinct
+`username` and a distinct generated URL-safe `password` of 43–128 characters.
+Usernames are 1–64 ASCII characters, start with a letter or number, and can
+also contain dots, underscores, and hyphens. Include exactly the member IDs
+served by the process. Use a regular file owned by the demo user with
+permissions `0600` or stricter.
+
+The following commands create a private file with fresh credentials for two
+members and start the shared demo.
+
+```sh
+auth_file="$(mktemp)"
+python3 - "$auth_file" <<'PYTHON'
+import json
+import secrets
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as file:
+    json.dump({
+        "101": {"username": "alpha", "password": secrets.token_urlsafe(32)},
+        "202": {"username": "beta", "password": secrets.token_urlsafe(32)},
+    }, file)
+PYTHON
+uv run examples/nanobot_web.py --tenant alpha=101 --tenant beta=202 --tenant-auth-file "$auth_file"
+```
+
+Open a member's URL and enter the credentials from the private file at the
+browser prompt. The member check covers the page and assets, along with
+direct requests to `api/state`, `api/turns`, `api/workspace`, `api/explorer`,
+and `api/trace` under the same route. Missing or invalid credentials return
+`401`. Valid credentials for another member return `403`. For standalone
+use, keep only that member's entry and start with `--member-id` and
+`--tenant-auth-file`.
+
+For hosted use, terminate HTTPS at a reverse proxy, preserve the
+`Authorization` header, and keep Agent Store off public ingress. The demo
+checks for the loopback `Host` and, when present, a matching `Origin`. Validate
+same-origin requests at the proxy before forwarding them with the demo's
+loopback `Host` and rewriting any present `Origin` to the matching loopback
+origin. The demo login enforces member scope on demo routes.
+
+The browser contract compares authenticated standalone and shared layouts.
+It checks that requests without the right credentials cannot read or change
+member data and that authorized browser behavior matches across layouts.
+Use the same prerequisites as the
+[optional browser contract](../contracts/README.md#optional-browser-contract).
+
+```sh
+uv run --no-env-file contracts/hosted_tenant_browser.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
 
 ### Check local state isolation on macOS
 

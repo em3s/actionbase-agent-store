@@ -41,6 +41,7 @@ from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
+from tenant_auth import BASIC_CHALLENGE, TenantAccess
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
@@ -676,7 +677,7 @@ class Conversation:
         return result
 
 
-def create_handler(conversation=None, *, tenants=None):
+def create_handler(conversation=None, *, tenants=None, tenant_access=None):
     tenants = tenants or {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -686,6 +687,8 @@ def create_handler(conversation=None, *, tenants=None):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if tenant_access is not None and status == HTTPStatus.UNAUTHORIZED:
+                self.send_header("WWW-Authenticate", BASIC_CHALLENGE)
             self.end_headers()
             self.wfile.write(data)
 
@@ -714,13 +717,22 @@ def create_handler(conversation=None, *, tenants=None):
             except (KeyError, RuntimeError, ValueError):
                 self.json_reply(HTTPStatus.BAD_GATEWAY, {"error": "Could not complete the demo turn."})
 
+        def authorized_route(self, scoped, path):
+            if tenant_access is not None:
+                member = tenant_access.authenticated_member(self.headers.get_all("Authorization", []))
+                if member is None:
+                    raise RequestError(HTTPStatus.UNAUTHORIZED, "Tenant credentials are required.")
+                if member != scoped.member_id:
+                    raise RequestError(HTTPStatus.FORBIDDEN, "These credentials do not have access to this tenant.")
+            return scoped, path
+
         def route(self):
             if self.path.startswith("/tenants/"):
                 path, query_separator, query = self.path.partition("?")
                 name, separator, resource = path.removeprefix("/tenants/").partition("/")
                 tenant = tenants.get(name)
                 if tenant is not None and separator:
-                    return tenant, f"/{resource}{query_separator}{query}"
+                    return self.authorized_route(tenant, f"/{resource}{query_separator}{query}")
                 if tenant is not None and self.command == "GET" and not query_separator:
                     self.send_response(HTTPStatus.PERMANENT_REDIRECT)
                     self.send_header("Location", f"/tenants/{name}/")
@@ -729,7 +741,7 @@ def create_handler(conversation=None, *, tenants=None):
                     self.end_headers()
                     return None, None
             elif conversation is not None:
-                return conversation, self.path
+                return self.authorized_route(conversation, self.path)
             raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
 
         def do_GET(self):
@@ -894,6 +906,8 @@ def main():
     routing.add_argument("--member-id", type=int, help="Reopen this member at the default URL.")
     routing.add_argument("--tenant", action="append", default=[], metavar="NAME=MEMBER_ID",
                          help="Enable /tenants/NAME/. Repeat to serve several members on one port.")
+    parser.add_argument("--tenant-auth-file", type=Path, metavar="FILE",
+                        help="Require Basic credentials from a private JSON file for the configured members.")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Enable an external runtime. Repeat for each executable.")
     args = parser.parse_args()
@@ -910,6 +924,15 @@ def main():
         parser.error(str(error))
     runtimes = configure_runtimes(parser, args.runtime)
     tenant_ids = configure_tenants(parser, args.tenant)
+    tenant_access = None
+    if args.tenant_auth_file is not None:
+        if not tenant_ids and args.member_id is None:
+            parser.error("--tenant-auth-file requires --member-id or --tenant")
+        try:
+            members = tenant_ids.values() if tenant_ids else [args.member_id]
+            tenant_access = TenantAccess.from_file(args.tenant_auth_file, members)
+        except ValueError as error:
+            parser.error(str(error))
 
     def scoped_conversation(member):
         checkpoints = NanobotCheckpointTransport.from_environment(args.base_url, member)
@@ -923,7 +946,8 @@ def main():
             conversation = scoped_conversation(member)
     except ValueError as error:
         parser.error(str(error))
-    with ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(conversation, tenants=tenants)) as server:
+    handler = create_handler(conversation, tenants=tenants, tenant_access=tenant_access)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         url = f"http://127.0.0.1:{server.server_port}"
         if conversation is not None:
             print(f"Open {url} (member {conversation.member_id})", flush=True)
