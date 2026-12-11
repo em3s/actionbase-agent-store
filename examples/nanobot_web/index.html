@@ -97,18 +97,14 @@
             <div id="agent-activity"></div>
           </div>
           <section id="workspace-view" role="tabpanel" aria-labelledby="workspace-tab" hidden>
-            <div class="workspace-toolbar">
-              <label for="workspace-file">File</label>
-              <select id="workspace-file">
-                <option>AGENTS.md</option>
-                <option>IDENTITY.md</option>
-                <option>MEMORY.md</option>
-                <option>SOUL.md</option>
-                <option>USER.md</option>
-              </select>
-              <span id="workspace-source">Actionbase</span>
+            <div id="workspace-source">Actionbase</div>
+            <div class="workspace-documents">
+              <label>AGENTS.md<textarea data-workspace-file="AGENTS.md" spellcheck="false" disabled></textarea></label>
+              <label>IDENTITY.md<textarea data-workspace-file="IDENTITY.md" spellcheck="false" disabled></textarea></label>
+              <label>MEMORY.md<textarea data-workspace-file="MEMORY.md" spellcheck="false" disabled></textarea></label>
+              <label>SOUL.md<textarea data-workspace-file="SOUL.md" spellcheck="false" disabled></textarea></label>
+              <label>USER.md<textarea data-workspace-file="USER.md" spellcheck="false" disabled></textarea></label>
             </div>
-            <textarea id="workspace-editor" aria-label="Workspace file content" aria-describedby="workspace-status" spellcheck="false" disabled></textarea>
             <div class="workspace-footer">
               <p id="workspace-status" role="status">Open the Workspace tab to load files.</p>
               <button id="workspace-save" type="button" disabled>Save</button>

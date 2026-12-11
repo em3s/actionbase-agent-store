@@ -38,8 +38,7 @@ const agentView = document.querySelector("#agent-view");
 const agentActivity = document.querySelector("#agent-activity");
 const agentEmpty = document.querySelector("#agent-empty");
 const workspaceView = document.querySelector("#workspace-view");
-const workspaceFile = document.querySelector("#workspace-file");
-const workspaceEditor = document.querySelector("#workspace-editor");
+const workspaceEditors = [...workspaceView.querySelectorAll("[data-workspace-file]")];
 const workspaceSource = document.querySelector("#workspace-source");
 const workspaceStatus = document.querySelector("#workspace-status");
 const workspaceSave = document.querySelector("#workspace-save");
@@ -100,15 +99,16 @@ async function call(path, options) {
 }
 
 function updateWorkspaceControls() {
-  workspaceEditor.disabled = workspaceSaving || workspaceRevision === null;
+  for (const editor of workspaceEditors) editor.disabled = workspaceSaving || workspaceRevision === null;
   workspaceSave.disabled = workspaceSaving || workspaceRevision === null || !workspaceDraft.size;
 }
 
-function showWorkspaceFile() {
-  const name = workspaceFile.value;
-  const text = workspaceDraft.get(name) ?? workspaceSavedFiles[name] ?? "";
-  if (workspaceEditor.value !== text) workspaceEditor.value = text;
-  workspaceEditor.setAttribute("aria-label", `${name} content`);
+function showWorkspaceFiles() {
+  for (const editor of workspaceEditors) {
+    const name = editor.dataset.workspaceFile;
+    const text = workspaceDraft.get(name) ?? workspaceSavedFiles[name] ?? "";
+    if (editor.value !== text) editor.value = text;
+  }
 }
 
 function workspaceIsVisible() {
@@ -130,7 +130,7 @@ function applyWorkspaceSnapshot({revision, files}) {
   workspaceRevision = revision;
   workspaceSavedFiles = files;
   workspaceSource.textContent = `Actionbase · Revision ${revision}`;
-  showWorkspaceFile();
+  showWorkspaceFiles();
   return true;
 }
 
@@ -187,7 +187,7 @@ async function saveWorkspace() {
         });
         workspaceDraft.clear();
         applyWorkspaceSnapshot(result);
-        showWorkspaceFile();
+        showWorkspaceFiles();
         workspaceStatus.textContent = "Workspace saved.";
         return;
       } catch (error) {
@@ -205,14 +205,15 @@ async function saveWorkspace() {
   }
 }
 
-workspaceFile.addEventListener("change", showWorkspaceFile);
-workspaceEditor.addEventListener("input", () => {
-  const name = workspaceFile.value;
-  if (workspaceEditor.value === (workspaceSavedFiles[name] ?? "")) workspaceDraft.delete(name);
-  else workspaceDraft.set(name, workspaceEditor.value);
-  workspaceStatus.textContent = workspaceDraft.size ? "Unsaved edits." : "Workspace up to date.";
-  updateWorkspaceControls();
-});
+for (const editor of workspaceEditors) {
+  editor.addEventListener("input", () => {
+    const name = editor.dataset.workspaceFile;
+    if (editor.value === (workspaceSavedFiles[name] ?? "")) workspaceDraft.delete(name);
+    else workspaceDraft.set(name, editor.value);
+    workspaceStatus.textContent = workspaceDraft.size ? "Unsaved edits." : "Workspace up to date.";
+    updateWorkspaceControls();
+  });
+}
 workspaceSave.addEventListener("click", saveWorkspace);
 document.addEventListener("visibilitychange", () => {
   if (workspaceIsVisible()) refreshWorkspace();
@@ -406,13 +407,13 @@ form.addEventListener("submit", async (event) => {
     accepted = true;
     throughTurn = result.throughTurn;
     setDelivery("accepted", "Sent · Waiting for history");
-    if (Number.isSafeInteger(result.workspaceRevision)) refreshWorkspace();
+    if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
     await refresh();
     if (!pendingTurn && Number.isSafeInteger(result.workspaceRevision)) {
       setStatus(`Workspace saved to Actionbase · Revision ${result.workspaceRevision}`);
     }
   } catch (error) {
-    refreshWorkspace();
+    if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
     if (!accepted) {
       setDelivery("failed", "Send failed");
       message.value = pendingTurn.draft;
