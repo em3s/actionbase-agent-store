@@ -413,7 +413,9 @@ the workspace API, and the v3 edge. The fixture checks that a write to
 `AGENTS.md` is rejected and that the saved memory survives restart.
 In both topologies, each member also saves and recalls a Hermes memory,
 writes and reads a PicoClaw workspace document, and stores and recalls
-a keyed ZeroClaw memory. The fixture checks the saved v3 values and
-cold recovery. The same inputs and configuration are used in both topologies.
+a keyed ZeroClaw memory. The OpenClaw checks cover managed writes and
+edits, followed by bounded `memory_get` reads after restart. The fixture
+checks the saved v3 values and cold recovery using the same inputs and
+configuration in both topologies.
 Live model providers can return different wording or take different amounts
 of time.

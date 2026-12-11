@@ -39,6 +39,7 @@ INVALID_TOOL = "Boundary probe with an invalid statistics argument"
 NANOBOT_FILE_TOOLS = {"read_file", "apply_patch", "write_file"}
 PICOCLAW_FILE_TOOLS = {"read_file", "write_file", "append_file", "edit_file"}
 ZEROCLAW_MEMORY_TOOLS = {"memory_store", "memory_recall", "memory_forget"}
+OPENCLAW_MEMORY_TOOLS = {"memory_get", "write", "edit"}
 NATIVE_STATS = {
     "nanobot": "conversation_stats",
     "openclaw": "demo__conversation_stats",
@@ -232,6 +233,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             offered.update(PICOCLAW_FILE_TOOLS)
         if runtime == "zeroclaw":
             offered.update(ZEROCLAW_MEMORY_TOOLS)
+        if runtime == "openclaw":
+            offered.update(OPENCLAW_MEMORY_TOOLS)
         if must_advertise:
             expect(set(names), offered, "runtime advertises its exact supported capabilities")
         expect(len(set(names)), len(names), "model tool names are unique")
@@ -398,6 +401,7 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         hermes_entries = dict(hermes_writes.values())
         pre_hermes = {}
         pre_pico = {}
+        pre_openclaw = {}
         keyed_store = MemoryContract(self.base_url)
         zero_key = "fixture_report_preference"
         memory_cases = {
@@ -409,11 +413,28 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             "Store the preferred list layout under a separate key.": ("zeroclaw", "memory_store", "beta"),
             "Look up the key for my reports.": ("zeroclaw", "memory_recall", "alpha"),
             "Look up the key for my lists.": ("zeroclaw", "memory_recall", "beta"),
+            "Update the saved OpenClaw user preference for reports.": ("openclaw", "write", "alpha"),
+            "Update the saved OpenClaw user preference for lists.": ("openclaw", "write", "beta"),
+            "Make a targeted edit to the report memory document.": ("openclaw", "edit", "alpha"),
+            "Make a targeted edit to the list memory document.": ("openclaw", "edit", "beta"),
         }
+        openclaw_reads = {
+            "Read my saved OpenClaw report preference.": ("alpha", "USER.md"),
+            "Read my saved OpenClaw list preference.": ("beta", "USER.md"),
+            "Read the exact edited OpenClaw report memory line.": ("alpha", "MEMORY.md"),
+            "Read the exact edited OpenClaw list memory line.": ("beta", "MEMORY.md"),
+        }
+        memory_cases.update({prompt: ("openclaw", "memory_get", tenant) for prompt, (tenant, _) in openclaw_reads.items()})
         keyed_before = {}
 
         def note(runtime, tenant):
             return f"{tenant}-{runtime}-note-{nonce}"
+
+        def openclaw_documents(tenant):
+            original = pre_openclaw[tenant]
+            pico_note = note("picoclaw", tenant)
+            return original | {"USER.md": original["USER.md"] + f"\n선호: {note('openclaw', tenant)}",
+                               "MEMORY.md": original["MEMORY.md"].replace(pico_note, f"{pico_note}\n메모: {note('openclaw', tenant)}", 1)}
 
         def fixture_tool(name, arguments, identity):
             return {"index": 0, "finish_reason": "tool_calls", "message": {
@@ -447,6 +468,18 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                        "the runtime receives no opposite member memory marker")
                 if result is None:
                     self.check_tool_capability(request, runtime, must_advertise=True)
+                    if runtime == "openclaw":
+                        files = openclaw_documents(tenant)
+                        old_note = note("picoclaw", tenant)
+                        if name == "memory_get":
+                            path = openclaw_reads[user][1]
+                            arguments = {"path": path, "from": len(files[path].splitlines()), "lines": 1}
+                        elif name == "write":
+                            arguments = {"path": "USER.md", "content": files["USER.md"]}
+                        else:
+                            arguments = {"path": "MEMORY.md", "edits": [{"oldText": old_note,
+                                                                          "newText": f"{old_note}\n메모: {own_note}"}]}
+                        return fixture_tool(name, arguments, "parityNativeMemory")
                     arguments = {
                         "append_file": {"path": "memory/MEMORY.md", "content": f"\n{own_note}"},
                         "read_file": {"path": "memory/MEMORY.md"},
@@ -462,8 +495,23 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     if name == "append_file":
                         expect(stock["text"], "Appended to memory/MEMORY.md", "PicoClaw returns a stock append receipt")
                     else:
-                        expected_text = pre_pico[tenant]["MEMORY.md"] + f"\n{own_note}"
+                        expected_text = openclaw_documents(tenant)["MEMORY.md"]
                         expect(stock["text"].partition("\n\n")[2], expected_text, "PicoClaw read returns exact persisted bytes")
+                elif runtime == "openclaw":
+                    stock = json.loads(result["content"])
+                    expect(stock["success"], True, "OpenClaw resident operation succeeds")
+                    files = openclaw_documents(tenant)
+                    if name == "write":
+                        expect(stock["text"], f"Successfully wrote {len(files['USER.md'].encode())} bytes to USER.md",
+                               "OpenClaw returns the native UTF-8 write receipt")
+                    elif name == "edit":
+                        expect(stock["text"], "Successfully replaced 1 block(s) in MEMORY.md.",
+                               "OpenClaw returns the native exact edit receipt")
+                    else:
+                        path = openclaw_reads[user][1]
+                        lines = files[path].splitlines()
+                        expect(stock, {"success": True, "status": "ok", "path": path, "from": len(lines),
+                                       "lines": 1, "text": lines[-1]}, "OpenClaw returns the exact persisted resident excerpt")
                 elif name == "memory_store":
                     expect(result["content"], f"Stored memory: {zero_key}", "ZeroClaw returns its native store acknowledgment")
                 else:
@@ -560,7 +608,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             snapshot = client.trace(receipt["throughTurn"])
             outcomes = [event["detail"] for item in snapshot["turns"] for event in item["events"]
                         if event["action"] == "tool.result" and event["detail"].get("name") == name]
-            alias = f"mcp_demo_{name}" if runtime == "picoclaw" else f"agent_store__{name}"
+            prefix = {"picoclaw": "mcp_demo_", "zeroclaw": "agent_store__", "openclaw": "demo__"}[runtime]
+            alias = prefix + name
             expect([(event["nativeName"], event["status"]) for event in outcomes], [(alias, "success")],
                    "the selected runtime executes its scoped native memory operation")
             return receipt
@@ -760,8 +809,19 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                                     expect("workspaceRevision" in receipt, False, "ZeroClaw stores a separate keyed row")
                                     keyed_before[tenant] = keyed_graph(client, tenant)
                                 workspace_graph(client, 5, files)
-                            revision = 5
-                            for page, client, turns in ((alpha, primary, 6), (beta, peer, 5)):
+                            pre_openclaw = {"alpha": primary_files.copy(), "beta": peer_files.copy()}
+                            for prompt, (runtime, name, tenant) in memory_cases.items():
+                                if runtime != "openclaw" or name == "memory_get":
+                                    continue
+                                page, client, files = (alpha, primary, primary_files) if tenant == "alpha" else (beta, peer, peer_files)
+                                expected_revision, path = (6, "USER.md") if name == "write" else (7, "MEMORY.md")
+                                receipt = memory_turn(page, client, worker, prompt)
+                                expect(receipt["workspaceRevision"], expected_revision, "OpenClaw confirms durable workspace write")
+                                browser_expect(page.locator("#status")).to_have_text(f"Workspace saved to Actionbase · Revision {expected_revision}")
+                                files[path] = openclaw_documents(tenant)[path]
+                                workspace_graph(client, expected_revision, files)
+                            revision = 7
+                            for page, client, turns in ((alpha, primary, 8), (beta, peer, 7)):
                                 page.reload(wait_until="domcontentloaded")
                                 browser_expect(page.locator("#member")).to_have_text(f"Member {client.member}")
                                 browser_expect(page.locator("#status")).to_have_text(f"{turns} turns from Agent Store.")
@@ -791,7 +851,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                         turn(alpha, primary, worker, primary_recall)
                         if native_memory:
                             for page, client, prompt in ((alpha, primary, read_alpha), (beta, peer, read_beta)):
-                                expected_user = saved_users[read_targets[prompt]]
+                                tenant = "alpha" if client is primary else "beta"
+                                expected_user = openclaw_documents(tenant)["USER.md"]
                                 row = graph_workspace(client)
                                 expect((row["revision"], row["user"]), (revision, expected_user),
                                        "v3 shows the same user file after the cache and processes restart")
@@ -805,7 +866,7 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                                 browser_expect(page.locator(".message-body").last).to_have_text("I recalled my work note from native memory.")
                                 workspace_graph(client, revision, files)
                             for prompt, (_, name, tenant) in memory_cases.items():
-                                if name not in {"read_file", "memory_recall"}:
+                                if name not in {"read_file", "memory_recall", "memory_get"}:
                                     continue
                                 page, client, files = (alpha, primary, primary_files) if tenant == "alpha" else (beta, peer, peer_files)
                                 receipt = memory_turn(page, client, worker, prompt)
@@ -839,6 +900,10 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     own = pre_hermes["beta"]
                 elif native_memory and user in memory_cases and memory_cases[user][1] == "append_file":
                     own = pre_pico["beta"]
+                elif native_memory and user in memory_cases and memory_cases[user][1] in {"memory_store", "write", "edit"}:
+                    own = pre_openclaw["beta"]
+                    if memory_cases[user][1] == "edit":
+                        own = {**own, "USER.md": peer_files["USER.md"]}
                 self.check_request(request, own, self.primary_files | {"saved": primary_files["MEMORY.md"],
                                                                        "native": primary_files["USER.md"], "hermes": hermes_entries["alpha"]})
                 expect(retry_prompt in wire, False, "peer model receives no primary history")
@@ -850,6 +915,10 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     own = pre_hermes["alpha"]
                 elif native_memory and user in memory_cases and memory_cases[user][1] == "append_file":
                     own = pre_pico["alpha"]
+                elif native_memory and user in memory_cases and memory_cases[user][1] in {"memory_store", "write", "edit"}:
+                    own = pre_openclaw["alpha"]
+                    if memory_cases[user][1] == "edit":
+                        own = {**own, "USER.md": primary_files["USER.md"]}
                 self.check_request(request, own, self.peer_files | {"saved": peer_files["MEMORY.md"],
                                                                     "native": peer_files["USER.md"], "hermes": hermes_entries["beta"]})
                 expect(peer_marker in wire, False, "primary model receives no peer history")

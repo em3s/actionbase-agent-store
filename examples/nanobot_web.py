@@ -40,7 +40,7 @@ from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool
 from nanobot_session import memory_sessions
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
-from claw_adapters import hermes, picoclaw, zeroclaw
+from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
 from claw_adapters.picoclaw_memory import ResidentMemory
 from claw_adapters.provider import LiveProvider, ModelError
@@ -84,7 +84,7 @@ RUNTIME_TOOL_CAPABILITIES = {
     "hermes": ("conversation_stats", ("demo", "live")),
     "nanoclaw": ("mcp__demo__conversation_stats", ("demo", "live")),
 }
-WORKSPACE_RUNTIME_ADAPTERS = {"hermes": hermes, "picoclaw": picoclaw}
+WORKSPACE_RUNTIME_ADAPTERS = {"hermes": hermes, "openclaw": openclaw, "picoclaw": picoclaw}
 FILE_TOOL_POLICY = (
     "The managed workspace is stored in Actionbase. Read AGENTS.md, SOUL.md, IDENTITY.md, USER.md, and "
     "memory/MEMORY.md with read_file. When the user asks you to remember personal information, use the native "
@@ -486,6 +486,9 @@ class Conversation:
                 tools += FILE_TOOL_INVENTORY
             elif name == "hermes":
                 tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
+            elif name == "openclaw":
+                tools.extend({**spec, "nativeName": openclaw_memory.NATIVE_NAMES[spec["name"]], "providers": ["live"]}
+                             for spec in openclaw_memory.SPECS)
             elif name == "picoclaw":
                 tools.extend({**spec, "nativeName": ResidentMemory.native_names[spec["name"]], "providers": ["live"]}
                              for spec in ResidentMemory.specs)

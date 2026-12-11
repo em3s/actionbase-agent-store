@@ -10,17 +10,18 @@ from time import monotonic
 from uuid import UUID
 
 from .demo_tool import demo_tool_server
+from .openclaw_memory import NATIVE_NAMES, TOOLS, ResidentMemory
 from .stub_model import openai_stub
 
 
-def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None, memory=None) -> tuple[str, dict]:
     """Record the lifecycle of the real runtime invocation."""
     started = monotonic()
     if trace is not None:
         trace("Runtime", "Adapter started", {"runtime": "OpenClaw"})
     try:
         event_id, payload, observed = _run_turn(
-            message, turns, executable, provider=provider, trace=trace, workspace=workspace,
+            message, turns, executable, provider=provider, trace=trace, workspace=workspace, memory=memory,
         )
     except Exception:
         if trace is not None:
@@ -36,7 +37,33 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
     return event_id, payload
 
 
-def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None) -> tuple[str, dict, dict]:
+def run_workspace_turn(message, turns, executable, *, provider=None, trace=None, workspace,
+                       read_workspace, replace_workspace):
+    if provider is None:
+        event_id, payload = run_turn(message, turns, executable, trace=trace, workspace=workspace)
+        return event_id, payload, None
+    initial = {"revision": workspace.revision, "files": dict(workspace.files)}
+    memory = ResidentMemory(workspace.files, executable, trace)
+    event_id, payload = run_turn(
+        message, turns, executable, provider=provider, trace=trace, workspace=workspace, memory=memory,
+    )
+    if not memory.changed:
+        return event_id, payload, None
+    if any(provider.api_key in memory.documents[path] for path in memory.changed):
+        raise RuntimeError("OpenClaw could not save the resident document.")
+    if read_workspace() != initial:
+        raise RuntimeError("The Actionbase workspace changed during the OpenClaw turn.")
+    updated = replace_workspace({"revision": workspace.revision, "files": memory.documents})
+    revision = workspace.revision + 1
+    if updated != {"revision": revision, "files": memory.documents}:
+        raise RuntimeError("Actionbase did not confirm the OpenClaw workspace update.")
+    receipt = {"revision": revision, "files": sorted(memory.changed)}
+    if trace is not None:
+        trace("Runtime", "Commit Actionbase workspace", receipt)
+    return event_id, payload, receipt
+
+
+def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None, memory=None) -> tuple[str, dict, dict]:
     """Return the runtime turn ID and message pair to persist in Agent Store."""
     command = shutil.which(executable)
     if command is None:
@@ -53,7 +80,7 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
         transcript = "\n".join(history)
         prompt = f"Prior conversation:\n{transcript}\n\n{prompt}"
 
-    with TemporaryDirectory(prefix="agent-store-openclaw-") as directory:
+    with TemporaryDirectory(prefix="agent-store-openclaw-", dir=workspace.root if workspace else None) as directory:
         root = Path(directory)
         scratch = root / "workspace"
         scratch.mkdir()
@@ -71,9 +98,16 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
             "OPENCLAW_HOME": str(home),
             "OPENCLAW_STATE_DIR": str(root / "state"),
         }
+        managed_names = ()
+        workspace_tools = {}
+        if memory is not None:
+            memory.environment = env
+            managed_names = NATIVE_NAMES
+            workspace_tools = {"workspace_tools": TOOLS, "workspace_dispatch": memory.dispatch}
         with (
-            openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True) as base_url,
-            demo_tool_server(turns, trace, native_name="demo__conversation_stats") as tool_url,
+            openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
+                        tool_bridge=memory) as base_url,
+            demo_tool_server(turns, trace, native_name="demo__conversation_stats", **workspace_tools) as tool_url,
         ):
             config = root / "openclaw.json"
             config.write_text(json.dumps({
@@ -82,9 +116,10 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
                     "contextInjection": "never",
                 }},
                 "plugins": {"enabled": False},
-                "tools": {"allow": ["demo__conversation_stats"], "toolSearch": False},
+                "tools": {"allow": ["demo__conversation_stats", *(NATIVE_NAMES[name] for name in managed_names)],
+                          "toolSearch": False},
                 "mcp": {"servers": {"demo": {"transport": "streamable-http", "url": tool_url, "enabled": True,
-                                               "toolFilter": {"include": ["conversation_stats"]}}}},
+                                               "toolFilter": {"include": ["conversation_stats", *managed_names]}}}},
                 "models": {"providers": {"local": {
                     "baseUrl": base_url,
                     "api": "openai-completions",
