@@ -34,7 +34,7 @@ internal class AgentMemory(
 ) {
     private val prefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_MEMORY_TABLE), catalog.tenant)
 
-    fun store(member: String, params: Map<String, String>, body: JsonNode): MemoryEntry {
+    fun store(member: String, params: Map<String, String>, body: JsonNode, effect: AdmissionEffect? = null): MemoryEntry {
         require(params.keys == setOf("runtime")) { "Store requires a runtime" }
         val scope = scope(member, params)
         require(body.isObject && body.has("key") && body.has("content") &&
@@ -69,9 +69,10 @@ internal class AgentMemory(
                 .put("created_at", entry.createdAt)
                 .put("updated_at", entry.updatedAt)
             val edge = mutableEdgeState(version + 1, scope.source, target, properties)
-            if (storage.compareAndWrite(rowKey, before, listOf(StorageRow(rowKey, json.writeValueAsBytes(edge))))) {
-                return entry
-            }
+            val rows = listOf(StorageRow(rowKey, json.writeValueAsBytes(edge)))
+            val written = effect?.compareAndWrite(storage, StorageGuard(rowKey, before), rows)
+                ?: storage.compareAndWrite(rowKey, before, rows)
+            if (written) return entry
         }
         throw HttpFailure(503, "Memory changed concurrently, retry the request")
     }
@@ -103,14 +104,19 @@ internal class AgentMemory(
         return mapOf("memories" to matches)
     }
 
-    fun forget(member: String, params: Map<String, String>): Map<String, Boolean> {
+    fun forget(member: String, params: Map<String, String>, effect: AdmissionEffect? = null): Map<String, Boolean> {
         require(params.keys == setOf("runtime", "key")) { "Forget requires a runtime and key" }
         val scope = scope(member, params)
         val key = memoryKey(params.getValue("key"))
         val rowKey = scope.rowKey(json.nodeFactory.textNode(scope.target(key)))
         repeat(MAX_CAS_ATTEMPTS) {
-            val stored = storage.get(rowKey) ?: return mapOf("removed" to false)
-            if (storage.compareAndWrite(rowKey, stored, emptyList(), listOf(rowKey))) return mapOf("removed" to true)
+            val stored = storage.get(rowKey)
+            if (stored == null && effect == null) return mapOf("removed" to false)
+            val delete = if (stored == null) emptyList() else listOf(rowKey)
+            val written = effect?.compareAndWrite(
+                storage, StorageGuard(rowKey, stored), emptyList(), delete, markEffect = stored != null,
+            ) ?: storage.compareAndWrite(rowKey, stored, emptyList(), delete)
+            if (written) return mapOf("removed" to (stored != null))
         }
         throw HttpFailure(503, "Memory changed concurrently, retry the request")
     }

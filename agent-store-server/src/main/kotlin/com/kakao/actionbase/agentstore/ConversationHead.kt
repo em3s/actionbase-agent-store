@@ -1,5 +1,6 @@
 package com.kakao.actionbase.agentstore
 
+import com.fasterxml.jackson.databind.JsonNode
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
 import org.apache.kafka.common.TopicPartition
@@ -14,6 +15,9 @@ internal class ConversationHead(
 
     fun awaiting(memberId: Long, turn: Long, eventId: String): Boolean =
         queue?.pending(memberId, turn, eventId) == turn
+
+    fun awaitingExact(memberId: Long, turn: Long, eventId: String, expected: JsonNode): Boolean =
+        queue?.pending(memberId, turn, eventId, expected) == turn
 
     fun read(member: String): Map<String, Long> {
         val memberId = positiveMemberId(member)
@@ -36,7 +40,7 @@ internal class KafkaConversationHead(bootstrapServers: String, private val topic
         ConsumerConfig.MAX_POLL_RECORDS_CONFIG to 64,
     )
 
-    fun pending(memberId: Long, turn: Long? = null, eventId: String? = null): Long {
+    fun pending(memberId: Long, turn: Long? = null, eventId: String? = null, expected: JsonNode? = null): Long {
         val started = System.nanoTime()
         fun remaining(): Duration {
             val nanos = RECOVERY_TIME.toNanos() - (System.nanoTime() - started)
@@ -82,7 +86,7 @@ internal class KafkaConversationHead(bootstrapServers: String, private val topic
                         val value = checkNotNull(record.value()) { "Kafka recovery requires event data" }
                         readBytes += value.size.toLong() + maxOf(0, record.serializedKeySize())
                         check(readBytes <= MAX_RECOVERY_BYTES) { "Kafka recovery bytes exceed bound" }
-                        head = maxOf(head, pendingConversationTurn(value, memberId, turn, eventId))
+                        head = maxOf(head, pendingConversationTurn(value, memberId, turn, eventId, expected))
                         next++
                         remaining()
                     }

@@ -5,7 +5,26 @@ import java.util.TreeMap
 
 data class StorageRow(val key: ByteArray, val value: ByteArray)
 
+data class StorageGuard(val key: ByteArray, val expected: ByteArray?)
+
 data class ImmutableWrite(val marker: StorageRow, val row: StorageRow)
+
+internal data class AdmissionEffect(val guard: StorageGuard, val row: StorageRow) {
+    fun compareAndWrite(
+        storage: AgentStoreStorage,
+        target: StorageGuard,
+        rows: List<StorageRow>,
+        delete: List<ByteArray> = emptyList(),
+        markEffect: Boolean = true,
+    ): Boolean {
+        val updated = storage.compareAndWrite(listOf(guard, target), if (markEffect) rows + row else rows, delete)
+        // The transaction has already failed. This read only distinguishes a stale attempt from a target conflict.
+        if (!updated && !storage.get(guard.key).contentEquals(guard.expected)) {
+            throw HttpFailure(409, "Turn attempt changed before the managed effect")
+        }
+        return updated
+    }
+}
 
 interface AgentStoreStorage : AutoCloseable {
     fun get(key: ByteArray): ByteArray?
@@ -20,6 +39,13 @@ interface AgentStoreStorage : AutoCloseable {
     fun compareAndWrite(
         guardKey: ByteArray,
         expected: ByteArray?,
+        rows: List<StorageRow>,
+        delete: List<ByteArray> = emptyList(),
+    ): Boolean = compareAndWrite(listOf(StorageGuard(guardKey, expected)), rows, delete)
+
+    /** Atomically applies the batch only if every guard matches. A null expectation requires absence. */
+    fun compareAndWrite(
+        guards: List<StorageGuard>,
         rows: List<StorageRow>,
         delete: List<ByteArray> = emptyList(),
     ): Boolean
@@ -84,12 +110,11 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
 
     @Synchronized
     override fun compareAndWrite(
-        guardKey: ByteArray,
-        expected: ByteArray?,
+        guards: List<StorageGuard>,
         rows: List<StorageRow>,
         delete: List<ByteArray>,
     ): Boolean {
-        if (!entries[guardKey].contentEquals(expected)) return false
+        if (guards.any { !entries[it.key].contentEquals(it.expected) }) return false
         write(rows, delete)
         return true
     }

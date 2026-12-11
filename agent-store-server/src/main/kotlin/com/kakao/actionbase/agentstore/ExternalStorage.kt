@@ -51,14 +51,20 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
     }
 
     override fun compareAndWrite(
-        guardKey: ByteArray,
-        expected: ByteArray?,
+        guards: List<StorageGuard>,
         rows: List<StorageRow>,
         delete: List<ByteArray>,
     ): Boolean {
-        val expectedPresent = if (expected == null) "0".toByteArray() else "1".toByteArray()
-        val guard = listOf(guardKey, expectedPresent, expected ?: byteArrayOf())
-        return redis.eval(COMPARE_AND_WRITE, keys, guard + batchArguments(rows, delete)) == 1L
+        val arguments = buildList {
+            add(guards.size.toString().toByteArray())
+            for ((key, expected) in guards) {
+                add(key)
+                add(if (expected == null) "0".toByteArray() else "1".toByteArray())
+                add(expected ?: byteArrayOf())
+            }
+            addAll(batchArguments(rows, delete))
+        }
+        return redis.eval(COMPARE_AND_WRITE, keys, arguments) == 1L
     }
 
     private fun batchArguments(rows: List<StorageRow>, delete: List<ByteArray>): List<ByteArray> = buildList {
@@ -167,13 +173,20 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
         private val WRITE = ("local start = 1\n" + WRITE_ROWS).toByteArray()
 
         private val COMPARE_AND_WRITE = """
-            local current = redis.call('HGET', KEYS[1], ARGV[1])
-            if ARGV[2] == '0' then
-                if current then return 0 end
-            elseif current ~= ARGV[3] then
-                return 0
+            local start = 2 + 3 * tonumber(ARGV[1])
+            for i = 2, start - 1, 3 do
+                local current = redis.call('HGET', KEYS[1], ARGV[i])
+                if ARGV[i + 1] == '0' then
+                    if current then return 0 end
+                elseif current ~= ARGV[i + 2] then
+                    return 0
+                end
             end
-            local start = 4
+            if #ARGV == start and ARGV[start] == '0' then return 1 end
+            local index_type = redis.call('TYPE', KEYS[2]).ok
+            if index_type ~= 'none' and index_type ~= 'zset' then
+                return redis.error_reply('Invalid storage index type')
+            end
             $WRITE_ROWS
         """.trimIndent().toByteArray()
 
@@ -320,14 +333,13 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
     }
 
     override fun compareAndWrite(
-        guardKey: ByteArray,
-        expected: ByteArray?,
+        guards: List<StorageGuard>,
         rows: List<StorageRow>,
         delete: List<ByteArray>,
     ): Boolean = lifecycle.write {
         checkOpen()
         db.begin(IsolationLevel.SERIALIZABLE_SNAPSHOT).join().use { transaction ->
-            val matches = transaction.get(guardKey).join().contentEquals(expected)
+            val matches = guards.all { transaction.get(it.key).join().contentEquals(it.expected) }
             if (!matches || (rows.isEmpty() && delete.isEmpty())) {
                 transaction.rollback().join()
                 return@write matches

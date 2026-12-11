@@ -40,20 +40,23 @@ internal class AgentWorkspace(
 
     fun prepareGraphSources(sources: List<String>) = sources.map(::positiveMemberId).forEach(::load)
 
-    fun replace(member: String, request: JsonNode): WorkspaceSnapshot {
+    fun replace(member: String, request: JsonNode, effect: AdmissionEffect? = null): WorkspaceSnapshot {
         val id = positiveMemberId(member)
         val key = key(id)
         val requested = parse(request)
-        val (stored, current) = load(id)
+        val (stored, current) = load(id, effect)
         if (current.revision != requested.revision) throw HttpFailure(409, "Workspace revision changed")
         if (current.revision == Long.MAX_VALUE) throw HttpFailure(409, "Workspace revision limit reached")
         val updated = WorkspaceSnapshot(current.revision + 1, requested.files)
         val row = StorageRow(key, encode(id, updated))
-        if (!storage.compareAndWrite(key, stored, listOf(row))) throw HttpFailure(409, "Workspace revision changed")
+        val rows = listOf(row)
+        val replaced = effect?.compareAndWrite(storage, StorageGuard(key, stored), rows)
+            ?: storage.compareAndWrite(key, stored, rows)
+        if (!replaced) throw HttpFailure(409, "Workspace revision changed")
         return updated
     }
 
-    private fun load(member: Long): Pair<ByteArray?, WorkspaceSnapshot> {
+    private fun load(member: Long, effect: AdmissionEffect? = null): Pair<ByteArray?, WorkspaceSnapshot> {
         val key = key(member)
         val legacyKey = legacyKey(member)
         repeat(32) {
@@ -67,9 +70,11 @@ internal class AgentWorkspace(
             }
             val snapshot = decodeLegacy(legacy)
             val encoded = encode(member, snapshot)
-            if (storage.compareAndWrite(key, null, listOf(StorageRow(key, encoded)), listOf(legacyKey))) {
-                return encoded to snapshot
-            }
+            val rows = listOf(StorageRow(key, encoded))
+            val delete = listOf(legacyKey)
+            val migrated = effect?.compareAndWrite(storage, StorageGuard(key, null), rows, delete, markEffect = false)
+                ?: storage.compareAndWrite(key, null, rows, delete)
+            if (migrated) return encoded to snapshot
         }
         throw HttpFailure(503, "Workspace migration changed concurrently, retry the request")
     }

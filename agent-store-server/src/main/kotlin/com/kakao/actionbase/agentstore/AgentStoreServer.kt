@@ -89,6 +89,14 @@ fun main(args: Array<String>) {
         createConversationCache(checkNotNull(conversationRedis), maxCachedTurns, cacheTtlSeconds),
         cacheTtlSeconds,
     ) else null
+    val admission = System.getenv(ADMISSION_TOKEN_SETTING)?.let { token ->
+        require(token.isNotEmpty() && token.all { it in '!'..'~' }) { "$ADMISSION_TOKEN_SETTING must be a printable bearer token" }
+        require(token != applyToken && token != System.getenv(SESSION_TOKEN_SETTING)) {
+            "Turn admission, session checkpoint and relay apply tokens must be distinct"
+        }
+        val writer = requireNotNull(ingress) { "Turn admission requires Kafka conversation writes" }
+        TurnAdmission(token, storage, catalog, conversationHead, writer, checkpointEndpoint != null)
+    }
     val relayFailed = AtomicBoolean(false)
     val apply: (ByteArray) -> Unit = { bytes -> applyRelayEvent(bytes, storage, api::apply) }
     val relay = relaySettings?.takeUnless { externalRelay }?.let {
@@ -103,7 +111,7 @@ fun main(args: Array<String>) {
             try {
                 val response = route(
                     exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead,
-                    ingress, externalApply, workspaces, memories, conversationHead, checkpointEndpoint,
+                    ingress, externalApply, workspaces, memories, conversationHead, checkpointEndpoint, admission,
                 )
                 if (response is StatusResponse) {
                     val body = response.body
@@ -177,6 +185,7 @@ private fun route(
     memories: AgentMemory,
     conversationHead: ConversationHead,
     checkpointEndpoint: SessionCheckpointEndpoint?,
+    admission: TurnAdmission?,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
@@ -203,6 +212,45 @@ private fun route(
             else -> throw HttpFailure(405, "Method not allowed")
         }
     }
+    if (path.size == 6 && path.take(4) == listOf("agent-store", "internal", "v1", "admission")) {
+        val endpoint = admission ?: throw HttpFailure(404, "Unknown route")
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        if (!endpoint.authorized(exchange.requestHeaders["Authorization"]?.singleOrNull())) {
+            exchange.responseHeaders.set("WWW-Authenticate", "Bearer")
+            throw HttpFailure(401, "Authentication required")
+        }
+        val member = path[4]
+        val action = path[5]
+        try {
+            if (action == "workspace" && method == "PUT") {
+                require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+                val body = exchange.body(conversationEventReader, MAX_WORKSPACE_JSON_BYTES)
+                val effect = endpoint.prepareEffect(member, exchange.requestHeaders["X-Actionbase-Owner"]?.singleOrNull())
+                return workspaces.replace(member, body, effect)
+            }
+            if (action == "memory" && (method == "POST" || method == "DELETE")) {
+                val params = exchange.queryParameters(rejectDuplicates = true)
+                val effect = endpoint.prepareEffect(member, exchange.requestHeaders["X-Actionbase-Owner"]?.singleOrNull())
+                return if (method == "POST") {
+                    memories.store(member, params, exchange.body(conversationEventReader, MAX_MEMORY_JSON_BYTES), effect)
+                } else {
+                    memories.forget(member, params, effect)
+                }
+            }
+            if (method != "POST") throw HttpFailure(405, "Method not allowed")
+            require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+            if (relayFailed && action != "release") throw HttpFailure(503, "Kafka relay stopped")
+            return endpoint.call(member, action, exchange.body(conversationEventReader, MAX_ADMISSION_REQUEST_BYTES))
+        } catch (failure: HttpFailure) {
+            throw failure
+        } catch (_: JsonProcessingException) {
+            throw HttpFailure(400, "Invalid turn admission JSON")
+        } catch (_: IllegalArgumentException) {
+            throw HttpFailure(400, "Invalid turn admission request")
+        } catch (_: Exception) {
+            throw HttpFailure(503, "Turn admission is temporarily unavailable")
+        }
+    }
     if (path.size == 6 && path.take(4) == listOf("agent-store", "internal", "v1", "sessions")) {
         val endpoint = checkpointEndpoint ?: throw HttpFailure(404, "Unknown route")
         exchange.responseHeaders.set("Cache-Control", "no-store")
@@ -215,6 +263,7 @@ private fun route(
                 return endpoint.read(path[4], exchange.queryParameters(rejectDuplicates = true))
             }
             if (method == "POST" && path[5] == "turns") {
+                if (admission != null) throw HttpFailure(403, "Turn admission is required")
                 require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
                 val writer = ingress ?: throw HttpFailure(404, "Unknown route")
                 if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
@@ -253,6 +302,7 @@ private fun route(
             return reader.read(path[3], exchange.queryParameters(rejectDuplicates = true), traceTurn)
         }
         if (method == "POST") {
+            if (admission != null) throw HttpFailure(403, "Turn admission is required")
             val writer = ingress ?: throw HttpFailure(404, "Unknown route")
             if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }

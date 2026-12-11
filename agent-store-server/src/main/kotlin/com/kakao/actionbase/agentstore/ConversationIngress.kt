@@ -40,7 +40,7 @@ internal class ConversationIngress(
         ByteArraySerializer(),
     )
 
-    fun append(member: String, body: JsonNode, privateCheckpoint: Boolean = false): Any {
+    fun append(member: String, body: JsonNode, privateCheckpoint: Boolean = false): Map<String, Any> {
         val memberId = positiveMemberId(member)
         val event = ConversationEvent.fromRequest(memberId, body, privateCheckpoint)
         val bytes = event.encode()
@@ -105,18 +105,33 @@ internal class ConversationIngress(
     }
 }
 
+internal fun canonicalAdmissionEvent(member: Long, body: JsonNode, checkpointsEnabled: Boolean): JsonNode {
+    val checkpoint = body.has("checkpoint")
+    if (checkpoint && !checkpointsEnabled) throw HttpFailure(409, "Native checkpoint submission is disabled")
+    val event = ConversationEvent.fromRequest(member, body, checkpoint)
+    val encoded = event.encode()
+    if (encoded.size > MAX_CHECKPOINT_EVENT_BYTES) throw HttpFailure(413, "Admitted event is too large")
+    val canonical = conversationEventReader.readTree(encoded) as com.fasterxml.jackson.databind.node.ObjectNode
+    canonical.remove(listOf("kind", "memberId"))
+    return canonical
+}
+
 internal fun pendingConversationTurn(
     bytes: ByteArray,
     memberId: Long,
     turn: Long? = null,
     eventId: String? = null,
+    expected: JsonNode? = null,
 ): Long {
     val payload: JsonNode = conversationEventReader.readTree(bytes)
     require(payload.isObject) { "Kafka event must be an object" }
     if (!payload.has("kind")) return 0L
     val event = ConversationEvent.fromEnvelope(payload)
     return if (event.memberId == memberId && (turn == null || event.turnNumber == turn) &&
-        (eventId == null || event.eventId == eventId)
+        (eventId == null || event.eventId == eventId) &&
+        (expected == null || event.encode().contentEquals(
+            ConversationEvent.fromRequest(memberId, expected, expected.has("checkpoint")).encode()
+        ))
     ) event.turnNumber else 0L
 }
 

@@ -22,12 +22,14 @@ internal class MetadataCatalog(
         val versionKey = key("catalog", "managed-schema", database)
         val initialVersion = "1".toByteArray(UTF_8)
         val memoryVersion = "2".toByteArray(UTF_8)
-        val version = "3".toByteArray(UTF_8)
+        val sessionVersion = "3".toByteArray(UTF_8)
+        val version = "4".toByteArray(UTF_8)
         val definitions = mapOf(
             MANAGED_WORKSPACE_TABLE to managedWorkspaceSchema(),
             MANAGED_CONVERSATION_TABLE to managedConversationSchema(),
             MANAGED_MEMORY_TABLE to managedMemorySchema(),
             MANAGED_SESSION_TABLE to managedCheckpointSchema(),
+            MANAGED_ADMISSION_TABLE to managedAdmissionSchema(),
         )
         val databaseDefinition = descriptor(json.createObjectNode().put("comment", "Agent Store managed schema"))
             .put("database", database)
@@ -51,9 +53,12 @@ internal class MetadataCatalog(
                     storage.scan(key("alias", database), null, 1).isNotEmpty()
                 ) throw HttpFailure(409, "Managed database name conflicts with existing metadata")
                 CatalogChange(Unit, rows = rows + StorageRow(versionKey, version))
-            } else if (installed.contentEquals(initialVersion) || installed.contentEquals(memoryVersion)) {
+            } else if (installed.contentEquals(initialVersion) || installed.contentEquals(memoryVersion) ||
+                installed.contentEquals(sessionVersion)
+            ) {
                 val newKeys = buildList {
-                    add(key("table", database, MANAGED_SESSION_TABLE))
+                    add(key("table", database, MANAGED_ADMISSION_TABLE))
+                    if (!installed.contentEquals(sessionVersion)) add(key("table", database, MANAGED_SESSION_TABLE))
                     if (installed.contentEquals(initialVersion)) add(key("table", database, MANAGED_MEMORY_TABLE))
                 }
                 val (additions, existing) = rows.partition { row -> newKeys.any { it.contentEquals(row.key) } }
@@ -398,14 +403,18 @@ internal const val MANAGED_WORKSPACE_TABLE = "workspace"
 internal const val MANAGED_CONVERSATION_TABLE = "conversation_turns"
 internal const val MANAGED_MEMORY_TABLE = "memory_entries"
 internal const val MANAGED_SESSION_TABLE = "session_checkpoints"
+internal const val MANAGED_ADMISSION_TABLE = "turn_attempts"
 
 internal fun requireManagedWritable(database: String) {
     if (database == MANAGED_DATABASE) throw HttpFailure(403, "Use Agent Store APIs to change the managed database")
 }
 
 internal fun requirePublicEdgeRead(descriptor: JsonNode) {
-    if (descriptor.text("database") == MANAGED_DATABASE && descriptor.text("table") == MANAGED_SESSION_TABLE) {
-        throw HttpFailure(403, "Native session checkpoint rows are private")
+    if (descriptor.text("database") == MANAGED_DATABASE) {
+        when (descriptor.text("table")) {
+            MANAGED_SESSION_TABLE -> throw HttpFailure(403, "Native session checkpoint rows are private")
+            MANAGED_ADMISSION_TABLE -> throw HttpFailure(403, "Turn attempt rows are private")
+        }
     }
 }
 

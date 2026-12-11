@@ -1,0 +1,347 @@
+package com.kakao.actionbase.agentstore
+
+import com.fasterxml.jackson.databind.JsonNode
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+internal const val ADMISSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
+internal const val MAX_ADMISSION_REQUEST_BYTES = MAX_CHECKPOINT_EVENT_BYTES + 1024
+
+internal fun managedAdmissionSchema(): JsonNode = json.createObjectNode().apply {
+    put("type", "edge")
+    put("direction", "OUT")
+    putObject("source").put("type", "long")
+    putObject("target").put("type", "string")
+    val properties = putArray("properties")
+    for (field in listOf("status", "request_id", "input_hash", "event_id", "owner_token", "event")) {
+        properties.addObject().put("name", field).put("type", "string")
+            .put("nullable", field == "owner_token" || field == "event")
+    }
+    properties.addObject().put("name", "through_turn").put("type", "long").put("nullable", false)
+    properties.addObject().put("name", "cached").put("type", "boolean").put("nullable", true)
+    properties.addObject().put("name", "has_effects").put("type", "boolean").put("nullable", false)
+    properties.addObject().put("name", "workspace_revision").put("type", "long").put("nullable", true)
+}
+
+internal class TurnAdmission(
+    token: String,
+    private val storage: AgentStoreStorage,
+    catalog: MetadataCatalog,
+    private val head: ConversationHead,
+    private val ingress: ConversationIngress,
+    private val checkpointsEnabled: Boolean,
+) {
+    private val authorization = BearerAuthorization(token)
+    private val prefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_ADMISSION_TABLE), catalog.tenant)
+    private val tenant = catalog.tenant
+    private val turns = ConversationTurnTable(storage, tenant)
+    private val checkpoints = SessionCheckpointTable(storage, tenant)
+    // One HTTP authority owns publishing. This also avoids simultaneous exact
+    // retries sending the same staged event while the first Kafka call is active.
+    private val locks = Array(128) { ReentrantLock() }
+
+    fun authorized(header: String?): Boolean = authorization.authorized(header)
+
+    fun call(member: String, action: String, body: JsonNode): Map<String, Any> {
+        val id = positiveMemberId(member)
+        val scope = Member(id)
+        return locks[(id % locks.size).toInt()].withLock {
+            when (action) {
+                "claim" -> claim(scope, body)
+                "start" -> start(scope, body)
+                "complete" -> complete(scope, body)
+                "release" -> release(scope, body)
+                else -> throw HttpFailure(404, "Unknown admission route")
+            }
+        }
+    }
+
+    fun prepareEffect(member: String, ownerToken: String?): AdmissionEffect {
+        val id = positiveMemberId(member)
+        val scope = Member(id)
+        return locks[(id % locks.size).toInt()].withLock {
+            val active = scope.load(CURRENT)
+            if (ownerToken.isNullOrEmpty() || active == null || active.attempt.ownerToken != ownerToken ||
+                active.attempt.status != Phase.RUNNING
+            ) {
+                throw HttpFailure(409, "Turn attempt owner is not running")
+            }
+            scope.effect(active)
+        }
+    }
+
+    private fun claim(scope: Member, body: JsonNode): Map<String, Any> {
+        requireFields(body, identityFields + "throughTurn")
+        val identity = identity(body)
+        val through = body.path("throughTurn")
+        require(through.isIntegralNumber && through.canConvertToLong() && through.longValue() in 0 until Long.MAX_VALUE) {
+            "Invalid admission turn cursor"
+        }
+        val expected = through.longValue()
+        val record = scope.load(scope.requestTarget(identity.requestId))
+        if (record != null) {
+            checkIdentity(record.attempt, identity)
+            if (record.attempt.throughTurn != expected) changedIdentity()
+            if (record.attempt.status == Phase.COMPLETED) return record.attempt.receipt()
+        }
+
+        var active = scope.load(CURRENT)
+        if (active?.attempt?.status == Phase.STAGED && active.attempt.identity.requestId != identity.requestId) {
+            publish(scope, active, checkPreviouslyAccepted = true)
+            active = scope.load(CURRENT)
+        }
+        if (active != null && active.attempt.status in unresolvedPhases) {
+            if (active.attempt.identity.requestId != identity.requestId) {
+                throw HttpFailure(409, "Another turn attempt is unresolved")
+            }
+            checkIdentity(active.attempt, identity)
+            if (active.attempt.throughTurn != expected) changedIdentity()
+            when (active.attempt.status) {
+                Phase.STAGED -> return publish(scope, active, checkPreviouslyAccepted = true)
+                Phase.RUNNING -> throw HttpFailure(409, "Turn attempt is already running")
+                Phase.READY -> {
+                    val renewed = active.attempt.copy(ownerToken = newToken())
+                    scope.save(active, renewed)
+                    return renewed.grant()
+                }
+                else -> error("Unexpected turn attempt phase")
+            }
+        }
+
+        val actual = head.read(scope.id.toString()).getValue("throughTurn")
+        if (actual != expected) throw HttpFailure(409, "Conversation head changed")
+        val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY, ownerToken = newToken())
+        scope.save(active, attempt, saveRequest = true)
+        return attempt.grant()
+    }
+
+    private fun start(scope: Member, body: JsonNode): Map<String, Any> {
+        requireFields(body, ownerFields)
+        val active = scope.owned(body)
+        when (active.attempt.status) {
+            Phase.READY -> scope.save(active, active.attempt.copy(status = Phase.RUNNING))
+            Phase.RUNNING -> Unit // The exact owner may recover a lost response before running the model.
+            else -> throw HttpFailure(409, "Turn attempt cannot start")
+        }
+        return mapOf("status" to "running")
+    }
+
+    private fun release(scope: Member, body: JsonNode): Map<String, Any> {
+        val hasProof = body.has("noEffects")
+        requireFields(body, if (hasProof) ownerFields + "noEffects" else ownerFields)
+        require(!hasProof || body.path("noEffects").isBoolean) { "Invalid release proof" }
+        val active = scope.owned(body)
+        val phase = active.attempt.status
+        val safeRunningRelease = phase == Phase.RUNNING && body.path("noEffects").booleanValue() && !active.attempt.hasEffects
+        if (phase != Phase.READY && !safeRunningRelease) {
+            throw HttpFailure(409, "Turn attempt cannot be safely released")
+        }
+        scope.save(active, active.attempt.copy(status = Phase.RELEASED, ownerToken = null), saveRequest = true)
+        return mapOf("status" to "released")
+    }
+
+    private fun complete(scope: Member, body: JsonNode): Map<String, Any> {
+        val hasRevision = body.has("workspaceRevision")
+        requireFields(body, ownerFields + "event" + if (hasRevision) setOf("workspaceRevision") else emptySet())
+        val workspaceRevision = body.get("workspaceRevision")?.let { revision ->
+            require(revision.isIntegralNumber && revision.canConvertToLong() && revision.longValue() >= 0) {
+                "Invalid workspace revision receipt"
+            }
+            revision.longValue()
+        }
+        val active = scope.owned(body)
+        val attempt = active.attempt
+        if (attempt.status != Phase.RUNNING && attempt.status != Phase.STAGED) {
+            throw HttpFailure(409, "Turn attempt is not running")
+        }
+        val event = canonicalAdmissionEvent(scope.id, body.path("event"), checkpointsEnabled)
+        if (event.text("eventId") != attempt.eventId || event.path("turnNumber").longValue() != attempt.turnNumber ||
+            event.path("payload").path("requestId").textValue() != attempt.identity.requestId
+        ) {
+            throw HttpFailure(409, "Turn event does not match its admission")
+        }
+        if (attempt.status == Phase.STAGED) {
+            if (attempt.event != event || attempt.workspaceRevision != workspaceRevision) changedIdentity()
+            return publish(scope, active, checkPreviouslyAccepted = true)
+        }
+
+        val staged = scope.save(active, attempt.copy(status = Phase.STAGED, event = event, workspaceRevision = workspaceRevision))
+        return publish(scope, staged, checkPreviouslyAccepted = false)
+    }
+
+    private fun publish(scope: Member, stored: Stored, checkPreviouslyAccepted: Boolean): Map<String, Any> {
+        val attempt = stored.attempt
+        val event = checkNotNull(attempt.event)
+        val accepted = checkPreviouslyAccepted && acceptedAlready(scope.id, attempt, event)
+        val cached = if (accepted) {
+            false // No cache availability claim can be made from durable or queued evidence alone.
+        } else {
+            ingress.append(scope.id.toString(), event, privateCheckpoint = event.has("checkpoint")).getValue("cached") as Boolean
+        }
+        val completed = attempt.copy(status = Phase.COMPLETED, event = null, ownerToken = null, cached = cached)
+        scope.save(stored, completed, saveRequest = true)
+        return completed.receipt()
+    }
+
+    private fun acceptedAlready(member: Long, attempt: Attempt, event: JsonNode): Boolean {
+        fun durable(): Boolean {
+            val stored = turns.read(member, attempt.turnNumber, attempt.turnNumber).singleOrNull() ?: return false
+            if (stored.eventId != attempt.eventId || stored.payload.canonicalPayload() != event.path("payload").canonicalPayload()) {
+                throw HttpFailure(409, "Durable turn does not match its admission")
+            }
+            event.get("checkpoint")?.let { node ->
+                val checkpoint = NativeCheckpoint.parse(node)
+                val persisted = checkpoints.read(member, attempt.turnNumber, attempt.eventId, checkpoint.runtime, checkpoint.format)
+                if (persisted["state"] != checkpoint.state) throw HttpFailure(409, "Durable checkpoint does not match its admission")
+            }
+            return true
+        }
+        if (durable() || head.awaitingExact(member, attempt.turnNumber, attempt.eventId, event)) return true
+        // The worker may have committed the queued record between the reads.
+        if (durable()) return true
+        if (head.read(member.toString()).getValue("throughTurn") >= attempt.turnNumber) {
+            throw HttpFailure(503, "Cannot verify the admitted turn acknowledgement")
+        }
+        return false
+    }
+
+    private enum class Phase { READY, RUNNING, STAGED, COMPLETED, RELEASED }
+
+    private data class Identity(val requestId: String, val inputHash: String)
+
+    private data class Attempt(
+        val identity: Identity,
+        val throughTurn: Long,
+        val eventId: String,
+        val status: Phase,
+        val ownerToken: String? = null,
+        val event: JsonNode? = null,
+        val cached: Boolean? = null,
+        val hasEffects: Boolean = false,
+        val workspaceRevision: Long? = null,
+    ) {
+        val turnNumber get() = throughTurn + 1
+
+        fun grant(): Map<String, Any> = mapOf(
+            "status" to "ready", "ownerToken" to checkNotNull(ownerToken), "eventId" to eventId, "turnNumber" to turnNumber,
+        )
+
+        fun receipt(): Map<String, Any> = buildMap {
+            put("status", "completed")
+            put("eventId", eventId)
+            put("turnNumber", turnNumber)
+            put("cached", checkNotNull(cached))
+            workspaceRevision?.let { put("workspaceRevision", it) }
+        }
+    }
+
+    private data class Stored(val attempt: Attempt, val version: Long, val bytes: ByteArray)
+
+    private inner class Member(val id: Long) {
+        private val source = json.nodeFactory.numberNode(id)
+        private val memberPrefix = prefix + scalarKey("long", source)
+        private val currentKey = rowKey(CURRENT)
+
+        fun requestTarget(requestId: String): String = "request:$requestId"
+
+        fun owned(body: JsonNode): Stored {
+            val identity = identity(body)
+            val active = load(CURRENT) ?: throw HttpFailure(409, "No active turn attempt")
+            checkIdentity(active.attempt, identity)
+            if (active.attempt.ownerToken != body.text("ownerToken")) throw HttpFailure(409, "Turn attempt owner changed")
+            return active
+        }
+
+        fun load(target: String): Stored? {
+            val bytes = storage.get(rowKey(target)) ?: return null
+            return try {
+                val edge = conversationEventReader.readTree(bytes)
+                val properties = edge.path("properties")
+                check(edge.path("source").longValue() == id && edge.path("target").textValue() == target)
+                fun optional(name: String): JsonNode? = properties.get(name)?.takeUnless(JsonNode::isNull)
+                val attempt = Attempt(
+                    Identity(properties.text("request_id"), properties.text("input_hash")),
+                    properties.path("through_turn").longValue(), properties.text("event_id"),
+                    Phase.valueOf(properties.text("status")), optional("owner_token")?.textValue(),
+                    optional("event")?.let { conversationEventReader.readTree(it.textValue()) }, optional("cached")?.booleanValue(),
+                    properties.path("has_effects").booleanValue(), optional("workspace_revision")?.longValue(),
+                )
+                Stored(attempt, edge.path("version").longValue(), bytes)
+            } catch (_: Exception) {
+                throw HttpFailure(503, "Stored turn admission is unavailable")
+            }
+        }
+
+        fun effect(active: Stored): AdmissionEffect {
+            val row = encode(CURRENT, active.version + 1, active.attempt.copy(hasEffects = true))
+            return AdmissionEffect(StorageGuard(currentKey, active.bytes), row)
+        }
+
+        fun save(before: Stored?, attempt: Attempt, saveRequest: Boolean = false): Stored {
+            val version = (before?.version ?: 0) + 1
+            val current = encode(CURRENT, version, attempt)
+            val rows = if (saveRequest) {
+                listOf(current, encode(requestTarget(attempt.identity.requestId), version, attempt.copy(ownerToken = null)))
+            } else listOf(current)
+            if (!storage.compareAndWrite(currentKey, before?.bytes, rows)) {
+                throw HttpFailure(409, "Turn admission changed concurrently")
+            }
+            return Stored(attempt, version, current.value)
+        }
+
+        private fun rowKey(target: String): ByteArray =
+            memberPrefix + scalarKey("string", json.nodeFactory.textNode(target))
+
+        private fun encode(target: String, version: Long, attempt: Attempt): StorageRow {
+            val properties = json.createObjectNode()
+                .put("request_id", attempt.identity.requestId)
+                .put("input_hash", attempt.identity.inputHash)
+                .put("through_turn", attempt.throughTurn)
+                .put("event_id", attempt.eventId)
+                .put("status", attempt.status.name)
+                .put("owner_token", attempt.ownerToken)
+                .put("event", attempt.event?.let(json::writeValueAsString))
+                .put("has_effects", attempt.hasEffects)
+            if (attempt.cached == null) properties.putNull("cached") else properties.put("cached", attempt.cached)
+            if (attempt.workspaceRevision == null) properties.putNull("workspace_revision")
+            else properties.put("workspace_revision", attempt.workspaceRevision)
+            val edge = mutableEdgeState(version, source, json.nodeFactory.textNode(target), properties)
+            return StorageRow(rowKey(target), json.writeValueAsBytes(edge))
+        }
+    }
+
+    private fun eventId(member: Long, requestId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key(tenant, member.toString(), requestId))
+        return "attempt:" + HexFormat.of().formatHex(digest)
+    }
+
+    private fun newToken(): String = UUID.randomUUID().toString()
+
+    private fun identity(body: JsonNode): Identity {
+        val request = body.text("requestId")
+        val hash = body.text("inputHash")
+        require(conversationEventIdPattern.matches(request) && hashPattern.matches(hash)) { "Invalid turn request identity" }
+        return Identity(request, hash)
+    }
+
+    private fun checkIdentity(attempt: Attempt, requested: Identity) {
+        if (attempt.identity != requested) changedIdentity()
+    }
+
+    private fun changedIdentity(): Nothing = throw HttpFailure(409, "Turn request identity does not match")
+
+    private fun requireFields(body: JsonNode, fields: Set<String>) {
+        require(body.isObject && body.fieldNames().asSequence().toSet() == fields) { "Invalid turn admission request" }
+    }
+
+    companion object {
+        private const val CURRENT = "current"
+        private val identityFields = setOf("requestId", "inputHash")
+        private val ownerFields = identityFields + "ownerToken"
+        private val hashPattern = Regex("[0-9a-f]{64}")
+        private val unresolvedPhases = setOf(Phase.READY, Phase.RUNNING, Phase.STAGED)
+    }
+}
