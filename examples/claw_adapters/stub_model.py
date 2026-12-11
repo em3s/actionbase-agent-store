@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from hermes_snapshot import TOOL_NAME as HERMES_STATS_TOOL, provider_context as hermes_provider_context
 from openclaw_snapshot import TOOL_NAME as OPENCLAW_TOOL_NAME, TOOLS as OPENCLAW_TOOLS
-from zeroclaw_snapshot import MEMORY_TOOL_NAME as ZEROCLAW_MEMORY_TOOL, TOOL_NAME as ZEROCLAW_STATS_TOOL
+from zeroclaw_snapshot import CALENDAR_TOOL_NAME as ZEROCLAW_CALENDAR_TOOL, MEMORY_TOOL_NAME as ZEROCLAW_MEMORY_TOOL, TOOL_NAME as ZEROCLAW_STATS_TOOL
 from zeroclaw_snapshot import provider_context as zeroclaw_provider_context, unique_fields as zero_unique_fields
 
 from .demo_tool import DESCRIPTION, PARAMETERS, TOOL_NAMES, conversation_stats
@@ -290,6 +290,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     supplemental_names = {alias: name for name, alias in tool_bridge.native_names.items()} if tool_bridge else {}
     supplemental_specs = {item["name"]: item for item in tool_bridge.specs} if tool_bridge else {}
     zero_memory_enabled = native_zeroclaw and ZEROCLAW_MEMORY_TOOL in supplemental_names
+    zero_calendar_enabled = native_zeroclaw and ZEROCLAW_CALENDAR_TOOL in supplemental_names
     repeat_error = ("The demo permits one read-only tool call per turn."
                     if native_memory_context is None and tool_bridge is None
                     else "The demo permits one tool call per turn.")
@@ -334,7 +335,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         elif native_hermes:
             allowed_names = {HERMES_STATS_TOOL}
         elif native_zeroclaw:
-            allowed_names = {ZEROCLAW_STATS_TOOL, ZEROCLAW_MEMORY_TOOL} if zero_memory_enabled else {ZEROCLAW_STATS_TOOL}
+            allowed_names = {ZEROCLAW_STATS_TOOL} | supplemental_names.keys()
         if native_memory_context is not None:
             allowed_names |= {"memory"}
         memory_schema = None
@@ -406,7 +407,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 raise ValueError
             name = function["name"]
             arguments = json.loads(function["arguments"], object_pairs_hook=zero_unique_fields if (
-                zero_memory_enabled and name == ZEROCLAW_MEMORY_TOOL
+                native_zeroclaw and name in supplemental_specs
             ) else None)
             if name in supplemental_specs:
                 if not isinstance(arguments, dict) or len(function["arguments"]) > 512 * 1024:
@@ -573,6 +574,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 elif native_zeroclaw:
                     current, zeroclaw_outbound = zeroclaw_provider_context(
                         messages, native_snapshot, message, allow_memory=zero_memory_enabled,
+                        allow_calendar=zero_calendar_enabled,
                     )
                 elif not native_picoclaw:
                     _verify_messages(messages, history, message)

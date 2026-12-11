@@ -4,18 +4,30 @@ import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.DateTimeException
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.temporal.ChronoUnit
 
 internal const val ZEROCLAW_CHECKPOINT_FORMAT = "zeroclaw-0.9.0-snapshot-v1"
 internal const val ZEROCLAW_MEMORY_CHECKPOINT_FORMAT = "zeroclaw-0.9.0-memory-snapshot-v1"
+internal const val ZEROCLAW_CALENDAR_CHECKPOINT_FORMAT = "zeroclaw-0.9.0-calendar-snapshot-v1"
 private const val MAX_ZEROCLAW_HISTORY = 256
 private const val ZEROCLAW_STATS = "demo__conversation_stats"
 private const val ZEROCLAW_MEMORY_GET = "agent_store__memory_get"
+private const val ZEROCLAW_CALENDAR_LIST = "app__calendar_list"
 private val zeroClawCallId = Regex("[A-Za-z0-9_:-]{1,128}")
 private val zeroClawMedia = Regex("\\[(?:IMAGE|FILE|VIDEO|AUDIO):", RegexOption.IGNORE_CASE)
+private val calendarDate = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+private val calendarTimestamp = Regex(
+    "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}" +
+        "(?:\\.[0-9]{1,9})?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))",
+)
 private val zeroClawCarrierReader = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
 internal fun validateZeroClawCheckpoint(state: JsonNode, format: String) {
-    val allowMemory = format == ZEROCLAW_MEMORY_CHECKPOINT_FORMAT
+    val allowCalendar = format == ZEROCLAW_CALENDAR_CHECKPOINT_FORMAT
+    val allowMemory = format == ZEROCLAW_MEMORY_CHECKPOINT_FORMAT || allowCalendar
     val version = state.path("version")
     val history = state.path("history")
     val trim = state.path("history_has_trim_breadcrumb")
@@ -60,7 +72,7 @@ internal fun validateZeroClawCheckpoint(state: JsonNode, format: String) {
                     }
                     called = true
                     for (call in calls) {
-                        val (id, tool) = zeroClawToolCall(call, allowMemory)
+                        val (id, tool) = zeroClawToolCall(call, allowMemory, allowCalendar)
                         requireZeroClaw(seen.add(id))
                         outstanding[id] = tool
                     }
@@ -129,15 +141,61 @@ private sealed interface ZeroClawTool {
             }
         }
     }
+
+    data object Calendar : ZeroClawTool {
+        override fun validate(text: String) {
+            val result = parseZeroClawObject(text)
+            val events = result.path("events")
+            requireZeroClaw(result.zeroClawFields("events") && events.isArray && events.size() <= 20)
+            for (event in events) {
+                requireZeroClaw(event.zeroClawFields("title", "start", "end") &&
+                    event.path("title").isBoundedZeroClawText(256))
+                val start = event.path("start").textValue()
+                val end = event.path("end").textValue()
+                requireZeroClaw(start != null && end != null)
+                val left = checkNotNull(start)
+                val right = checkNotNull(end)
+                if (calendarDate.matches(left)) {
+                    requireZeroClaw(parseCalendarDate(left) <= parseCalendarDate(right))
+                } else {
+                    requireZeroClaw(calendarTimestamp.matches(left) && calendarTimestamp.matches(right) &&
+                        !left.startsWith("0000") && !right.startsWith("0000"))
+                    try {
+                        requireZeroClaw(OffsetDateTime.parse(left).toInstant() <= OffsetDateTime.parse(right).toInstant())
+                    } catch (_: DateTimeException) {
+                        requireZeroClaw(false)
+                    }
+                }
+            }
+        }
+    }
 }
 
-private fun zeroClawToolCall(call: JsonNode, allowMemory: Boolean): Pair<String, ZeroClawTool> {
+private fun parseCalendarDate(text: String): LocalDate {
+    requireZeroClaw(calendarDate.matches(text) && !text.startsWith("0000"))
+    return try {
+        LocalDate.parse(text)
+    } catch (_: DateTimeException) {
+        throw IllegalArgumentException("Invalid ZeroClaw checkpoint snapshot")
+    }
+}
+
+private fun zeroClawToolCall(call: JsonNode, allowMemory: Boolean, allowCalendar: Boolean): Pair<String, ZeroClawTool> {
     val id = call.path("id").textValue()
     val encoded = call.path("arguments").textValue()
     requireZeroClaw(call.zeroClawFields("id", "name", "arguments") && id?.let(zeroClawCallId::matches) == true &&
         encoded != null)
     val raw = checkNotNull(encoded)
     val name = call.path("name").textValue()
+    if (allowCalendar && name == ZEROCLAW_CALENDAR_LIST) {
+        requireZeroClaw(call.path("arguments").isBoundedZeroClawText(256))
+        val args = parseZeroClawObject(raw)
+        val start = args.path("date_from").textValue()
+        val end = args.path("date_to").textValue()
+        requireZeroClaw(args.zeroClawFields("date_from", "date_to") && start != null && end != null)
+        requireZeroClaw(ChronoUnit.DAYS.between(parseCalendarDate(checkNotNull(start)), parseCalendarDate(checkNotNull(end))) in 0..30)
+        return checkNotNull(id) to ZeroClawTool.Calendar
+    }
     if (allowMemory && name == ZEROCLAW_MEMORY_GET) {
         requireZeroClaw(call.path("arguments").isBoundedZeroClawText(2048))
         val args = parseZeroClawObject(raw)

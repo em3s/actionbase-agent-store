@@ -1,6 +1,7 @@
 """One authorized, member-bound keyed memory read for a native ZeroClaw turn."""
 
 import json
+import re
 from threading import Lock
 
 from repository import RepositoryError
@@ -29,7 +30,8 @@ def _key(arguments):
 def result_text(result):
     # The native provider treats bare bracket markers as media; escaping them
     # inside the tool's JSON retains the exact decoded text.
-    return json.dumps(result, ensure_ascii=False, separators=(",", ":")).replace("[", "\\u005b")
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    return re.sub(r'"(?:[^"\\]|\\.)*"', lambda item: item[0].replace("[", "\\u005b"), encoded)
 
 
 class KeyedMemoryRead:

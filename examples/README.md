@@ -232,6 +232,41 @@ Run `uv run --no-env-file contracts/agent_memories.py --backend both` with
 the disposable Actionbase authority, tokens, and PostgreSQL DSN described
 above.
 
+##### Allow an agent to read Calendar events
+
+Use `--service-calendar-file FILE` with fixed ZeroClaw owner/agent bindings
+and `--service-provider live`. The app authenticates users, authorizes
+calendar reads for each agent, and owns callback receipts. Keep the JSON
+file private. It maps selected `owner/agent` scopes to an operator-configured
+`{url, token}`. Give each callback a separate generated bearer. Use HTTPS,
+or HTTP on a literal loopback address for a local fixture.
+
+The runtime can call `app__calendar_list` once per turn. It takes
+`{date_from, date_to}` as ISO dates covering 1 to 31 days, inclusive.
+The host sends a JSON `POST` to the configured URL with the callback bearer
+and `{requestId, throughTurn, toolCallId, arguments}`. Return HTTP 200 with
+`{events: [{title, start, end}]}`. Return up to 20 events for the authorized
+date range. Start and end are both dates or both RFC 3339 timestamps. Titles
+may use up to 256 UTF-8 bytes. The response has a 32 KiB limit.
+
+The host may retry a transport or transient server failure once, with the
+same body and a five-second deadline per attempt. The app should reuse the
+receipt for that exact invocation. Once a turn completes, the native
+checkpoint keeps the original tool result for session resume. Keep the
+callback configured for that agent when reopening a Calendar checkpoint.
+If the lease is interrupted before completion, the exact turn receipt can
+return `unknown`. A callback response alone does not confirm completion.
+
+Live progress can carry model text about calendar events. The service sends
+no separate Calendar arguments or result frame in SSE.
+
+Use the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions) and the
+disposable Actionbase authority, tokens, and PostgreSQL DSN described above.
+
+```sh
+uv run --no-env-file contracts/calendar_callback.py --backend both --runner "$zeroclaw_native"
+```
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set
@@ -254,8 +289,9 @@ and 16,384 text characters as a contiguous prefix. After either bound
 would be exceeded, the service sends only the terminal result. A broken
 connection does not cancel execution. Use the exact receipt GET to recover
 the final result after disconnect. For execution control, see
-[Stop an admitted turn](#stop-an-admitted-turn). Progress replay and product
-callbacks remain outside this profile. Run the
+[Stop an admitted turn](#stop-an-admitted-turn). For the named read callback,
+see [Calendar setup](#allow-an-agent-to-read-calendar-events). Progress replay
+remains outside this profile. Run the
 [progress contract](../contracts/agent_progress.py) with
 `uv run --no-env-file contracts/agent_progress.py`.
 

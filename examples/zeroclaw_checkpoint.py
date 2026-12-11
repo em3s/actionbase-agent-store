@@ -1,6 +1,6 @@
 """Run and restore a completed native ZeroClaw turn with the pinned launcher."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -13,12 +13,13 @@ from uuid import uuid4
 
 from claw_adapters.demo_tool import demo_tool_server
 from claw_adapters.stub_model import openai_stub
+from claw_adapters.zeroclaw_calendar import CalendarRead, ScopedReads, TOOLS as CALENDAR_TOOLS
 from claw_adapters.zeroclaw_keyed_memory import KeyedMemoryRead, TOOLS as KEYED_MEMORY_TOOLS, result_text
 from nanobot_checkpoint import (
     CheckpointError, MAX_CHAIN_SECONDS, SessionCheckpointTransport, _encode, checkpoint_attachment,
 )
 from zeroclaw_snapshot import (
-    FORMAT, MEMORY_FORMAT, MEMORY_TOOL_NAME, MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
+    CALENDAR_FORMAT, CALENDAR_TOOL_NAME, FORMAT, MEMORY_FORMAT, MEMORY_TOOL_NAME, MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
 )
 
 
@@ -33,22 +34,25 @@ class ZeroClawCheckpointTransport(SessionCheckpointTransport):
     state_bytes = MAX_STATE_BYTES
 
     keyed_memory = False
+    calendar = False
 
     def read_accepted_state(self, turn, event_id, deadline):
-        if self.keyed_memory:
+        formats = []
+        if self.calendar:
+            formats.append(CALENDAR_FORMAT)
+        if self.keyed_memory or self.calendar:
+            formats.append(MEMORY_FORMAT)
+        for format_name in (*formats, FORMAT):
             try:
-                state = self._read_state(turn, event_id, deadline, format_name=MEMORY_FORMAT)
+                options = {"format_name": format_name} if format_name != FORMAT else {}
+                state = self._read_state(turn, event_id, deadline, **options)
             except CheckpointError as error:
-                if error.status != 409 or error.reason not in ("absent", "unsupported"):
+                if format_name == FORMAT or error.status != 409 or error.reason not in ("absent", "unsupported"):
                     raise
-            else:
-                if not isinstance(state, dict) or state.get("format") != MEMORY_FORMAT:
-                    raise CheckpointError(409, "stale", "The native checkpoint format does not match.")
-                return state
-        state = self._read_state(turn, event_id, deadline)
-        if not isinstance(state, dict) or state.get("format") != FORMAT:
-            raise CheckpointError(409, "stale", "The native checkpoint format does not match.")
-        return state
+                continue
+            if not isinstance(state, dict) or state.get("format") != format_name:
+                raise CheckpointError(409, "stale", "The native checkpoint format does not match.")
+            return state
 
     def load_snapshot(self, through_turn):
         if type(through_turn) is not int or not 0 <= through_turn <= self.max_turns:
@@ -65,7 +69,7 @@ class ZeroClawCheckpointTransport(SessionCheckpointTransport):
         return state
 
 
-def _completed(path, prior, message, *, keyed_memory=False):
+def _completed(path, prior, message, *, format_name=FORMAT):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags), "rb") as snapshot:
         if not S_ISREG(os.fstat(snapshot.fileno()).st_mode):
@@ -78,7 +82,7 @@ def _completed(path, prior, message, *, keyed_memory=False):
             or not isinstance(state["history"], list) or not state["history"]
             or not isinstance(state["history"][0], dict) or state["history"][0].get("role") != "system"):
         raise ValueError("Invalid ZeroClaw native session file.")
-    state = state | {"format": MEMORY_FORMAT if keyed_memory else FORMAT, "history": state["history"][1:]}
+    state = state | {"format": format_name, "history": state["history"][1:]}
     frames = validate_snapshot(state)
     previous = prior["history"] if prior is not None else []
     if state["history"][:len(previous)] != previous:
@@ -193,7 +197,7 @@ def _run_with_progress(argv, *, cwd, env, path, progress, protected):
 
 
 def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None,
-                      progress=None, recall_memory=None):
+                      progress=None, recall_memory=None, read_calendar=None):
     """Run a completed turn, optionally observing provisional native progress."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("ZeroClaw requires a nonempty user message.")
@@ -201,9 +205,13 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         raise ValueError("ZeroClaw progress requires a callback.")
     if recall_memory is not None and not callable(recall_memory):
         raise ValueError("ZeroClaw keyed memory requires a scoped read callback.")
+    if read_calendar is not None and not callable(read_calendar):
+        raise ValueError("ZeroClaw calendar requires a scoped read callback.")
     if prior is not None:
         validate_snapshot(prior)
-        if prior["format"] == MEMORY_FORMAT and recall_memory is None:
+        if prior["format"] == CALENDAR_FORMAT and read_calendar is None:
+            raise ValueError("A calendar checkpoint requires its scoped read profile.")
+        if prior["format"] == MEMORY_FORMAT and recall_memory is None and read_calendar is None:
             raise ValueError("A keyed-memory checkpoint requires its scoped read profile.")
     command = which(executable)
     if command is None:
@@ -226,27 +234,36 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         }
         live_options = {"native_live_progress": True} if progress is not None else {}
         protected = (str(root), str(root.resolve()), provider.api_key if provider is not None else "")
-        memory = KeyedMemoryRead(recall_memory, protected=protected) if recall_memory is not None else None
-        memory_options = {"tool_bridge": memory} if memory is not None else {}
-        memory_server = (demo_tool_server([], workspace_tools=KEYED_MEMORY_TOOLS, workspace_dispatch=memory.dispatch,
-                                         include_stats=False, workspace_result_text=result_text)
-                         if memory is not None else nullcontext(None))
+        app_tools = []
+        if recall_memory is not None:
+            app_tools.append(("agent_store", MEMORY_TOOL_NAME, KEYED_MEMORY_TOOLS,
+                              KeyedMemoryRead(recall_memory, protected=protected)))
+        if read_calendar is not None:
+            app_tools.append(("app", CALENDAR_TOOL_NAME, CALENDAR_TOOLS,
+                              CalendarRead(read_calendar, protected=protected)))
+        format_name = CALENDAR_FORMAT if read_calendar else MEMORY_FORMAT if recall_memory else FORMAT
+        bridge = ScopedReads([item[3] for item in app_tools])
         try:
-            with (
-                openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
-                            native_zeroclaw=True, native_snapshot=prior, **live_options, **memory_options) as model_url,
-                demo_tool_server(turns, trace, native_name=TOOL_NAME) as tool_url,
-                memory_server as memory_url,
-            ):
-                tools, servers, memory_config = [TOOL_NAME], ["demo"], ""
-                if memory_url is not None:
-                    tools.append(MEMORY_TOOL_NAME)
-                    servers.append("agent_store")
-                    memory_config = f'''
+            with ExitStack() as stack:
+                model_url = stack.enter_context(openai_stub(
+                    message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
+                    native_zeroclaw=True, native_snapshot=prior, **live_options,
+                    tool_bridge=bridge if app_tools else None,
+                ))
+                tool_url = stack.enter_context(demo_tool_server(turns, trace, native_name=TOOL_NAME))
+                tools, servers, app_config = [TOOL_NAME], ["demo"], ""
+                for namespace, tool_name, specs, reader in app_tools:
+                    url = stack.enter_context(demo_tool_server(
+                        [], workspace_tools=specs, workspace_dispatch=reader.dispatch,
+                        include_stats=False, workspace_result_text=result_text,
+                    ))
+                    tools.append(tool_name)
+                    servers.append(namespace)
+                    app_config += f'''
 [[mcp.servers]]
-name = "agent_store"
+name = "{namespace}"
 transport = "http"
-url = "{memory_url}"
+url = "{url}"
 '''
                 (config / "config.toml").write_text(f'''schema_version = 4
 
@@ -272,7 +289,7 @@ auto_approve = {json.dumps(tools)}
 name = "demo"
 transport = "http"
 url = "{tool_url}"
-{memory_config}
+{app_config}
 [mcp_bundles.demo]
 servers = {json.dumps(servers)}
 
@@ -297,7 +314,7 @@ backend = "none"
                         argv, cwd=scratch, env=env, path=path.with_suffix(".events.jsonl"),
                         progress=progress, protected=protected,
                     )
-                reply, state = _completed(path, prior, message, keyed_memory=memory is not None)
+                reply, state = _completed(path, prior, message, format_name=format_name)
                 exported = _encode(state)
                 if str(root).encode() in exported or (
                         provider is not None and provider.api_key and provider.api_key.encode() in exported):
