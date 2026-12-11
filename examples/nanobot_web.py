@@ -82,6 +82,7 @@ RUNTIME_NAMES = {
     "hermes": "Hermes Agent",
     "nanoclaw": "NanoClaw",
 }
+CHECKPOINT_TRANSPORTS = {"nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport}
 RUNTIME_TOOL_CAPABILITIES = {
     "nanobot": ("conversation_stats", ("live",)),
     "openclaw": ("demo__conversation_stats", ("demo", "live")),
@@ -560,6 +561,9 @@ class Conversation:
     def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None):
         if runtime is None:
             runtime = self.checkpoint_runtime or "nanobot"
+        if self.checkpoint_runtime is not None and runtime != self.checkpoint_runtime:
+            label = RUNTIME_NAMES[self.checkpoint_runtime]
+            raise RequestError(HTTPStatus.CONFLICT, f"Native checkpoint mode only supports {label}.")
         with self.lock:
             if self.admission is None:
                 self.ensure_cursor()
@@ -567,9 +571,6 @@ class Conversation:
                     raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
             elif request_id is None:
                 request_id = uuid4().hex
-            if self.checkpoint_runtime is not None and runtime != self.checkpoint_runtime:
-                label = RUNTIME_NAMES[self.checkpoint_runtime]
-                raise RequestError(HTTPStatus.CONFLICT, f"Native checkpoint mode only supports {label}.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
             if provider_mode not in {"demo", "live"}:
@@ -1100,6 +1101,18 @@ def configure_tenants(parser, settings):
     return tenants
 
 
+def configure_tenant_native_runtimes(parser, settings, tenants):
+    if settings and not tenants:
+        parser.error("--tenant-native-runtime requires --tenant")
+    bindings = {}
+    for setting in settings:
+        name, separator, runtime = setting.partition("=")
+        if not separator or name not in tenants or name in bindings or runtime not in CHECKPOINT_TRANSPORTS:
+            parser.error("use --tenant-native-runtime NAME=nanobot|picoclaw once per configured tenant")
+        bindings[name] = runtime
+    return bindings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
@@ -1112,8 +1125,10 @@ def main():
                         help="Require Basic credentials from a private JSON file for the configured members.")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Enable an external runtime. Repeat for each executable.")
-    parser.add_argument("--native-runtime", choices=("nanobot", "picoclaw"),
-                        help="Select a native checkpoint runtime. The session token alone defaults to nanobot.")
+    parser.add_argument("--native-runtime", choices=CHECKPOINT_TRANSPORTS,
+                        help="Select the default checkpoint runtime. The session token alone defaults to nanobot.")
+    parser.add_argument("--tenant-native-runtime", action="append", default=[], metavar="NAME=RUNTIME",
+                        help="Select nanobot or picoclaw for a configured tenant. Repeat for additional tenants.")
     args = parser.parse_args()
     if args.member_id is not None and not 1 <= args.member_id < 2**63:
         parser.error("member ID must be within the positive signed 64-bit range")
@@ -1127,11 +1142,16 @@ def main():
     except (ModelError, ValueError) as error:
         parser.error(str(error))
     runtimes = configure_runtimes(parser, args.runtime)
-    if args.native_runtime is not None and os.getenv(TOKEN_ENV) is None:
-        parser.error(f"--native-runtime requires {TOKEN_ENV}")
-    if args.native_runtime == "picoclaw" and "picoclaw" not in runtimes:
-        parser.error("--native-runtime picoclaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
     tenant_ids = configure_tenants(parser, args.tenant)
+    bindings = configure_tenant_native_runtimes(parser, args.tenant_native_runtime, tenant_ids)
+    if (args.native_runtime or bindings) and os.getenv(TOKEN_ENV) is None:
+        option = "--tenant-native-runtime" if bindings else "--native-runtime"
+        parser.error(f"{option} requires {TOKEN_ENV}")
+    fallback_runtime = args.native_runtime or "nanobot"
+    tenant_runtimes = {name: bindings.get(name, fallback_runtime) for name in tenant_ids}
+    selected_runtimes = tenant_runtimes.values() if tenant_ids else (fallback_runtime,)
+    if "picoclaw" in selected_runtimes and "picoclaw" not in runtimes:
+        parser.error("Native PicoClaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
     tenant_access = None
     if args.tenant_auth_file is not None:
         if not tenant_ids and args.member_id is None:
@@ -1142,18 +1162,18 @@ def main():
         except ValueError as error:
             parser.error(str(error))
 
-    def scoped_conversation(member):
-        transport = PicoClawCheckpointTransport if args.native_runtime == "picoclaw" else NanobotCheckpointTransport
+    def scoped_conversation(member, native_runtime):
+        transport = CHECKPOINT_TRANSPORTS[native_runtime]
         checkpoints = transport.from_environment(args.base_url, member)
         admission = TurnAdmission.from_environment(args.base_url, member)
         return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints, admission=admission)
 
     conversation = None
     try:
-        tenants = {name: scoped_conversation(member) for name, member in tenant_ids.items()}
+        tenants = {name: scoped_conversation(member, tenant_runtimes[name]) for name, member in tenant_ids.items()}
         if not tenants:
             member = args.member_id if args.member_id is not None else (uuid4().int % (2**63 - 1)) + 1
-            conversation = scoped_conversation(member)
+            conversation = scoped_conversation(member, fallback_runtime)
     except ValueError as error:
         parser.error(str(error))
     handler = create_handler(conversation, tenants=tenants, tenant_access=tenant_access)

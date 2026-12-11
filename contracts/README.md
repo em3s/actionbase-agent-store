@@ -478,6 +478,24 @@ uv run --no-env-file contracts/native_picoclaw_browser.py \
   --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
 
+## Shared native sessions by tenant
+
+A [shared demo](../examples/README.md#use-different-native-runtimes-in-one-demo)
+can select nanobot for one member and PicoClaw for another through the same
+Agent Store authority. The session token enables private checkpoints for both.
+Each member restores completed turns from its own runtime and history.
+
+The browser fixture compares shared and standalone layouts. It checks cold
+recovery of each member's native tool context, rejects cross-member access
+and wrong-runtime sends, and checks that native checkpoint data stays private.
+Use the [browser contract prerequisites](#optional-browser-contract).
+
+```sh
+uv run --no-env-file contracts/heterogeneous_native_browser.py \
+  --runner "$runner_dir/picoclaw-native" --kafka-bin "$KAFKA_HOME/bin" \
+  --bootstrap 127.0.0.1:19092
+```
+
 ## External worker batch apply
 
 `external_worker_batch.py` uses the same external worker services, with

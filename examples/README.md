@@ -240,6 +240,26 @@ nanobot. Unset it for the default multi-runtime demo. The
 [PicoClaw snapshot contract](../contracts/README.md#completed-picoclaw-sessions)
 covers token setup, upgrade requirements, and recovery checks.
 
+### Use different native runtimes in one demo
+
+With a session token on the demo and its Agent Store authority, repeat
+`--tenant-native-runtime NAME=nanobot|picoclaw` for named `--tenant` routes.
+Use a separate fresh member for each route.
+
+```sh
+uv run examples/nanobot_web.py \
+  --tenant alpha=101 --tenant beta=202 \
+  --tenant-native-runtime alpha=nanobot --tenant-native-runtime beta=picoclaw \
+  --runtime "picoclaw=$runner_dir/picoclaw-native"
+```
+
+Unmapped routes inherit `--native-runtime`, which defaults to nanobot when
+the session token is set. If any route selects PicoClaw, pass the pinned
+session runner as `--runtime picoclaw=EXECUTABLE`. Keep each member on its
+assigned runtime when reopening a session. This setup supports recovery of
+completed turns with the same runtime for each member. Switching runtimes
+within one member's history and resuming work in flight are outside this mode.
+
 ### Check local state isolation on macOS
 
 `examples/strict_workspace.py` starts a process under a macOS Seatbelt
