@@ -323,6 +323,8 @@ def _capture_tool(manager, key, registry, *, event_id, original_text, model, sav
             raise ReadBoundaryError("Actionbase did not confirm the native checkpoint.", status=503,
                                     preserve_attempt=True) from None
         progress.saved = True
+        if format_name == WRITE_FORMAT:
+            registry.unregister(tool_name)
 
     owner.checkpoint_view = capture
     try:
