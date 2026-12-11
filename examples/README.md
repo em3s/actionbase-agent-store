@@ -201,10 +201,11 @@ export ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN="$(openssl rand -hex 32)"
 
 The token stays on the hosts. Browser login remains a separate setting.
 Agent Store admits one turn attempt at a time for the member before the demo
-calls the model. Other members can proceed independently. The usual HTTP
-conversation append is disabled while coordination is enabled. See the
+calls the model. The demo sends heartbeats to renew ownership while the turn
+runs. Other members can proceed independently. The usual HTTP conversation
+append is disabled while coordination is enabled. See the
 [coordinated writer contract](../contracts/README.md#coordinated-conversation-writers)
-for retry and recovery behavior.
+for deadlines and recovery behavior.
 
 ### Check local state isolation on macOS
 

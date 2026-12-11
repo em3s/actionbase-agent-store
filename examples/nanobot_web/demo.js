@@ -126,6 +126,8 @@ async function call(path, options) {
     const error = new Error(result?.error || "The demo request failed.");
     error.status = response.status;
     error.deliveryUncertain = result?.deliveryUncertain === true || (result === undefined && response.status >= 500);
+    error.interrupted = result?.interrupted === true;
+    error.managedChangesPreserved = result?.managedChangesPreserved === true;
     throw error;
   }
   return result;
@@ -708,8 +710,12 @@ form.addEventListener("submit", async (event) => {
     if (!accepted) {
       pendingTurn.deliveryUncertain = error.status !== 409
         && (retry || error.deliveryUncertain || error.status === undefined);
-      setDelivery("failed", "Send failed");
-      message.value = pendingTurn.draft;
+      if (error.interrupted) {
+        setDelivery("failed", error.managedChangesPreserved ? "Turn interrupted · Saved changes kept" : "Turn interrupted");
+      } else {
+        setDelivery("failed", "Send failed");
+        message.value = pendingTurn.draft;
+      }
       expectedTraceTurn = undefined;
       renderTraceTurn();
     }

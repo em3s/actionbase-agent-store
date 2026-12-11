@@ -43,7 +43,7 @@ from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
-from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, request_fingerprint
+from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat, request_fingerprint
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
@@ -283,10 +283,11 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
 
 
 class RequestError(Exception):
-    def __init__(self, status, message, *, delivery_uncertain=False):
+    def __init__(self, status, message, *, delivery_uncertain=False, interrupted_effects=None):
         super().__init__(message)
         self.status = status
         self.delivery_uncertain = delivery_uncertain
+        self.interrupted_effects = interrupted_effects
 
 
 @dataclass(repr=False)
@@ -294,6 +295,7 @@ class LocalAdmission:
     identity: dict
     through_turn: int
     grant: dict
+    runtime: str
     phase: str = "ready"
     failure: Exception | None = None
     result: tuple | None = None
@@ -671,30 +673,30 @@ class Conversation:
                 with self.trace.step("Demo → Actionbase", "Claim turn", mode="admitted",
                                      turnNumber=through_turn + 1) as observed:
                     grant = self.admission.claim(identity, through_turn)
-                    observed.update(status=grant["status"], eventId=grant["eventId"])
+                    observed["status"] = grant["status"]
+                    if "eventId" in grant:
+                        observed["eventId"] = grant["eventId"]
             except AdmissionError as error:
                 raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
             if grant["status"] == "completed":
                 return self._admission_result(grant, runtime)
-            attempt = LocalAdmission(identity, through_turn, grant)
+            if grant["status"] == "interrupted":
+                self._interrupt_admission(grant["hasEffects"])
+            attempt = LocalAdmission(identity, through_turn, grant, runtime)
             self.local_admission = attempt
 
-        if attempt.phase == "held":
-            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
-                               "A managed write may have happened. The turn remains reserved.",
-                               delivery_uncertain=True)
+        if attempt.phase in {"held", "fenced"}:
+            return self._recover_fenced(attempt)
         if attempt.phase == "release":
-            self._release_admission(attempt)
+            return self._release_admission(attempt)
         if attempt.phase == "ready":
             self.through_turn = through_turn
             turn_number = attempt.grant["turnNumber"]
             try:
-                prepared = self.prepare_turn(turn_number, runtime)
-            except Exception as error:
-                self._fail_admission(attempt, error)
-            try:
-                self.admission.start(identity, attempt.owner)
+                interval = self.admission.start(identity, attempt.owner)
             except AdmissionError as error:
+                if error.reason == "lease-ended":
+                    return self._recover_fenced(attempt)
                 if error.status == 409:
                     self.local_admission = None
                 raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
@@ -702,28 +704,63 @@ class Conversation:
                                    delivery_uncertain=True) from None
 
             writes = ManagedTurnWrites(self.admission, attempt.owner)
-            try:
-                attempt.result = self.execute_turn(
-                    message, turn_number, runtime, provider_mode, provider, request_id, prepared, writes.workspace,
-                    write_memory=writes.memory, admitted_event_id=attempt.grant["eventId"],
-                )
-            except Exception as error:
-                writes.close()
-                self._fail_admission(attempt, error)
-            else:
-                writes.close()
+            failure = None
+            with TurnHeartbeat(self.admission, identity, attempt.owner, interval, writes) as heartbeat:
+                try:
+                    prepared = self.prepare_turn(turn_number, runtime)
+                    if not heartbeat.fenced.is_set():
+                        attempt.result = self.execute_turn(
+                            message, turn_number, runtime, provider_mode, provider, request_id, prepared, writes.workspace,
+                            write_memory=writes.memory, admitted_event_id=attempt.grant["eventId"],
+                        )
+                except Exception as error:
+                    failure = error
+                finally:
+                    writes.close()
+            if heartbeat.fenced.is_set():
+                return self._recover_fenced(attempt)
+            if failure is not None:
+                return self._fail_admission(attempt, failure)
             attempt.phase = "completed-run"
         return self._complete_admission(attempt, runtime)
+
+    @staticmethod
+    def _interrupt_admission(has_effects):
+        message = ("The turn was interrupted. Workspace and memory changes already saved are preserved. "
+                   "Send a new message to continue." if has_effects else
+                   "The turn was interrupted. Send a new message to continue.")
+        raise RequestError(HTTPStatus.CONFLICT, message, interrupted_effects=has_effects)
+
+    def _check_recovered_interruption(self, receipt):
+        if receipt["status"] == "interrupted":
+            self.local_admission = None
+            self._interrupt_admission(receipt["hasEffects"])
+
+    def _recover_fenced(self, attempt):
+        attempt.phase = "fenced"
+        attempt.result = None
+        try:
+            receipt = self.admission.recover(attempt.identity, attempt.through_turn)
+        except AdmissionError as error:
+            raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
+        self._check_recovered_interruption(receipt)
+        if receipt["eventId"] != attempt.grant["eventId"]:
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned a receipt for a different admitted turn.",
+                               delivery_uncertain=True)
+        self.local_admission = None
+        return self._admission_result(receipt, attempt.runtime)
 
     def _fail_admission(self, attempt, error):
         attempt.phase = "release"
         attempt.failure = error
-        self._release_admission(attempt)
+        return self._release_admission(attempt)
 
     def _release_admission(self, attempt):
         try:
             self.admission.release(attempt.identity, attempt.owner)
         except AdmissionError as error:
+            if error.reason == "lease-ended":
+                return self._recover_fenced(attempt)
             if error.reason == "effects":
                 attempt.phase = "held"
                 raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
@@ -748,10 +785,12 @@ class Conversation:
                 except AdmissionError as error:
                     if error.status != 409:
                         raise
-                    receipt = self.admission.claim(attempt.identity, attempt.through_turn)
-                    if receipt["status"] != "completed":
-                        raise error
-                if receipt["eventId"] != event["eventId"] or receipt.get("workspaceRevision") != workspace_revision:
+                    if error.reason == "lease-ended":
+                        attempt.phase = "fenced"
+                        attempt.result = None
+                    receipt = self.admission.recover(attempt.identity, attempt.through_turn)
+                    self._check_recovered_interruption(receipt)
+                if receipt["eventId"] != event["eventId"]:
                     raise AdmissionError(502, "Actionbase returned a receipt for a different admitted turn.")
                 observed.update(status=202, cached=receipt["cached"])
         except AdmissionError:
@@ -850,6 +889,8 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
                 body = {"error": str(error)}
                 if error.delivery_uncertain:
                     body["deliveryUncertain"] = True
+                if error.interrupted_effects is not None:
+                    body.update(interrupted=True, managedChangesPreserved=error.interrupted_effects)
                 self.json_reply(error.status, body)
             except (URLError, TimeoutError):
                 self.json_reply(HTTPStatus.SERVICE_UNAVAILABLE, {

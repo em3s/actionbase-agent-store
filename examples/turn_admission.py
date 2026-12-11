@@ -5,7 +5,7 @@ from http.client import HTTPException
 import json
 import os
 import re
-from threading import Lock
+from threading import Event, Lock, Thread
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -18,6 +18,7 @@ TOKEN_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
 MAX_RECEIPT_BYTES = 4096
 EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 OWNER_TOKEN = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
+LEASE_FIELDS = {"leaseDurationMs", "renewAfterMs"}
 
 
 class AdmissionError(RuntimeError):
@@ -41,13 +42,27 @@ def request_fingerprint(message, runtime, provider):
 
 def _failure(status, path, message):
     if status == 409:
-        if path == "claim" and message == "Turn attempt is already running":
+        if path in {"claim", "recover"} and message == "Turn attempt is already running":
             return AdmissionError(503, "This turn is still running. Reload history or retry this request.",
+                                  delivery_uncertain=True)
+        if path == "recover" and message == "Another turn attempt is unresolved":
+            return AdmissionError(503, "This turn remains pending. Reload history or retry this request.",
+                                  delivery_uncertain=True)
+        if path in {"claim", "recover"} and message == "Turn admission changed concurrently":
+            return AdmissionError(503, "Actionbase could not confirm the turn. Reload history or retry this request.",
                                   delivery_uncertain=True)
         if path == "workspace" and message != "Workspace revision changed":
             return AdmissionError(412, "This turn no longer authorizes the managed workspace edit.")
+        if path == "renew" and message == "Turn admission changed concurrently":
+            return AdmissionError(503, "Actionbase could not confirm ownership renewal.", delivery_uncertain=True)
         if path == "release" and message == "Turn attempt cannot be safely released":
             return AdmissionError(409, "The admitted turn cannot be safely released.", reason="effects")
+        if message in ("Turn attempt lease expired", "Turn attempt was interrupted"):
+            return AdmissionError(409, "The turn no longer has its execution grant.", reason="lease-ended")
+        if path in {"start", "complete"} and message in (
+            "No active turn attempt", "Turn attempt owner changed", "Turn request identity does not match",
+        ):
+            return AdmissionError(409, "The turn no longer has its execution grant.", reason="lease-ended")
         return AdmissionError(409, "Chat changed or another request owns this turn. Reload history and try again.")
     if status == 413:
         return AdmissionError(413, "The admitted turn exceeds the allowed size.")
@@ -77,7 +92,7 @@ class TurnAdmission:
         token = os.getenv(TOKEN_ENV)
         return cls(base_url, member_id, token) if token is not None else None
 
-    def _request(self, method, path, *, body=None, owner=None, limit=MAX_RECEIPT_BYTES):
+    def _request(self, method, path, *, body=None, owner=None, limit=MAX_RECEIPT_BYTES, timeout=None):
         headers = {"Authorization": f"Bearer {self._token}"}
         if owner is not None:
             headers["X-Actionbase-Owner"] = owner
@@ -90,7 +105,7 @@ class TurnAdmission:
                 raise AdmissionError(502, "Invalid admitted turn request data.") from None
         try:
             request = Request(f"{self._url}/{path}", data=data, headers=headers, method=method)
-            with build_opener(_NoRedirect()).open(request, timeout=self._timeout) as response:
+            with build_opener(_NoRedirect()).open(request, timeout=self._timeout if timeout is None else timeout) as response:
                 status, data = response.status, response.read(limit + 1)
         except HTTPError as error:
             with error:
@@ -117,18 +132,49 @@ class TurnAdmission:
     def claim(self, identity, through_turn):
         status, result = self._request("POST", "claim", body={**identity, "throughTurn": through_turn})
         if status == 200:
-            if result.get("status") == "completed":
-                return self._completed(result, through_turn)
-            if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"}
+            if result.get("status") in ("completed", "interrupted"):
+                return self._terminal(result, through_turn)
+            if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"} | LEASE_FIELDS
                     and result["status"] == "ready" and self._matches_turn(result, through_turn)
                     and isinstance(result["ownerToken"], str) and OWNER_TOKEN.fullmatch(result["ownerToken"])):
+                self._renewal_interval(result)
                 return result
         raise AdmissionError(502, "Actionbase returned an invalid turn admission grant.", delivery_uncertain=True)
 
+    def recover(self, identity, through_turn):
+        status, result = self._request("POST", "recover", body={**identity, "throughTurn": through_turn})
+        if status != 200:
+            raise AdmissionError(502, "Actionbase did not confirm the prior turn outcome.", delivery_uncertain=True)
+        return self._terminal(result, through_turn)
+
+    def _terminal(self, result, through_turn):
+        if result.get("status") == "completed":
+            return self._completed(result, through_turn)
+        if (result.keys() == {"status", "turnNumber", "hasEffects"} and result["status"] == "interrupted"
+                and type(result["turnNumber"]) is int and result["turnNumber"] == through_turn + 1
+                and type(result["hasEffects"]) is bool):
+            return result
+        raise AdmissionError(502, "Actionbase returned an invalid prior turn outcome.", delivery_uncertain=True)
+
     def start(self, identity, owner):
         status, receipt = self._request("POST", "start", body={**identity, "ownerToken": owner})
-        if status != 200 or receipt != {"status": "running"}:
+        if status != 200 or receipt.keys() != {"status"} | LEASE_FIELDS or receipt["status"] != "running":
             raise AdmissionError(502, "Actionbase did not confirm the turn execution grant.", delivery_uncertain=True)
+        return self._renewal_interval(receipt)
+
+    def renew(self, identity, owner, *, timeout):
+        status, receipt = self._request("POST", "renew", body={**identity, "ownerToken": owner},
+                                        timeout=min(timeout, self._timeout, 5))
+        if status != 200 or receipt.keys() != {"status"} | LEASE_FIELDS or receipt["status"] != "running":
+            raise AdmissionError(502, "Actionbase did not confirm turn renewal.", delivery_uncertain=True)
+        return self._renewal_interval(receipt)
+
+    @staticmethod
+    def _renewal_interval(receipt):
+        duration, interval = receipt["leaseDurationMs"], receipt["renewAfterMs"]
+        if type(duration) is not int or type(interval) is not int or not 0 < interval < duration:
+            raise AdmissionError(502, "Actionbase returned an invalid renewal schedule.", delivery_uncertain=True)
+        return interval / 1000
 
     def release(self, identity, owner):
         status, receipt = self._request("POST", "release",
@@ -203,3 +249,35 @@ class ManagedTurnWrites:
     def close(self):
         with self.lock:
             self.closed = True
+
+
+class TurnHeartbeat:
+    """Renew an executing owner and stop before the host finalizes the turn."""
+
+    def __init__(self, admission, identity, owner, interval, writes):
+        self.admission = admission
+        self.identity = identity
+        self.owner = owner
+        self.interval = interval
+        self.writes = writes
+        self.finished = Event()
+        self.fenced = Event()
+        self.thread = Thread(target=self._renew, name="agent-store-turn-renewal", daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def _renew(self):
+        while not self.finished.wait(self.interval):
+            try:
+                self.interval = self.admission.renew(self.identity, self.owner, timeout=self.interval)
+            except AdmissionError as error:
+                if error.status == 409:
+                    self.writes.close()
+                    self.fenced.set()
+                    return
+
+    def __exit__(self, *_error):
+        self.finished.set()
+        self.thread.join()

@@ -171,12 +171,22 @@ authority. Agent Store keeps request ownership and recovery state in the private
 attempt for the same member is blocked before it can call the model. Managed
 workspace and ZeroClaw memory writes from the turn require its active claim.
 
-A live owner can release a failed run for retry when it verifies the failure
-was effect-free and Actionbase has recorded no managed mutation. An abandoned
-running attempt retains its claim indefinitely, even with no recorded
-mutation. Once the completed response is durably staged, an exact retry can
-recover it without rerunning the model or managed writes. If completed nanobot
-sessions are enabled too, the staged event includes the native checkpoint.
+The authority sets the deadline. The default lease is 75 seconds, and the
+demo sends a heartbeat about every third of the lease. Set
+`ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS` on the authority to choose
+a lease from 1 to 3,600 seconds.
+
+A live owner can release a failed run after verifying that it was effect-free
+and Actionbase recorded no managed mutation. After expiry, an effect-free
+attempt can be retried with the same request ID. If Actionbase recorded a
+managed effect, recovery marks the attempt interrupted and preserves the
+stored effects. A new request with a distinct ID can then proceed at the
+same next turn number. An older running attempt with no recorded lease
+keeps its claim until the exact owner renews it or can safely release it.
+
+Exact retries can recover a durably staged response after the lease ends
+without rerunning the model or managed writes. If completed nanobot
+sessions are also enabled, the staged event includes the native checkpoint.
 
 Publication waits for Kafka acknowledgment, and the relay applies the event
 asynchronously. Recovery after an uncertain Kafka submission may publish the
@@ -194,6 +204,21 @@ with the scoped Redis streams removed.
 ```sh
 uv run --no-env-file contracts/cross_process_admission.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
+
+The crash fixture uses the same services and requires the S3 test bucket to
+be reachable before startup. It checks that heartbeats keep a live owner
+past the initial deadline, then uses `SIGKILL` to test takeover before a
+managed write and stable interruption after one. It checks that the saved
+write survives cold restart without duplication and that a read-only
+outcome check leaves a live successor's ownership intact.
+
+```sh
+uv run --no-env-file contracts/admission_crash_lease.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 --browser-channel chrome
+```
+
+The browser flag also checks the interruption notice and the next send.
+Use `--baseline` with a matched pre-lease build to reproduce the earlier
+behavior, where owner process loss blocks subsequent attempts.
 
 ## Database lifecycle
 
