@@ -35,6 +35,7 @@ from nanobot.agent.tools.runtime_control import AgentRuntimeControl
 from nanobot.config.schema import Config
 from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
 
+from browser_use_checkpoint import BrowserUseCheckpointTransport, run_snapshot_turn as run_browser_use_turn, validate_prompt
 from demo_markdown import format_history
 from mixed_checkpoint import FORMATS as MIXED_NATIVE_FORMATS, MixedCheckpointTransport
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
@@ -84,8 +85,11 @@ RUNTIME_NAMES = {
     "picoclaw": "PicoClaw",
     "hermes": "Hermes Agent",
     "nanoclaw": "NanoClaw",
+    "browser-use": "Browser Use",
 }
-CHECKPOINT_TRANSPORTS = {"nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport}
+CHECKPOINT_TRANSPORTS = {
+    "nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport, "browser-use": BrowserUseCheckpointTransport,
+}
 RUNTIME_TOOL_CAPABILITIES = {
     "nanobot": ("conversation_stats", ("live",)),
     "openclaw": ("demo__conversation_stats", ("demo", "live")),
@@ -93,6 +97,7 @@ RUNTIME_TOOL_CAPABILITIES = {
     "picoclaw": ("mcp_demo_conversation_stats", ("demo", "live")),
     "hermes": ("conversation_stats", ("demo", "live")),
     "nanoclaw": ("mcp__demo__conversation_stats", ("demo", "live")),
+    "browser-use": ("", ()),
 }
 WORKSPACE_RUNTIME_ADAPTERS = {"hermes": hermes, "openclaw": openclaw, "picoclaw": picoclaw}
 FILE_TOOL_POLICY = (
@@ -508,7 +513,7 @@ class Conversation:
     def state(self):
         with self.lock:
             self.ensure_cursor()
-            live_enabled = self.provider is not None
+            live_enabled = self.provider is not None and self.checkpoint_runtime != "browser-use"
             result = {
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
@@ -518,7 +523,10 @@ class Conversation:
                     {"id": "live", "label": "OpenAI", "enabled": live_enabled},
                     {"id": "demo", "label": "Local stub", "enabled": True},
                 ],
-                "runtimes": [self.runtime_option(name, label) for name, label in RUNTIME_NAMES.items()],
+                "runtimes": [
+                    self.runtime_option(name, label) for name, label in RUNTIME_NAMES.items()
+                    if name != "browser-use" or self.checkpoint_runtime == "browser-use"
+                ],
             }
             if self.backend != "actionbase":
                 result.update(backend=self.backend, capabilities={"graph": self.graph_enabled})
@@ -530,7 +538,7 @@ class Conversation:
         else:
             enabled = (name == self.checkpoint_runtime if self.checkpoint_runtime is not None
                        else name == "nanobot" or name in self.external_runtimes)
-        live_enabled = enabled and self.provider is not None
+        live_enabled = enabled and self.provider is not None and name != "browser-use"
         native_name, modes = RUNTIME_TOOL_CAPABILITIES[name]
         providers = [mode for mode in modes if enabled and (mode == "demo" or live_enabled)]
         tools = [{
@@ -571,6 +579,15 @@ class Conversation:
         if self.checkpoint_runtime is not None and runtime != self.checkpoint_runtime:
             label = RUNTIME_NAMES[self.checkpoint_runtime]
             raise RequestError(HTTPStatus.CONFLICT, f"Native checkpoint mode only supports {label}.")
+        if runtime == "browser-use":
+            if self.checkpoint_runtime != "browser-use":
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
+            if provider_mode != "demo":
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Select Local stub for the Browser Use fixture.")
+            try:
+                validate_prompt(message, through_turn)
+            except ValueError as error:
+                raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
         with self.lock:
             if self.admission is None:
                 self.ensure_cursor()
@@ -614,13 +631,15 @@ class Conversation:
                         restored["checkpointTurn"] = plan.checkpoint_turn
                         if runtime == "nanobot":
                             restored["gapMessages"] = len(native_gap)
-                    elif runtime == "picoclaw":
+                    elif runtime in {"picoclaw", "browser-use"}:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
                         native_state = self.checkpoints.load_chain(turn_number - 1)
                     if runtime == "picoclaw":
                         restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
                         restored["hasSummary"] = native_state is not None and bool(native_state["summary"])
+                    elif runtime == "browser-use":
+                        restored["stage"] = native_state["task"]["stage"] if native_state is not None else "new"
                     else:
                         restored["restoredTurns"] = len(native_state)
             except CheckpointError as error:
@@ -667,6 +686,11 @@ class Conversation:
                     event_id, payload, workspace_receipt, completed_turn = picoclaw.run_snapshot_turn(
                         message, history, executable, prior=native_state, provider=provider, trace=runtime_trace,
                         workspace=workspace, read_workspace=self.read_workspace, replace_workspace=write_workspace,
+                    )
+                elif self.checkpoint_runtime == "browser-use":
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt, completed_turn = run_browser_use_turn(
+                        message, executable, prior=native_state, trace=runtime_trace,
                     )
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                     _, executable = self.external_runtimes[runtime]
@@ -1095,6 +1119,8 @@ def configure_runtimes(parser, settings):
     runtimes = {}
     for setting in settings:
         name, separator, command = setting.partition("=")
+        if name == "browser-use":
+            parser.error("Browser Use requires --browser-use-python with a native Browser Use scope.")
         if not separator or name == "nanobot" or name not in RUNTIME_NAMES or name in runtimes:
             parser.error("use --runtime NAME=EXECUTABLE once per external runtime")
         executable = which(str(Path(command).expanduser())) if command else None
@@ -1134,7 +1160,7 @@ def configure_tenant_native_runtimes(parser, settings, tenants):
     for setting in settings:
         name, separator, runtime = setting.partition("=")
         if not separator or name not in tenants or name in bindings or runtime not in CHECKPOINT_TRANSPORTS:
-            parser.error("use --tenant-native-runtime NAME=nanobot|picoclaw once per configured tenant")
+            parser.error("use --tenant-native-runtime NAME=RUNTIME once per configured tenant")
         bindings[name] = runtime
     return bindings
 
@@ -1156,9 +1182,11 @@ def main():
     parser.add_argument("--native-runtime", choices=CHECKPOINT_TRANSPORTS,
                         help="Select the default checkpoint runtime. The session token alone defaults to nanobot.")
     parser.add_argument("--tenant-native-runtime", action="append", default=[], metavar="NAME=RUNTIME",
-                        help="Select nanobot or picoclaw for a configured tenant. Repeat for additional tenants.")
+                        help="Select a native checkpoint runtime for a configured tenant. Repeat for additional tenants.")
     parser.add_argument("--mixed-native", action="store_true",
                         help="Allow admitted Nanobot and PicoClaw native turns for the same Actionbase member.")
+    parser.add_argument("--browser-use-python", type=Path, metavar="PATH",
+                        help="Use an interpreter with the pinned Browser Use and Playwright packages.")
     args = parser.parse_args()
     if args.member_id is not None and not 1 <= args.member_id < 2**63:
         parser.error("member ID must be within the positive signed 64-bit range")
@@ -1190,6 +1218,13 @@ def main():
     selected_runtimes = tenant_runtimes.values() if tenant_ids else (fallback_runtime,)
     if (args.mixed_native or "picoclaw" in selected_runtimes) and "picoclaw" not in runtimes:
         parser.error("Native PicoClaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
+    if "browser-use" in selected_runtimes:
+        executable = which(str(args.browser_use_python.expanduser())) if args.browser_use_python is not None else None
+        if not executable:
+            parser.error("Native Browser Use requires an executable --browser-use-python PATH")
+        runtimes["browser-use"] = (run_browser_use_turn, str(Path(executable).absolute()))
+    elif args.browser_use_python is not None:
+        parser.error("--browser-use-python requires a native Browser Use scope")
     tenant_access = None
     if args.tenant_auth_file is not None:
         if not tenant_ids and args.member_id is None:

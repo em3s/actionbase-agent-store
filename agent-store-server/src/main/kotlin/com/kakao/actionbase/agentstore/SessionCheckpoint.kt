@@ -10,6 +10,9 @@ internal const val MAX_CHECKPOINT_EVENT_BYTES = 512 * 1024
 private const val MAX_CHECKPOINT_STATE_BYTES = 128 * 1024
 private const val NANOBOT_CHECKPOINT_FORMAT = "nanobot-0.5.0-completed-v1"
 private const val PICOCLAW_CHECKPOINT_FORMAT = "picoclaw-0.3.1-snapshot-v1"
+private const val BROWSER_USE_CHECKPOINT_FORMAT = "browser-use-1.0.12-completed-v1"
+private val BROWSER_USE_ITEM = Regex("[0-9a-f]{16}")
+private val BROWSER_USE_STAGES = setOf("catalog", "details")
 private const val MAX_PICOCLAW_MESSAGES = 1024
 private val PICOCLAW_MESSAGE_ROLES = setOf("user", "assistant", "tool")
 private const val CHECKPOINT_INDEX = "by_turn"
@@ -156,6 +159,7 @@ internal fun requireCheckpointScope(runtime: String, format: String) {
     val supportedFormat = when (runtime) {
         "nanobot" -> NANOBOT_CHECKPOINT_FORMAT
         "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT
+        "browser-use" -> BROWSER_USE_CHECKPOINT_FORMAT
         else -> null
     }
     if (format != supportedFormat) {
@@ -181,6 +185,17 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
                 (!message.has("content") || message.path("content").isTextual) &&
                 message.path("media").isEmptyOptionalArray() && message.path("attachments").isEmptyOptionalArray()
         }) { "Invalid PicoClaw checkpoint message" }
+    } else if (format == BROWSER_USE_CHECKPOINT_FORMAT) {
+        val task = state.path("task")
+        val storage = state.path("storage")
+        val item = task.path("selectedItem").textValue()
+        require(
+            state.fieldNames().asSequence().toSet() == setOf("format", "task", "storage") &&
+                task.isObject && task.fieldNames().asSequence().toSet() == setOf("stage", "selectedItem") &&
+                task.path("stage").textValue() in BROWSER_USE_STAGES &&
+                storage.isObject && storage.fieldNames().asSequence().toSet() == setOf("selectedItem") &&
+                item != null && BROWSER_USE_ITEM.matches(item) && storage.path("selectedItem").textValue() == item
+        ) { "Invalid Browser Use checkpoint snapshot" }
     }
 }
 

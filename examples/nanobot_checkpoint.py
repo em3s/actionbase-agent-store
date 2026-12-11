@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import browser_use_runtime
 from claw_adapters import picoclaw_snapshot
 from nanobot_session import (
     COMPLETED_SESSION_FORMAT,
@@ -73,6 +74,15 @@ def _pico_snapshot(state):
         raise CheckpointError(502, "invalid", "Invalid native PicoClaw checkpoint data.") from None
 
 
+def _browser_use_snapshot(state):
+    try:
+        browser_use_runtime.validate_snapshot(state)
+    except OverflowError:
+        raise CheckpointError(413, "limit", "The Browser Use checkpoint exceeds its size limit.") from None
+    except (TypeError, ValueError):
+        raise CheckpointError(502, "invalid", "The Browser Use checkpoint is invalid.") from None
+
+
 def checkpoint_attachment(runtime, state):
     if runtime == "nanobot":
         _native_turn(state)
@@ -80,6 +90,9 @@ def checkpoint_attachment(runtime, state):
     elif runtime == "picoclaw":
         _pico_snapshot(state)
         format_name = picoclaw_snapshot.FORMAT
+    elif runtime == "browser-use":
+        _browser_use_snapshot(state)
+        format_name = browser_use_runtime.FORMAT
     else:
         raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")
     return {"runtime": runtime, "format": format_name, "state": state}

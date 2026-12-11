@@ -5,6 +5,7 @@ from hmac import compare_digest
 import json
 from time import monotonic
 
+from browser_use_checkpoint import BrowserUseCheckpointTransport
 from nanobot_checkpoint import (
     MAX_DISPLAY_BYTES,
     MAX_EVENT_BYTES,
@@ -133,9 +134,15 @@ class _PostgresPicoClawCheckpoints(_PostgresCheckpointReads, PicoClawCheckpointT
     pass
 
 
+class _PostgresBrowserUseCheckpoints(_PostgresCheckpointReads, BrowserUseCheckpointTransport):
+    pass
+
+
 def postgres_checkpoints(repository, runtime):
     if runtime == "nanobot":
         return _PostgresNanobotCheckpoints(repository)
     if runtime == "picoclaw":
         return _PostgresPicoClawCheckpoints(repository)
+    if runtime == "browser-use":
+        return _PostgresBrowserUseCheckpoints(repository)
     raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")

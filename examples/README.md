@@ -271,6 +271,39 @@ nanobot. Unset it for the default multi-runtime demo. The
 [PicoClaw snapshot contract](../contracts/README.md#completed-picoclaw-sessions)
 covers token setup, upgrade requirements, and recovery checks.
 
+### Run the Browser Use catalog
+
+Install Google Chrome and prepare a Python environment for the pinned runner.
+
+```sh
+browser_use_env="$(mktemp -d)/venv"
+uv venv "$browser_use_env"
+uv pip install --python "$browser_use_env/bin/python" 'browser-use==1.0.12' 'playwright==1.65.2'
+```
+
+Use a fresh member. For Actionbase, start the [Agent Store services](../README.md#example-save-a-nanobot-turn)
+and set the same private `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` on Agent Store
+and the demo. For PostgreSQL, use the [database setup above](#run-with-postgresql).
+Run one of the following commands.
+
+```sh
+uv run --no-env-file examples/nanobot_web.py --member-id 404 \
+  --native-runtime browser-use --browser-use-python "$browser_use_env/bin/python"
+
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 404 \
+  --native-runtime browser-use --browser-use-python "$browser_use_env/bin/python"
+```
+
+In **Local stub**, send `Open the synthetic catalog.` and then
+`Continue to the selected item details.` Each step starts a fresh Chrome
+profile. The second restores the selected item from the private checkpoint.
+The trace shows the browser read and the Browser Use tool calls and results.
+
+The fixture uses a deterministic model and a read-only loopback site. It
+accepts only the two sample prompts. Live chat, external sites, login
+credentials, and work in flight are outside this mode.
+
 ### Use different native runtimes in one demo
 
 With a session token on the demo and its Agent Store authority, repeat

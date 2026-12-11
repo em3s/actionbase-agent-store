@@ -566,6 +566,45 @@ locally. The nanobot contract uses a local OpenAI-compatible fixture to check
 server-managed model settings after restart. The browser dependency is used
 only by this explicit command.
 
+### Browser Use on Actionbase and PostgreSQL
+
+Install Chrome and the pinned Browser Use interpreter using the
+[Browser Use setup](../examples/README.md#run-the-browser-use-catalog).
+The standalone contract runs the catalog and details steps in separate
+worker processes and checks tool observations and malformed checkpoint
+rejection.
+
+```sh
+python3 contracts/browser_use_runtime.py --python "$browser_use_env/bin/python"
+```
+
+For the backend contract, configure the disposable
+[Kafka, Redis, and SlateDB services](#external-kafka-worker) and set
+`ACTIONBASE_DEMO_POSTGRES_DSN` to the isolated PostgreSQL database
+described in the [PostgreSQL setup](../examples/README.md#run-with-postgresql).
+Supply an Agent Store launcher that includes Browser Use checkpoint support.
+
+```sh
+uv run --no-env-file contracts/browser_use_backend.py \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --browser-use-python "$browser_use_env/bin/python" \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 \
+  --browser-channel chrome
+```
+
+Two authenticated members run the same catalog and details prompts on
+each backend. The contract reopens each member in a fresh Chrome context
+and restarts the demo between steps. On Actionbase it also restarts Agent
+Store and clears the members' hot Redis streams. It verifies the exact
+private selection survives, rejects an out-of-order prompt and peer
+credentials, and checks that public history and traces omit the selection.
+The PostgreSQL branch points the demo at an unusable Actionbase origin
+and checks that it receives no requests. The fixture covers the fixed
+synthetic workflow in Local stub mode. Use `--layout standalone` to run the
+same steps with one member at the root URL, or `--layout both` to compare
+standalone and shared displays. Use `--store-port` and `--demo-port` if
+loopback ports 29637 and 29638 are occupied.
+
 ### Same member in two browser tabs
 
 ```sh
