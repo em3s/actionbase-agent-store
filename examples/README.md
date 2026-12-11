@@ -242,19 +242,29 @@ for deadlines and recovery behavior.
 
 ### Recover one in-flight nanobot read
 
-Use a fresh Actionbase member with fixed nanobot 0.5.0 and a configured live
-model. Give the demo and Agent Store the same
+Use a fresh member with nanobot 0.5.0 and a configured live model.
+[Live model configuration](#use-a-live-model)
+
+For Actionbase, give the demo and Agent Store the same
 `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
-`ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` before startup. Keep both tokens on
-the hosts. [Live model configuration](#use-a-live-model)
+`ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` before startup. Keep both tokens on the hosts.
 
 ```sh
 uv run examples/nanobot_web.py --member-id 106 --native-runtime nanobot \
   --recover-nanobot-read
 ```
 
+For PostgreSQL, configure the private DSN and permissions from
+[Run with PostgreSQL](#run-with-postgresql). PostgreSQL handles admission
+and checkpoint storage through the database connection.
+
+```sh
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 106 --recover-nanobot-read
+```
+
 This mode allows one managed `read_file` call per turn for `USER.md` or
-`memory/MEMORY.md`. Once Actionbase acknowledges the private checkpoint,
+`memory/MEMORY.md`. Once the repository acknowledges the private checkpoint,
 the same request can resume with the saved result without repeating the
 tool. An interruption before that acknowledgment can require another read.
 

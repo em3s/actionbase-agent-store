@@ -409,9 +409,9 @@ class Conversation:
             raise ValueError("Mixed native mode requires turn admission and its own checkpoint transport.")
         self.native_mode = self.checkpoints is not None or self.mixed_checkpoints is not None
         self.inflight_checkpoint = inflight_checkpoint
-        if inflight_checkpoint is not None and (self.backend != "actionbase" or self.admission is None
-                or self.checkpoint_runtime != "nanobot" or self.mixed_checkpoints is not None or provider is None):
-            raise ValueError("Recoverable nanobot reads require Actionbase admission, native nanobot and a live model.")
+        if inflight_checkpoint is not None and (self.admission is None or self.checkpoint_runtime != "nanobot"
+                or self.mixed_checkpoints is not None or provider is None):
+            raise ValueError("Recoverable nanobot reads require turn admission, native nanobot and a live model.")
         self.local_admission = None
         self.trace = DemoTrace(self.member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
@@ -847,7 +847,7 @@ class Conversation:
                 if error.status == 409:
                     self.local_admission = None
                 raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
-                                   "Actionbase did not confirm execution permission. Retry this request.",
+                                   f"{self.storage_name} did not confirm execution permission. Retry this request.",
                                    delivery_uncertain=True) from None
 
             writes = ManagedTurnWrites(self.admission, attempt.owner)
@@ -887,7 +887,7 @@ class Conversation:
 
     def _retry_native_read(self):
         # A saved read may survive its owner. Let the next explicit request
-        # reconsult Actionbase using the same identity after the lease expires.
+        # reconsult turn admission using the same identity after the lease expires.
         self.local_admission = None
         raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
                            "The recoverable turn is unconfirmed. Retry the same request.",
@@ -904,7 +904,7 @@ class Conversation:
             raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
         self._check_recovered_interruption(receipt)
         if receipt["eventId"] != attempt.grant["eventId"]:
-            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned a receipt for a different admitted turn.",
+            raise RequestError(HTTPStatus.BAD_GATEWAY, f"{self.storage_name} returned a receipt for a different admitted turn.",
                                delivery_uncertain=True)
         self.local_admission = None
         return self._admission_result(receipt, attempt.runtime)
@@ -929,7 +929,7 @@ class Conversation:
                                    delivery_uncertain=True) from None
             if error.status != 409:
                 raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
-                                   "Actionbase did not confirm turn release. Retry this request.",
+                                   f"{self.storage_name} did not confirm turn release. Retry this request.",
                                    delivery_uncertain=True) from None
         self.local_admission = None
         raise attempt.failure
@@ -956,11 +956,11 @@ class Conversation:
                     receipt = self.admission.recover(attempt.identity, attempt.through_turn)
                     self._check_recovered_interruption(receipt)
                 if receipt["eventId"] != event["eventId"]:
-                    raise AdmissionError(502, "Actionbase returned a receipt for a different admitted turn.")
+                    raise AdmissionError(502, f"{self.storage_name} returned a receipt for a different admitted turn.")
                 observed.update(status=202, cached=receipt["cached"])
         except AdmissionError:
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
-                               "Actionbase did not confirm the admitted turn. Reload history or retry this request.",
+                               f"{self.storage_name} did not confirm the admitted turn. Reload history or retry this request.",
                                delivery_uncertain=True) from None
         self.local_admission = None
         return self._admission_result(receipt, runtime)
@@ -1316,10 +1316,9 @@ def main():
     tenant_runtimes = {name: bindings.get(name, fallback_runtime) for name in tenant_ids}
     selected_runtimes = tenant_runtimes.values() if tenant_ids else (fallback_runtime,)
     if args.recover_nanobot_read:
-        if (args.backend != "actionbase" or args.mixed_native or runtimes
-                or set(selected_runtimes) != {"nanobot"}):
-            parser.error("--recover-nanobot-read requires Actionbase and fixed native nanobot")
-        if not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
+        if args.mixed_native or runtimes or set(selected_runtimes) != {"nanobot"}:
+            parser.error("--recover-nanobot-read requires fixed native nanobot")
+        if args.backend == "actionbase" and not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
             parser.error(f"--recover-nanobot-read requires {TOKEN_ENV} and {ADMISSION_TOKEN_ENV}")
         if provider is None or len(provider.model) > 128:
             parser.error("--recover-nanobot-read requires a configured live model name of at most 128 characters")
@@ -1350,8 +1349,9 @@ def main():
         dsn = os.getenv("ACTIONBASE_DEMO_POSTGRES_DSN")
 
         def scoped_repository(member, native_runtime):
-            return PostgresRepository(dsn, member, checkpoints_runtime=native_runtime if native_requested else None,
-                                      admission=True, mixed_native=args.mixed_native)
+            checkpoints_runtime = native_runtime if native_requested or args.recover_nanobot_read else None
+            return PostgresRepository(dsn, member, checkpoints_runtime=checkpoints_runtime, admission=True,
+                                      mixed_native=args.mixed_native, recover_nanobot_read=args.recover_nanobot_read)
     else:
         def scoped_repository(member, native_runtime):
             admission = TurnAdmission.from_environment(args.base_url, member)
@@ -1364,11 +1364,15 @@ def main():
             return ActionbaseRepository(args.base_url, member, checkpoints=checkpoints, admission=admission)
 
     def scoped_conversation(member, native_runtime):
+        repository = scoped_repository(member, native_runtime)
         inflight = None
         if args.recover_nanobot_read:
-            inflight = NanobotInflightTransport(args.base_url, member, os.environ[TOKEN_ENV],
-                                                os.environ[ADMISSION_TOKEN_ENV])
-        return Conversation(scoped_repository(member, native_runtime), runtimes, provider, inflight_checkpoint=inflight)
+            if args.backend == "postgres":
+                inflight = repository.inflight_checkpoint
+            else:
+                inflight = NanobotInflightTransport(args.base_url, member, os.environ[TOKEN_ENV],
+                                                    os.environ[ADMISSION_TOKEN_ENV])
+        return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight)
 
     conversation = None
     try:

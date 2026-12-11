@@ -57,6 +57,23 @@ def _require_pinned():
         raise ReadBoundaryError("This saved read requires Nanobot 0.5.0.")
 
 
+def checkpoint_owner_fields(identity, owner):
+    """Validate the shared host transport's identity and owner fields."""
+    if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
+            or not isinstance(identity["requestId"], str) or not re.fullmatch(REQUEST, identity["requestId"])
+            or not isinstance(identity["inputHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"])
+            or not isinstance(owner, str) or not re.fullmatch(REQUEST, owner)):
+        raise _refuse()
+    return {**identity, "ownerToken": owner}
+
+
+def _unique_object(fields):
+    value = dict(fields)
+    if len(value) != len(fields):
+        raise ValueError("Duplicate checkpoint field")
+    return value
+
+
 def _read_call(call):
     if (not isinstance(call, dict) or call.keys() != {"type", "id", "function"} or call["type"] != "function"
             or not isinstance(call["id"], str) or not re.fullmatch(REQUEST, call["id"])):
@@ -67,7 +84,7 @@ def _read_call(call):
             or len(function["arguments"]) > 512):
         raise _refuse()
     try:
-        arguments = json.loads(function["arguments"])
+        arguments = json.loads(function["arguments"], object_pairs_hook=_unique_object)
         if not isinstance(arguments, dict) or arguments.keys() != {"path"} or arguments["path"] not in SAFE_PATHS:
             raise _refuse()
     except (TypeError, ValueError, RecursionError):
@@ -75,7 +92,26 @@ def _read_call(call):
     return call["id"]
 
 
-def validate_state(state, *, event_id, original_text, model):
+def _reject_known_secrets(state, reject_secrets):
+    if (not isinstance(reject_secrets, (tuple, list))
+            or not all(isinstance(secret, str) and secret for secret in reject_secrets)):
+        raise ReadBoundaryError("Invalid native checkpoint credential policy.")
+    if not reject_secrets:
+        return
+    pending = state["pendingUser"]
+    checkpoint = state["runtimeCheckpoint"]
+    assistant = checkpoint["assistant_message"]
+    call = assistant["tool_calls"][0]
+    result = checkpoint["completed_tool_results"][0]
+    fields = (state["generation"], pending["content"], pending["timestamp"], pending["input_id"], checkpoint["model"],
+              assistant["content"] or "", call["id"], call["function"]["arguments"], result["content"])
+    for secret in reject_secrets:
+        forms = {secret, json.dumps(secret, ensure_ascii=True)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]}
+        if any(form in field for form in forms for field in fields):
+            raise ReadBoundaryError("The saved native read includes a host credential.")
+
+
+def validate_state(state, *, event_id, original_text, model, reject_secrets=()):
     """Return a detached, JSON-bounded, read-only native state."""
     if (not isinstance(event_id, str) or not re.fullmatch(REQUEST, event_id)
             or not isinstance(original_text, str) or not original_text or not isinstance(model, str)
@@ -122,7 +158,46 @@ def validate_state(state, *, event_id, original_text, model):
             raise _refuse()
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise _refuse() from None
+    _reject_known_secrets(state, reject_secrets)
     return state
+
+
+def encode_checkpoint_state(state, *, event_id, original_text, model, reject_secrets=()):
+    """Encode a validated checkpoint as canonical, bounded UTF-8 for storage."""
+    validated = validate_state(state, event_id=event_id, original_text=original_text, model=model,
+                               reject_secrets=reject_secrets)
+    return json.dumps(validated, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def decode_checkpoint_state(data, *, event_id, original_text, model, reject_secrets=()):
+    """Revalidate stored bytes without treating corruption as an absent checkpoint."""
+    try:
+        if not isinstance(data, bytes):
+            raise ValueError
+        if len(data) > MAX_STATE_BYTES:
+            raise ReadBoundaryError("The saved native read exceeds its size limit.", status=413)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+        return validate_state(value, event_id=event_id, original_text=original_text, model=model,
+                              reject_secrets=reject_secrets)
+    except ReadBoundaryError as error:
+        raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
+    except (ValueError, RecursionError):
+        raise ReadBoundaryError("The stored native read checkpoint is invalid.", status=503, preserve_attempt=True) from None
+
+
+def validate_checkpoint_envelope(reply, *, event_id, original_text, model, reject_secrets=()):
+    """Validate a private read reply, where only the explicit absent status means no checkpoint."""
+    if reply == {"status": "absent"}:
+        return None
+    if not isinstance(reply, dict) or reply.keys() != {"format", "state"} or reply["format"] != FORMAT:
+        raise ReadBoundaryError("Actionbase returned an invalid native read checkpoint.", status=503,
+                                preserve_attempt=True)
+    try:
+        state = validate_state(reply["state"], event_id=event_id, original_text=original_text, model=model,
+                               reject_secrets=reject_secrets)
+    except ReadBoundaryError as error:
+        raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
+    return {"format": FORMAT, "state": state}
 
 
 def portable_runtime(loop):
@@ -281,15 +356,6 @@ class NanobotInflightTransport:
                          "X-Actionbase-Session": f"Bearer {session_token}", "Content-Type": "application/json"}
         self._timeout = timeout
 
-    @staticmethod
-    def _authorized_body(identity, owner):
-        if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
-                or not isinstance(identity["requestId"], str) or not re.fullmatch(REQUEST, identity["requestId"])
-                or not isinstance(identity["inputHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"])
-                or not isinstance(owner, str) or not re.fullmatch(REQUEST, owner)):
-            raise _refuse()
-        return {**identity, "ownerToken": owner}
-
     def _request(self, operation, payload):
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         if len(data) > MAX_HTTP_BYTES:
@@ -314,21 +380,12 @@ class NanobotInflightTransport:
         if format_name != FORMAT:
             raise _refuse()
         state = validate_state(state, event_id=event_id, original_text=original_text, model=model)
-        payload = {**self._authorized_body(identity, owner), "state": state}
+        payload = {**checkpoint_owner_fields(identity, owner), "state": state}
         reply = await shield_and_drain(to_thread(self._request, "save", payload))
         if reply != {"status": "saved"}:
             raise ReadBoundaryError("Actionbase did not confirm the native read checkpoint.", status=503,
                                     preserve_attempt=True)
 
     def read(self, identity, owner, event_id, original_text, model):
-        reply = self._request("read", self._authorized_body(identity, owner))
-        if reply == {"status": "absent"}:
-            return None
-        if not isinstance(reply, dict) or reply.keys() != {"format", "state"} or reply["format"] != FORMAT:
-            raise ReadBoundaryError("Actionbase returned an invalid native read checkpoint.", status=503,
-                                    preserve_attempt=True)
-        try:
-            state = validate_state(reply["state"], event_id=event_id, original_text=original_text, model=model)
-        except ReadBoundaryError as error:
-            raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
-        return {"format": FORMAT, "state": state}
+        reply = self._request("read", checkpoint_owner_fields(identity, owner))
+        return validate_checkpoint_envelope(reply, event_id=event_id, original_text=original_text, model=model)

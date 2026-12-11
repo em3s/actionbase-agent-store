@@ -37,6 +37,22 @@ def initialize_admission(connection):
         )
     """)
     connection.execute("""
+        ALTER TABLE agent_demo.turn_attempts ADD COLUMN IF NOT EXISTS tool_checkpoint_digest bytea
+            CHECK (octet_length(tool_checkpoint_digest) = 32)
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS agent_demo.turn_tool_checkpoints (
+            member_id bigint PRIMARY KEY,
+            request_id text NOT NULL,
+            input_hash text NOT NULL,
+            through_turn bigint NOT NULL CHECK (through_turn >= 0),
+            event_id text NOT NULL,
+            format text NOT NULL,
+            state bytea NOT NULL CHECK (octet_length(state) BETWEEN 1 AND 65536),
+            FOREIGN KEY (member_id, request_id) REFERENCES agent_demo.turn_attempts (member_id, request_id)
+        )
+    """)
+    connection.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS turn_attempts_active_member
         ON agent_demo.turn_attempts (member_id) WHERE status IN ('ready', 'running')
     """)
@@ -96,8 +112,20 @@ class PostgresAdmission:
         if row["input_hash"] != input_hash or (through_turn is not None and row["through_turn"] != through_turn):
             raise AdmissionError(409, "Turn request identity does not match.")
 
-    def _retire(self, connection, row):
+    def _discard_checkpoint(self, connection, request_id, *, other=False):
+        relation = "<>" if other else "="
+        connection.execute(f"""
+            DELETE FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s AND request_id {relation} %s
+        """, (self.member, request_id))
+        connection.execute(f"""
+            UPDATE agent_demo.turn_attempts SET tool_checkpoint_digest = NULL
+            WHERE member_id = %s AND request_id {relation} %s AND tool_checkpoint_digest IS NOT NULL
+        """, (self.member, request_id))
+
+    def _retire(self, connection, row, *, retain_read=False):
         status = "interrupted" if row["has_effects"] else "released"
+        if not retain_read or row["has_effects"]:
+            self._discard_checkpoint(connection, row["request_id"])
         connection.execute("""
             UPDATE agent_demo.turn_attempts SET status = %s, owner_token = NULL, deadline = NULL
             WHERE member_id = %s AND request_id = %s
@@ -120,7 +148,7 @@ class PostgresAdmission:
                     return self._terminal(row)
             active = self._active(connection)
             if active is not None and not active["live"]:
-                retired = self._retire(connection, active)
+                retired = self._retire(connection, active, retain_read=active["request_id"] == request_id)
                 if retired["request_id"] == request_id and retired["status"] == "interrupted":
                     return self._terminal(retired)
                 active = None
@@ -131,6 +159,7 @@ class PostgresAdmission:
                     raise _failure(409, "claim", "Turn attempt is already running")
             if head != through_turn:
                 raise _failure(409, "claim", "Conversation head changed")
+            self._discard_checkpoint(connection, request_id, other=True)
             event_id = "attempt:" + sha256(f"{self.member}:{request_id}".encode("ascii")).hexdigest()
             owner = str(uuid4())
             connection.execute("""
@@ -153,7 +182,7 @@ class PostgresAdmission:
             if row["status"] not in ACTIVE:
                 return self._terminal(row)
             if not row["live"]:
-                return self._terminal(self._retire(connection, row))
+                return self._terminal(self._retire(connection, row, retain_read=True))
             message = "Turn attempt is already running" if row["status"] == "running" else "Another turn attempt is unresolved"
             raise _failure(409, "recover", message)
 
@@ -220,6 +249,7 @@ class PostgresAdmission:
                        "turnNumber": through_turn + 1, "cached": appended["cached"]}
             if workspace_revision is not None:
                 receipt["workspaceRevision"] = workspace_revision
+            self._discard_checkpoint(connection, request_id)
             connection.execute("""
                 UPDATE agent_demo.turn_attempts SET status = 'completed', owner_token = NULL, deadline = NULL,
                     completion_hash = %s, receipt = %s
@@ -236,6 +266,11 @@ class PostgresAdmission:
                 if workspace:
                     raise AdmissionError(412, "This turn no longer authorizes the managed workspace edit.") from None
                 raise
+            if row["tool_checkpoint_digest"] is not None or connection.execute(
+                "SELECT 1 FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s",
+                (self.member,),
+            ).fetchone() is not None:
+                raise AdmissionError(409, "Checkpointed read turns are read-only.")
             result = write(connection)
             if not deleting or result["removed"]:
                 connection.execute("""

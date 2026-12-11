@@ -453,9 +453,10 @@ and shared processes and checks recovery with Redis conversation entries cleared
 
 The [opt-in demo mode](../examples/README.md#recover-one-in-flight-nanobot-read)
 stores a private checkpoint after one managed `read_file` call finishes and
-before the next model call. Recovery requires the same admitted request ID and
-input after lease expiry. The new owner resumes from the saved tool result.
-Before the durable boundary, another read may be necessary.
+before the next model call on Actionbase or PostgreSQL. Recovery requires the
+same admitted request ID and input after lease expiry. The new owner resumes
+from the saved tool result. Before the durable boundary, another read may be
+necessary.
 
 Use the [external worker test services](#external-kafka-worker) and a
 launcher built with tool checkpoint support. The
@@ -467,18 +468,29 @@ python3 -B contracts/turn_tool_checkpoint.py \
   --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
 
-The [browser contract](nanobot_inflight_browser.py) uses a deterministic
-local model endpoint. It kills the demo after the checkpoint is saved,
-changes the workspace value, clears the hot stream, and restarts the demo
-and Actionbase. It checks that a same-ID retry sends the original tool result
-to the model, completes one logical turn, and leaves private checkpoint data
-out of public projections.
+The Chrome fixture uses a deterministic local model endpoint. On both
+backends it kills the demo after the checkpoint is saved, restarts the demo,
+and changes the workspace value. It retries the original request after
+lease expiry. The fixture checks that the model gets the prior tool result
+without another tool call, the chat gains one turn, a separate member stays
+isolated, and public projections omit the private checkpoint.
+
+The Actionbase branch also restarts Agent Store and clears the member's
+Redis stream. The PostgreSQL branch keeps the database running and checks
+that the checkpoint survives the demo crash, the database clock expires
+the lease, and completion clears the owner and in-flight checkpoint. It
+checks that the PostgreSQL-only demo sends no requests to Actionbase.
+[Browser contract](nanobot_inflight_browser.py)
+
+Set `ACTIONBASE_DEMO_POSTGRES_DSN` to an
+[isolated test database](../examples/README.md#run-with-postgresql).
+Run both branches to compare their recovered conversations.
 
 ```sh
 uv run --no-env-file contracts/nanobot_inflight_browser.py \
   --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
   --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 \
-  --browser-channel chrome
+  --backend both --browser-channel chrome
 ```
 
 ## Completed PicoClaw sessions

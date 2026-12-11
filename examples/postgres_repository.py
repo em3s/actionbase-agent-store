@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 import re
 
 from repository import RepositoryError
@@ -112,9 +113,12 @@ class PostgresRepository:
     checkpoints = None
     admission = None
 
-    def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False, mixed_native=False):
+    def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False, mixed_native=False,
+                 recover_nanobot_read=False, inflight_secrets=()):
         if mixed_native and (not admission or checkpoints_runtime is not None):
             raise RepositoryError(400, "Mixed native checkpoints require admission and their own restore mode.")
+        if recover_nanobot_read and (not admission or mixed_native or checkpoints_runtime != "nanobot"):
+            raise RepositoryError(400, "Native read recovery requires Nanobot checkpoint admission.")
         self.member_id = checked_int(member_id, 1, MAX_BIGINT, "member ID")
         if not dsn:
             raise RepositoryError(400, "Set ACTIONBASE_DEMO_POSTGRES_DSN for PostgreSQL.")
@@ -126,6 +130,7 @@ class PostgresRepository:
         self.dsn = dsn
         self.checkpoints = None
         self.mixed_checkpoints = None
+        self.inflight_checkpoint = None
         self.admission = None
         if mixed_native:
             from postgres_checkpoints import PostgresMixedCheckpoints
@@ -139,6 +144,17 @@ class PostgresRepository:
             from postgres_admission import PostgresAdmission
 
             self.admission = PostgresAdmission(self)
+        if recover_nanobot_read:
+            from postgres_inflight import PostgresInflightCheckpoint
+
+            try:
+                password = psycopg.conninfo.conninfo_to_dict(dsn).get("password")
+            except psycopg.Error:
+                raise RepositoryError(400, "Configure a valid PostgreSQL DSN.") from None
+            passwords = tuple(value for value in (password, os.getenv("PGPASSWORD")) if value)
+            self.inflight_checkpoint = PostgresInflightCheckpoint(
+                self.admission, reject_secrets=(*inflight_secrets, *passwords),
+            )
         self.initialize()
 
     @contextmanager
