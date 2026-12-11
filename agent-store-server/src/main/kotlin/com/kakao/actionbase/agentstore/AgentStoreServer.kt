@@ -240,7 +240,10 @@ private fun route(
             if (method != "POST") throw HttpFailure(405, "Method not allowed")
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
             if (relayFailed && action != "release") throw HttpFailure(503, "Kafka relay stopped")
-            return endpoint.call(member, action, exchange.body(conversationEventReader, MAX_ADMISSION_REQUEST_BYTES))
+            val sessionAuthorized = action == "tail" &&
+                checkpointEndpoint?.authorized(exchange.requestHeaders["X-Actionbase-Session"]?.singleOrNull()) == true
+            return endpoint.call(member, action, exchange.body(conversationEventReader, MAX_ADMISSION_REQUEST_BYTES),
+                sessionAuthorized)
         } catch (failure: HttpFailure) {
             throw failure
         } catch (_: JsonProcessingException) {

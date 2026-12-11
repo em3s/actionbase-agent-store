@@ -478,6 +478,21 @@ uv run --no-env-file contracts/native_picoclaw_browser.py \
   --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
 
+### Fenced durable history
+
+```sh
+python3 -B contracts/conversation_tail.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+The private tail requires both the admission and session credentials and the
+live owner of the member's admitted turn. The admitted watermark anchors
+backwards paging with an exclusive cursor. A page returns the matching native
+checkpoint and its newer durable display turns, or a display page and the
+cursor to continue looking. A head present only in Kafka or the Redis cache
+returns HTTP 503 until durable apply. The contract checks this storage
+behavior with both formats and a cold restart. This contract covers the durable
+read boundary.
+
 ## Shared native sessions by tenant
 
 A [shared demo](../examples/README.md#use-different-native-runtimes-in-one-demo)

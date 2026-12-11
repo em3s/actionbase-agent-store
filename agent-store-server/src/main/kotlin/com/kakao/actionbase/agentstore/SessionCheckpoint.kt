@@ -152,7 +152,7 @@ internal class SessionCheckpointEndpoint(
     }
 }
 
-private fun requireCheckpointScope(runtime: String, format: String) {
+internal fun requireCheckpointScope(runtime: String, format: String) {
     val supportedFormat = when (runtime) {
         "nanobot" -> NANOBOT_CHECKPOINT_FORMAT
         "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT

@@ -57,7 +57,7 @@ internal class TurnAdmission(
 
     fun authorized(header: String?): Boolean = authorization.authorized(header)
 
-    fun call(member: String, action: String, body: JsonNode): Map<String, Any> {
+    fun call(member: String, action: String, body: JsonNode, sessionAuthorized: Boolean = false): Map<String, Any?> {
         val id = positiveMemberId(member)
         val scope = Member(id)
         return locks[(id % locks.size).toInt()].withLock {
@@ -66,6 +66,7 @@ internal class TurnAdmission(
                 "recover" -> recover(scope, body)
                 "start" -> start(scope, body)
                 "renew" -> renew(scope, body)
+                "tail" -> tail(scope, body, sessionAuthorized)
                 "complete" -> complete(scope, body)
                 "release" -> release(scope, body)
                 else -> throw HttpFailure(404, "Unknown admission route")
@@ -206,6 +207,40 @@ internal class TurnAdmission(
             }
         }
         throw HttpFailure(409, "Turn admission changed concurrently")
+    }
+
+    private fun tail(scope: Member, body: JsonNode, sessionAuthorized: Boolean): Map<String, Any?> {
+        if (!checkpointsEnabled) throw HttpFailure(404, "Unknown route")
+        val fields = ownerFields + setOf("throughTurn", "runtime", "format")
+        requireFields(body, if (body.has("beforeTurn")) fields + "beforeTurn" else fields)
+        val cursor = body.path("throughTurn")
+        require(cursor.isIntegralNumber && cursor.canConvertToLong() && cursor.longValue() in 0 until Long.MAX_VALUE) {
+            "Invalid admission turn cursor"
+        }
+        val through = cursor.longValue()
+        val before = body.get("beforeTurn")?.let {
+            require(it.isIntegralNumber && it.canConvertToLong() && it.longValue() in 2..through) {
+                "Invalid durable tail cursor"
+            }
+            it.longValue()
+        }
+        val runtime = body.text("runtime")
+        val format = body.text("format")
+
+        fun requireOwner() {
+            val active = scope.owned(body)
+            if (active.attempt.status !in renewablePhases || active.attempt.throughTurn != through) {
+                throw HttpFailure(409, "Durable tail does not match its admission")
+            }
+            requireLiveLease(scope.lease(active))
+        }
+
+        requireOwner()
+        if (!sessionAuthorized) throw HttpFailure(401, "Session authentication required")
+        requireCheckpointScope(runtime, format)
+        val result = readConversationTail(turns, checkpoints, scope.id, through, before, runtime, format)
+        requireOwner()
+        return result
     }
 
     private fun release(scope: Member, body: JsonNode): Map<String, Any> {
