@@ -1,12 +1,21 @@
 """Member-scoped repository contract and the Actionbase HTTP implementation."""
 
 from http import HTTPStatus
+from http.client import HTTPException
+import json
 from typing import Protocol
 from urllib.error import HTTPError
 from urllib.parse import urlencode
+from urllib.request import urlopen
 
 from claw_adapters.zeroclaw_memory import ActionbaseMemory, ZeroClawMemoryError
 from nanobot_turn import request
+
+
+HISTORY_LIMIT = 16
+HISTORY_MAX_BYTES = 1024 * 1024
+HISTORY_ROW_BUDGET = HISTORY_MAX_BYTES - 1024
+HISTORY_MAX_TURN = 2**63 - 1
 
 
 class RepositoryError(Exception):
@@ -18,12 +27,20 @@ class RepositoryError(Exception):
         self.delivery_uncertain = delivery_uncertain
 
 
+def history_page_end(through_turn, before_turn):
+    if (type(through_turn) is not int or not 0 <= through_turn <= HISTORY_MAX_TURN
+            or (before_turn is not None and (type(before_turn) is not int or not 2 <= before_turn <= through_turn))):
+        raise RepositoryError(400, "Invalid conversation history cursor.")
+    return through_turn if before_turn is None else before_turn - 1
+
+
 class MemberRepository(Protocol):
     backend: str
     member_id: int
 
     def head(self) -> int: ...
     def read_window(self, through_turn: int, limit: int, *, trace_turn: int | None = None) -> tuple[int, dict]: ...
+    def read_history(self, through_turn: int, before_turn: int | None = None) -> dict: ...
     def append(self, event: dict, checkpoint: dict | None = None) -> tuple[int, dict]: ...
     def read_workspace(self) -> dict: ...
     def replace_workspace(self, snapshot: dict) -> dict: ...
@@ -61,6 +78,47 @@ class ActionbaseRepository:
         path = self.turn_window_path(through_turn, limit)
         headers = {"X-Actionbase-Trace-Turn": str(trace_turn)} if trace_turn is not None else None
         return request(f"{self._base}{path}", headers=headers)
+
+    def read_history(self, through_turn, before_turn=None):
+        end = history_page_end(through_turn, before_turn)
+        params = {"limit": HISTORY_LIMIT, "throughTurn": through_turn}
+        if before_turn is not None:
+            params["beforeTurn"] = before_turn
+        url = f"{self._base}{self._conversation_path}/history?{urlencode(params)}"
+        try:
+            with urlopen(url, timeout=10) as response:
+                encoded = response.read(HISTORY_MAX_BYTES + 1)
+                if response.status != 200 or len(encoded) > HISTORY_MAX_BYTES:
+                    raise ValueError("Invalid history response")
+            page = json.loads(encoded.decode("utf-8"))
+        except HTTPError as error:
+            error.close()
+            if error.code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+                raise RepositoryError(413, "A conversation turn exceeds the history page limit.") from None
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.") from None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.") from None
+
+        if (not isinstance(page, dict) or page.keys() != {"throughTurn", "beforeTurn", "turns"}
+                or type(page["throughTurn"]) is not int or page["throughTurn"] != through_turn
+                or not isinstance(page["turns"], list) or len(page["turns"]) > min(HISTORY_LIMIT, end)
+                or bool(page["turns"]) != bool(end)):
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.")
+        rows = page["turns"]
+        first = end - len(rows) + 1
+        ids = set()
+        for ordinal, row in enumerate(rows, first):
+            if (not isinstance(row, dict) or row.keys() != {"turn", "eventId", "payload"}
+                    or type(row["turn"]) is not int or row["turn"] != ordinal
+                    or not isinstance(row["eventId"], str) or not row["eventId"]
+                    or row["eventId"] in ids or not isinstance(row["payload"], dict)):
+                raise RepositoryError(503, "Conversation history is temporarily unavailable.")
+            ids.add(row["eventId"])
+        expected = first if rows and first > 1 else None
+        actual = page["beforeTurn"]
+        if actual != expected or (actual is not None and type(actual) is not int):
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.")
+        return page
 
     def append(self, event, checkpoint=None):
         if self.checkpoints is not None:

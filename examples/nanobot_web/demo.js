@@ -1,6 +1,10 @@
 const form = document.querySelector("#composer");
 const message = document.querySelector("#message");
 const messages = document.querySelector("#messages");
+const olderMessages = document.querySelector("#older-messages");
+const historyControls = document.querySelector("#history-controls");
+const loadOlder = document.querySelector("#load-older");
+const historyStatus = document.querySelector("#history-status");
 const member = document.querySelector("#member");
 const send = document.querySelector("#send");
 const reload = document.querySelector("#reload");
@@ -23,6 +27,12 @@ let runtimeMetadata = new Map();
 let providerModes = [{id: "demo", label: "Local stub", enabled: true}];
 let defaultProvider = "demo";
 let selectedProvider;
+let historyScope;
+let currentTurns = [];
+let olderTurns = [];
+let historyThroughTurn = null;
+let nextHistoryBefore;
+let historyRequest;
 
 const traceStatus = document.querySelector("#trace-status");
 const traceTurnTabs = document.querySelector("#trace-turn-tabs");
@@ -111,6 +121,7 @@ function setBusy(value) {
   provider.disabled = busy || throughTurn === null;
   reload.disabled = busy;
   message.readOnly = busy;
+  updateHistoryControls();
 }
 
 function setStatus(text, error = false) {
@@ -606,25 +617,159 @@ function reconcileSubmittedMessage(state) {
   pendingTurn = undefined;
 }
 
-function render(turns) {
-  const history = document.createDocumentFragment();
+function appendTurnBubbles(fragment, turns) {
   for (const turn of turns) {
     const id = turn.payload.runtime ?? "nanobot";
     const label = id === "nanobot" ? "Nanobot" : runtimeLabels.get(id) ?? "Agent";
-    for (const row of turn.payload.messages) {
-      history.append(messageBubble(row, label));
+    for (const [index, row] of turn.payload.messages.entries()) {
+      const bubble = messageBubble(row, label);
+      bubble.dataset.eventId = turn.eventId;
+      bubble.dataset.turn = turn.turn;
+      bubble.dataset.messageIndex = index;
+      fragment.append(bubble);
     }
   }
+}
+
+function historyCursor(value) {
+  return typeof value === "string" && /^[1-9][0-9]{0,18}$/.test(value);
+}
+
+function updateHistoryControls() {
+  const more = historyThroughTurn !== null && nextHistoryBefore !== null;
+  loadOlder.hidden = !more;
+  loadOlder.setAttribute("aria-disabled", String(busy || historyRequest !== undefined));
+  historyControls.hidden = !more && !historyStatus.textContent;
+}
+
+function setHistoryStatus(text, error = false) {
+  historyStatus.textContent = text;
+  historyStatus.classList.toggle("error", error);
+}
+
+function cancelOlderRequest() {
+  if (!historyRequest) return;
+  historyRequest.abort();
+  historyRequest = undefined;
+  setHistoryStatus("");
+  updateHistoryControls();
+}
+
+function visibleMessage() {
+  const top = messages.getBoundingClientRect().top;
+  for (const bubble of messages.querySelectorAll(".message[data-event-id]")) {
+    const bounds = bubble.getBoundingClientRect();
+    if (bounds.bottom > top) return {bubble, top: bounds.top};
+  }
+  return null;
+}
+
+function restoreMessagePosition(anchor, bubble) {
+  messages.scrollTop += bubble.getBoundingClientRect().top - anchor.top;
+}
+
+function updateHistory(state) {
+  const scope = `${state.backend ?? "actionbase"}:${state.memberId}`;
+  const next = state.turns;
+  const previous = [...olderTurns, ...currentTurns];
+  const first = next.length ? previous.findIndex((turn) => turn.eventId === next[0].eventId) : -1;
+  const overlaps = historyScope === scope && first >= 0 && previous.length - first <= next.length
+    && previous.slice(first).every((turn, index) => turn.eventId === next[index].eventId);
+  if (overlaps) {
+    olderTurns = previous.slice(0, first);
+  } else {
+    cancelOlderRequest();
+    if (historyScope !== undefined && historyScope !== scope) pendingTurn = undefined;
+    olderTurns = [];
+    historyThroughTurn = historyCursor(state.historyThroughTurn) ? state.historyThroughTurn : null;
+    nextHistoryBefore = undefined;
+    setHistoryStatus("");
+  }
+  currentTurns = next;
+  historyScope = scope;
+  updateHistoryControls();
+  return overlaps;
+}
+
+async function loadEarlierTurns() {
+  if (busy || historyRequest || historyThroughTurn === null || nextHistoryBefore === null) return;
+  const request = new AbortController();
+  const anchorThrough = historyThroughTurn;
+  const before = nextHistoryBefore;
+  historyRequest = request;
+  setHistoryStatus("Loading earlier turns…");
+  updateHistoryControls();
+  const query = new URLSearchParams({throughTurn: anchorThrough});
+  if (before !== undefined) query.set("beforeTurn", before);
+  try {
+    const page = await call(`api/history?${query}`, {signal: request.signal});
+    if (historyRequest !== request) return;
+    if (page?.throughTurn !== anchorThrough || !Array.isArray(page.turns)
+      || (page.beforeTurn !== null && (!historyCursor(page.beforeTurn)
+        || BigInt(page.beforeTurn) > BigInt(anchorThrough)
+        || (before !== undefined && BigInt(page.beforeTurn) >= BigInt(before))))
+      || page.turns.some((turn) => typeof turn?.eventId !== "string")) {
+      throw new Error("The earlier history page is unavailable.");
+    }
+    const seen = new Set([...olderTurns, ...currentTurns].map((turn) => turn.eventId));
+    const added = [];
+    for (const turn of page.turns) {
+      if (seen.has(turn.eventId)) continue;
+      seen.add(turn.eventId);
+      added.push(turn);
+    }
+    const anchor = visibleMessage();
+    const focused = document.activeElement === loadOlder;
+    const fragment = document.createDocumentFragment();
+    appendTurnBubbles(fragment, added);
+    olderTurns = [...added, ...olderTurns];
+    olderMessages.prepend(fragment);
+    olderMessages.hidden = !olderTurns.length;
+    nextHistoryBefore = page.beforeTurn;
+    if (page.beforeTurn === null) {
+      setHistoryStatus("Start of conversation.");
+    } else {
+      setHistoryStatus(`${added.length} earlier ${added.length === 1 ? "turn" : "turns"} loaded.`);
+    }
+    updateHistoryControls();
+    if (anchor) {
+      restoreMessagePosition(anchor, anchor.bubble);
+      if (focused) {
+        anchor.bubble.tabIndex = -1;
+        anchor.bubble.focus({preventScroll: true});
+      }
+    }
+  } catch {
+    if (historyRequest === request) setHistoryStatus("Earlier turns could not load. Please try again.", true);
+  } finally {
+    if (historyRequest === request) {
+      historyRequest = undefined;
+      updateHistoryControls();
+    }
+  }
+}
+
+function render(anchor) {
+  const older = document.createDocumentFragment();
+  appendTurnBubbles(older, olderTurns);
+  olderMessages.replaceChildren(older);
+  olderMessages.hidden = !olderTurns.length;
+  const history = document.createDocumentFragment();
+  appendTurnBubbles(history, currentTurns);
   if (pendingTurn) {
     history.append(pendingTurn.bubble);
-  } else if (!turns.length) {
+  } else if (!currentTurns.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No turns yet. Send your first message below.";
     history.append(empty);
   }
-  messages.replaceChildren(history);
-  messages.scrollTop = messages.scrollHeight;
+  messages.replaceChildren(historyControls, olderMessages, history);
+  const bubble = anchor && Array.from(messages.querySelectorAll(".message[data-event-id]")).find((row) =>
+    row.dataset.eventId === anchor.bubble.dataset.eventId
+    && row.dataset.messageIndex === anchor.bubble.dataset.messageIndex);
+  if (bubble) restoreMessagePosition(anchor, bubble);
+  else messages.scrollTop = messages.scrollHeight;
 }
 
 function renderBackend(state) {
@@ -645,7 +790,8 @@ function renderBackend(state) {
   if (graphChanged && !databaseView.hidden) openExplorer();
 }
 
-async function refresh() {
+async function refresh({followLatest = false} = {}) {
+  cancelOlderRequest();
   setStatus("Reading history…");
   const attempts = 8;
   let state;
@@ -658,6 +804,9 @@ async function refresh() {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
+  const nearEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 32;
+  const anchor = !followLatest && !nearEnd ? visibleMessage() : null;
+  const overlaps = updateHistory(state);
   renderBackend(state);
   throughTurn = state.throughTurn;
   literalInput = state.literalInput === true;
@@ -666,13 +815,13 @@ async function refresh() {
   providerModes = state.providerModes ?? providerModes;
   defaultProvider = state.defaultProvider ?? "demo";
   renderRuntimes(state.runtimes);
-  render(state.turns);
+  render(overlaps ? anchor : null);
   if (traceMode === "agent") renderAgentActivity();
   const count = state.turns.length;
   if (pendingTurn?.delivery === "accepted") {
     setStatus("Turn accepted. Reload history to see the reply.");
   } else {
-    setStatus(`${count} ${count === 1 ? "turn" : "turns"} from ${backendSource === "Actionbase" ? "Agent Store" : backendSource}.`);
+    setStatus(`${count} recent ${count === 1 ? "turn" : "turns"} from ${backendSource === "Actionbase" ? "Agent Store" : backendSource}.`);
   }
 }
 
@@ -711,6 +860,7 @@ form.addEventListener("submit", async (event) => {
     crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
   setBusy(true);
+  cancelOlderRequest();
   showSubmittedMessage(request);
   expectedTraceTurn = throughTurn + 1;
   activeTraceTurn = expectedTraceTurn;
@@ -731,7 +881,7 @@ form.addEventListener("submit", async (event) => {
     throughTurn = result.throughTurn;
     setDelivery("accepted", "Sent · Waiting for history");
     if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
-    await refresh();
+    await refresh({followLatest: true});
     if (!pendingTurn && Number.isSafeInteger(result.workspaceRevision)) {
       setStatus(`Workspace saved to ${backendSource} · Revision ${result.workspaceRevision}`);
     }
@@ -1242,6 +1392,7 @@ reload.addEventListener("click", async () => {
   await load();
   refreshTrace();
 });
+loadOlder.addEventListener("click", loadEarlierTurns);
 runtime.addEventListener("change", updateRuntime);
 provider.addEventListener("change", () => {
   selectedProvider = provider.value;

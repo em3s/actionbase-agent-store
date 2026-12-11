@@ -70,6 +70,7 @@ fun main(args: Array<String>) {
     val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
     val catalog = MetadataCatalog(storage)
     catalog.installManagedSchema()
+    val history = ConversationHistory(ConversationTurnTable(storage))
     val workspaces = AgentWorkspace(storage, catalog)
     val memories = AgentMemory(storage, catalog)
     val conversationHead = ConversationHead(storage, relaySettings?.let {
@@ -112,7 +113,7 @@ fun main(args: Array<String>) {
             try {
                 val response = route(
                     exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead,
-                    ingress, externalApply, workspaces, memories, conversationHead, checkpointEndpoint, admission,
+                    ingress, externalApply, workspaces, memories, conversationHead, history, checkpointEndpoint, admission,
                 )
                 if (response is StatusResponse) {
                     val body = response.body
@@ -185,6 +186,7 @@ private fun route(
     workspaces: AgentWorkspace,
     memories: AgentMemory,
     conversationHead: ConversationHead,
+    history: ConversationHistory,
     checkpointEndpoint: SessionCheckpointEndpoint?,
     admission: TurnAdmission?,
 ): Any {
@@ -314,6 +316,11 @@ private fun route(
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
             return StatusResponse(202, writer.append(path[3], exchange.body(conversationEventReader)))
         }
+    }
+    if (path.size == 5 && path.take(3) == listOf("agent-store", "v1", "conversations") && path[4] == "history") {
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        if (method != "GET") throw HttpFailure(405, "Method not allowed")
+        return history.read(path[3], exchange.queryParameters(rejectDuplicates = true))
     }
     if (method == "GET" && path.size == 5 && path.take(3) ==
         listOf("agent-store", "v1", "conversations") && path[4] == "head"

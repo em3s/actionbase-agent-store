@@ -7,7 +7,7 @@ import json
 import os
 import re
 
-from repository import RepositoryError
+from repository import HISTORY_LIMIT, HISTORY_ROW_BUDGET, RepositoryError, history_page_end
 from runtime_workspace import decode_workspace
 
 
@@ -227,6 +227,30 @@ class PostgresRepository:
             raise RepositoryError(503, "Recent turns are temporarily unavailable.")
         return 200, {"turns": [{"turn": turn, "eventId": event_id, "payload": json.loads(payload)}
                                for turn, event_id, payload in rows]}
+
+    def read_history(self, through_turn, before_turn=None):
+        end = history_page_end(through_turn, before_turn)
+        if through_turn > self.head():
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.")
+        if end == 0:
+            return {"throughTurn": through_turn, "beforeTurn": None, "turns": []}
+        try:
+            _, window = self.read_window(end, HISTORY_LIMIT)
+            remaining = HISTORY_ROW_BUDGET
+            kept = []
+            for row in reversed(window["turns"]):
+                encoded = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+                size = len(encoded) + 1
+                if size > remaining:
+                    if not kept:
+                        raise RepositoryError(413, "A conversation turn exceeds the history page limit.")
+                    break
+                kept.append(row)
+                remaining -= size
+        except (ValueError, RecursionError):
+            raise RepositoryError(503, "Conversation history is temporarily unavailable.") from None
+        oldest = kept[-1]["turn"]
+        return {"throughTurn": through_turn, "beforeTurn": oldest if oldest > 1 else None, "turns": kept[::-1]}
 
     def append(self, event, checkpoint=None):
         if self.admission is not None:

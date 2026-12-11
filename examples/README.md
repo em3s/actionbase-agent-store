@@ -64,6 +64,11 @@ Open `http://127.0.0.1:8090`. Choose **Local stub**, send a message, then ask
 what you said. Press Enter to send or Shift+Enter for a newline. Reload
 history to read the stored conversation through Agent Store.
 
+Scroll to the top of the chat and select **Load older turns** to read
+earlier saved exchanges. Each page is anchored to the same point in the
+durable conversation, so new replies do not move the older pages. Paging
+does not change the context sent to the model or the trace view.
+
 ### Run with PostgreSQL
 
 Use an existing PostgreSQL database and a role that can create the

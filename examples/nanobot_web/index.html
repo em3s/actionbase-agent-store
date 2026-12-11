@@ -26,6 +26,11 @@
           <span class="chip" id="runtime-note">Local stub</span>
         </div>
         <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
+          <div class="history-controls" id="history-controls" hidden>
+            <button type="button" class="secondary" id="load-older">Load older turns</button>
+            <span id="history-status" role="status"></span>
+          </div>
+          <div id="older-messages" class="older-messages" aria-live="off" hidden></div>
           <p class="empty">Loading history…</p>
         </div>
         <form id="composer">

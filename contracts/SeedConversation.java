@@ -1,6 +1,7 @@
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kakao.actionbase.agentstore.ExternalStorageKt;
+import com.kakao.actionbase.agentstore.ConversationIngressKt;
 import com.kakao.actionbase.agentstore.AgentStoreStorage;
 import com.kakao.actionbase.agentstore.StorageRow;
 import redis.clients.jedis.JedisPooled;
@@ -22,15 +23,19 @@ class SeedConversation {
         String redisUri = System.getenv("ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI");
         byte[] range = "conversation\0".getBytes(StandardCharsets.UTF_8);
 
-        try (JedisPooled redis = new JedisPooled(URI.create(redisUri));
-             AgentStoreStorage slate = ExternalStorageKt.createStorage("slatedb")) {
-            for (JsonNode record : fixture.get("hot")) {
-                long member = record.get("memberId").longValue();
-                long turn = record.get("turnNumber").longValue();
-                String key = prefix + ":member:" + member;
-                redis.xadd(key, new StreamEntryID(turn, 1), Map.of("event", json.writeValueAsString(record)));
-                redis.expire(key, 3600);
+        if (!fixture.get("hot").isEmpty()) {
+            try (JedisPooled redis = new JedisPooled(URI.create(redisUri))) {
+                for (JsonNode record : fixture.get("hot")) {
+                    long member = record.get("memberId").longValue();
+                    long turn = record.get("turnNumber").longValue();
+                    String key = prefix + ":member:" + member;
+                    redis.xadd(key, new StreamEntryID(turn, 1), Map.of("event", json.writeValueAsString(record)));
+                    redis.expire(key, 3600);
+                }
             }
+        }
+        String mode = args.length == 0 ? "slatedb" : args[0];
+        try (AgentStoreStorage storage = ExternalStorageKt.createStorage(mode)) {
             List<StorageRow> rows = new ArrayList<>();
             for (JsonNode record : fixture.get("cold")) {
                 byte[] key = ByteBuffer.allocate(range.length + 2 * Long.BYTES)
@@ -38,7 +43,10 @@ class SeedConversation {
                     .putLong(record.get("turnNumber").longValue()).array();
                 rows.add(new StorageRow(key, json.writeValueAsBytes(record)));
             }
-            slate.write(rows, List.of());
+            if (!rows.isEmpty()) storage.write(rows, List.of());
+            if (fixture.has("indexed")) {
+                ConversationIngressKt.applyRelayTurns(json.writeValueAsBytes(fixture.get("indexed")), storage);
+            }
         }
     }
 }

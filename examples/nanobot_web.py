@@ -51,7 +51,7 @@ from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
 from openclaw_checkpoint import OpenClawCheckpointTransport
-from repository import ActionbaseRepository, MemberRepository, RepositoryError, RepositoryMemory
+from repository import ActionbaseRepository, MemberRepository, RepositoryError, RepositoryMemory, history_page_end
 from runtime_adapter import RuntimeTurn, StorageProfile, WorkspaceAccess, bind_completed_adapter, require_storage
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
@@ -473,6 +473,23 @@ def explorer_parameters(query):
         raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer parameters.") from None
 
 
+def history_parameters(query):
+    if len(query) > 64:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid conversation history cursor.")
+    params = {}
+    for item in query.split("&"):
+        name, separator, value = item.partition("=")
+        if (name not in {"throughTurn", "beforeTurn"} or name in params or not separator
+                or not re.fullmatch(r"0|[1-9][0-9]{0,18}", value)):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid conversation history cursor.")
+        params[name] = int(value)
+    if "throughTurn" not in params:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid conversation history cursor.")
+    through, before = params["throughTurn"], params.get("beforeTurn")
+    history_page_end(through, before)
+    return through, before
+
+
 class Conversation:
     def __init__(self, repository: MemberRepository, external_runtimes=None, provider=None, *,
                  inflight_checkpoint=None, recovery_mode=None, service_keyed_memory=False, calendar_callback=None,
@@ -715,11 +732,14 @@ class Conversation:
     def state(self):
         with self.lock:
             self.ensure_cursor()
+            turns = self.read_window()
+            oldest = turns[0]["turn"] if turns else 0
             live_enabled = self.provider is not None and self.checkpoint_runtime != "browser-use"
             result = {
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
-                "turns": format_history(self.read_window()),
+                "turns": format_history(turns),
+                "historyThroughTurn": str(oldest - 1) if oldest > 1 else None,
                 "defaultProvider": "live" if live_enabled else "demo",
                 "providerModes": [
                     {"id": "live", "label": "OpenAI", "enabled": live_enabled},
@@ -735,6 +755,28 @@ class Conversation:
             if self.checkpoint_runtime == "zeroclaw":
                 result["literalInput"] = True
             return result
+
+    def history(self, query):
+        through, before = history_parameters(query)
+        page = self.repository.read_history(through, before)
+        display = []
+        for turn in page["turns"]:
+            payload = turn["payload"]
+            source = payload.get("messages")
+            messages = [
+                {"role": row["role"], "content": row["content"]}
+                for row in source
+                if isinstance(row, dict) and row.get("role") in ("user", "assistant")
+                and isinstance(row.get("content"), str)
+            ] if isinstance(source, list) else []
+            visible = {"messages": messages}
+            runtime = payload.get("runtime")
+            if isinstance(runtime, str) and runtime in RUNTIME_NAMES:
+                visible["runtime"] = runtime
+            display.append({"turn": turn["turn"], "eventId": turn["eventId"], "payload": visible})
+        return {"throughTurn": str(page["throughTurn"]),
+                "beforeTurn": str(page["beforeTurn"]) if page["beforeTurn"] is not None else None,
+                "turns": format_history(display)}
 
     def runtime_option(self, name, label):
         if self.mixed_checkpoints is not None:
@@ -1350,6 +1392,8 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
                     return
                 if path == "/api/state":
                     self.json_reply(HTTPStatus.OK, scoped.state())
+                elif path.partition("?")[0] == "/api/history":
+                    self.json_reply(HTTPStatus.OK, scoped.history(path.partition("?")[2]))
                 elif path == "/api/workspace":
                     self.json_reply(HTTPStatus.OK, scoped.read_workspace())
                 elif path.partition("?")[0] == "/api/explorer":

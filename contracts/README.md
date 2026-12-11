@@ -127,6 +127,38 @@ contract uses latch-controlled readers to verify concurrent reads and the
 50 ms SlateDB fallback. A complete Redis window succeeds after the SlateDB
 reader is cancelled, and a partial Redis window returns 503.
 
+### Durable conversation history
+
+Use `GET /agent-store/v1/conversations/{member}/history` for backwards
+pagination of durable display turns. The first page defaults to the current
+durable head. `limit` defaults to 16 and accepts 1 through 16. The response
+contains `throughTurn`, `beforeTurn`, and chronological `turns`. Keep the
+same `throughTurn` and pass the returned exclusive `beforeTurn` to fetch the
+older page. A null cursor ends pagination.
+
+Pages exclude hot-only writes and newer writes beyond the pinned anchor.
+A page is at most 1 MiB. The service keeps its newest contiguous rows within
+that bound and returns HTTP 413 if the first row cannot fit. Missing durable
+rows or an anchor above the durable head return HTTP 503. A zero anchor
+returns an empty page. Responses use `Cache-Control: no-store`.
+
+The raw storage endpoint follows the trusted `/turns` interface and returns
+its generic display payload. It does not read private native checkpoints.
+A web application authorizes the member before routing and projects only
+the fields it displays. A numeric cursor selects rows within that member's
+history.
+
+With isolated Redis, Kafka, and SlateDB services, run:
+
+```sh
+python3 -B contracts/conversation_history.py --kafka-bin "$KAFKA_HOME/bin"
+python3 -B contracts/conversation_history.py --storage redis
+```
+
+The Redis storage variant seeds the same durable history using the
+configured disposable `ACTIONBASE_AGENT_STORE_REDIS_URI`. It runs the
+history endpoint without a Redis hot cache or Kafka.
+
 ## Conversation writes
 
 Run with the Redis and SlateDB settings above and an isolated Kafka test

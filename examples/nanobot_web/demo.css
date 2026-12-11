@@ -35,7 +35,12 @@ h1 { margin: 0; font-family: Georgia, serif; font-weight: 500; font-size: clamp(
 .chat-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 18px; background: var(--surface-2); border-bottom: 1px solid var(--hairline); font-size: .8rem; color: var(--muted); }
 #member { overflow-wrap: anywhere; font-weight: 600; color: var(--ink-2); }
 .chip { background: #e2eee8; color: #2d5449; padding: 3px 9px; border-radius: 30px; font-size: .74rem; font-weight: 600; white-space: nowrap; }
-.messages { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 12px; overflow: auto; padding: 18px; }
+.messages { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 12px; overflow: auto; overflow-anchor: none; padding: 18px; }
+.history-controls { display: flex; flex-wrap: wrap; flex-shrink: 0; align-items: center; justify-content: center; gap: 8px 12px; color: var(--muted); font-size: .78rem; }
+.history-controls .secondary { min-height: 34px; font-size: .78rem; }
+.history-controls [aria-disabled="true"] { opacity: .55; cursor: default; }
+.history-controls .error { color: var(--danger); }
+.older-messages { display: flex; flex-direction: column; flex-shrink: 0; gap: inherit; }
 .empty { margin: auto; text-align: center; color: var(--muted); font-size: .92rem; }
 .message { flex-shrink: 0; padding: 10px 14px; border: 1px solid #dde8e1; border-radius: 12px; max-width: min(86%, 42rem); background: #edf3ef; align-self: flex-start; font-size: .95rem; }
 .message.user { align-self: flex-end; background: #eef1f8; border-color: #dfe4ef; }
