@@ -130,6 +130,45 @@ JSON execution returns a final result. Run the
 [scoped execution contract](../contracts/agent_execution.py) with
 `uv run --no-env-file contracts/agent_execution.py`.
 
+#### Bind multiple agents for one owner
+
+For owner and agent routes, start the listener with `--service-auth-file FILE`
+and one `--service-agent OWNER/AGENT=MEMBER_ID:RUNTIME` per agent. For example,
+add these arguments to the service command alongside the backend and pinned
+runtime settings.
+
+```bash
+--service-agent example-owner/planner=101:zeroclaw \
+--service-agent example-owner/reviewer=102:zeroclaw
+```
+
+Owner and agent names are lowercase slugs of up to 32 characters, beginning
+with a letter. Use distinct, stable positive signed 64-bit member IDs. Each
+binding holds one logical conversation, with its own workspace, memory,
+turn receipts, and native session state. Keep these bindings stable across
+restarts and hosts.
+
+The auth file uses a flat JSON object with exactly the configured keys,
+such as `example-owner/planner` and `example-owner/reviewer`. Give each pair
+its own generated bearer using the same file rules as above. The app
+authenticates users, authorizes agent access, and keeps these bearers on the
+server.
+
+- Send execution requests to
+  `POST /agent-store/service/v1/owners/{owner}/agents/{agent}/execute`.
+- Retrieve an exact receipt with
+  `GET /agent-store/service/v1/owners/{owner}/agents/{agent}/turns/{requestId}?turn=N`.
+
+Use the same request and receipt contract described above. Select either
+`--service-agent` bindings and the owner/agent routes or the separate
+`/scopes/{scope}` configuration for a listener.
+
+Run `uv run --no-env-file contracts/owner_agents.py` against a disposable
+Actionbase authority and PostgreSQL database. Set the Actionbase session and
+admission environment variables and the PostgreSQL DSN described above.
+Use `--actionbase-url URL` if the authority listens on a different address
+from `http://127.0.0.1:8080`.
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set

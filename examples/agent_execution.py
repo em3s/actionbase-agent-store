@@ -20,6 +20,9 @@ from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
 
 
 PREFIX = "/agent-store/service/v1/scopes/"
+OWNER_PREFIX = "/agent-store/service/v1/owners/"
+SLUG = r"[a-z][a-z0-9-]{0,31}"
+AGENT_SCOPE = re.compile(rf"{SLUG}/{SLUG}")
 MAX_REQUEST_BYTES = 25 * 1024
 MAX_MESSAGE = 2000
 MAX_CURSOR = 2**63 - 1
@@ -27,7 +30,9 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ROUTE = re.compile(PREFIX + r"([a-z][a-z0-9-]{0,31})/(execute|turns/([0-9a-f]{32}))")
+ACTION = r"(?P<action>execute|turns/(?P<request_id>[0-9a-f]{32}))"
+ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/{ACTION}")
+OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/{ACTION}")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
 DUMMY_DIGEST = bytes(sha256().digest_size)
 
@@ -136,7 +141,7 @@ def _execute(conversation, provider, request, *, progress=None):
     return _projection(conversation, request_id, turn, expected_message=message)
 
 
-def create_service_handler(scopes, access, provider, *, live_progress=False):
+def create_service_handler(scopes, access, provider, *, live_progress=False, agent_scopes=False):
     if not scopes or provider not in {"demo", "live"}:
         raise ValueError("Service execution requires configured scopes and a model mode.")
     if live_progress and provider != "live":
@@ -150,6 +155,7 @@ def create_service_handler(scopes, access, provider, *, live_progress=False):
 
     if live_progress and any(conversation.checkpoint_runtime != "zeroclaw" for conversation in scopes.values()):
         raise ValueError("Live progress requires fixed ZeroClaw execution for every scope.")
+    routes = OWNER_ROUTE if agent_scopes else ROUTE
     streams = BoundedSemaphore(MAX_PROGRESS_STREAMS)
 
     class Handler(BaseHTTPRequestHandler):
@@ -248,12 +254,16 @@ def create_service_handler(scopes, access, provider, *, live_progress=False):
         def dispatch(self):
             try:
                 url = urlsplit(self.path)
-                route = ROUTE.fullmatch(url.path) if not (url.scheme or url.netloc or url.fragment) else None
+                route = routes.fullmatch(url.path) if not (url.scheme or url.netloc or url.fragment) else None
             except ValueError:
                 route = None
             if route is None:
                 return self.respond(404, {"status": "not_found"})
-            scope, action, request_id = route.groups()
+            action, request_id = route.group("action", "request_id")
+            if agent_scopes:
+                scope = "/".join(route.group("owner", "agent"))
+            else:
+                scope = route["scope"]
             headers = self.headers.get_all("Authorization", [])
             if not access.authorizes(scope, headers):
                 return self.respond(401, {"status": "unauthorized"})

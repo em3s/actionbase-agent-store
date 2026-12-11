@@ -1340,6 +1340,26 @@ def configure_tenant_native_runtimes(parser, settings, tenants):
     return bindings
 
 
+def configure_service_agents(parser, settings):
+    from agent_execution import AGENT_SCOPE
+
+    scopes, bindings, members = {}, {}, set()
+    for setting in settings:
+        scope, _, binding = setting.partition("=")
+        raw_member, _, runtime = binding.partition(":")
+        if (not AGENT_SCOPE.fullmatch(scope) or scope in scopes
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", raw_member)
+                or runtime not in CHECKPOINT_TRANSPORTS):
+            parser.error("use --service-agent OWNER/AGENT=MEMBER_ID:RUNTIME with a unique scope and fixed runtime")
+        member = int(raw_member)
+        if member >= 2**63 or member in members:
+            parser.error("service agent member IDs must be unique positive signed 64-bit integers")
+        scopes[scope] = member
+        bindings[scope] = runtime
+        members.add(member)
+    return scopes, bindings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("actionbase", "postgres"), default="actionbase",
@@ -1354,6 +1374,8 @@ def main():
                         help="Require Basic credentials from a private JSON file for the configured members.")
     parser.add_argument("--service-auth-file", type=Path, metavar="FILE",
                         help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
+    parser.add_argument("--service-agent", action="append", default=[], metavar="OWNER/AGENT=MEMBER_ID:RUNTIME",
+                        help="Bind one explicitly provisioned member and runtime to an owner and agent service route.")
     parser.add_argument("--service-live-progress", action="store_true",
                         help="Allow opt-in SSE text previews for the fixed ZeroClaw service.")
     parser.add_argument("--service-provider", choices=("demo", "live"),
@@ -1388,6 +1410,11 @@ def main():
     runtimes = configure_runtimes(parser, args.runtime)
     tenant_ids = configure_tenants(parser, args.tenant)
     bindings = configure_tenant_native_runtimes(parser, args.tenant_native_runtime, tenant_ids)
+    if args.service_agent:
+        if (args.service_auth_file is None or args.tenant or args.member_id is not None
+                or args.native_runtime is not None or args.tenant_native_runtime):
+            parser.error("--service-agent requires --service-auth-file and exclusive member and native runtime bindings")
+        tenant_ids, bindings = configure_service_agents(parser, args.service_agent)
     native_requested = bool(args.native_runtime or bindings)
     if args.service_provider is not None and args.service_auth_file is None:
         parser.error("--service-provider requires --service-auth-file")
@@ -1406,7 +1433,11 @@ def main():
         if args.backend == "actionbase" and not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
             parser.error(f"--mixed-native requires {TOKEN_ENV} and {ADMISSION_TOKEN_ENV}")
     if args.backend == "actionbase" and native_requested and os.getenv(TOKEN_ENV) is None:
-        option = "--tenant-native-runtime" if bindings else "--native-runtime"
+        option = "--native-runtime"
+        if args.service_agent:
+            option = "--service-agent"
+        elif bindings:
+            option = "--tenant-native-runtime"
         parser.error(f"{option} requires {TOKEN_ENV}")
     fallback_runtime = args.native_runtime or "nanobot"
     tenant_runtimes = {name: bindings.get(name, fallback_runtime) for name in tenant_ids}
@@ -1494,7 +1525,7 @@ def main():
                 os.getenv(TOKEN_ENV), os.getenv(ADMISSION_TOKEN_ENV), provider.api_key if provider else None,
             ))
             handler = create_service_handler(scopes, access, args.service_provider or "demo",
-                                             live_progress=args.service_live_progress)
+                                             live_progress=args.service_live_progress, agent_scopes=bool(args.service_agent))
         except ValueError as error:
             parser.error(str(error))
     else:
