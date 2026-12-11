@@ -1,57 +1,43 @@
 # Runtime capability matrix
 
-The demo starts a fresh runtime for each turn. Standard Actionbase turns
-load recent conversation and the five saved workspace documents. The table
-covers the demo's integrations. [Pinned versions](README.md#runtime-setup)
+**O** verified for the stated scenario · **△** optional, restricted, or partly verified · **X** absent in the current integration · **?** available or plausible, with no matching verification here. Versions are pinned in the [runtime setup](README.md#runtime-setup). Shared checks use two separate member histories and workspaces in one process. Cold Actionbase checks use durable state after the recent-turn cache is empty.
 
-| Runtime | Recent turns after restart and in a shared process | Workspace documents from Actionbase | Native long-lived memory | Runtime state across turns |
+## History, workspace, and memory
+
+This table reports Actionbase browser parity. The memory column tracks operations performed by the native runtime, in the order create / edit / remove / cold recall. All five managed workspace documents can also be edited in the browser panel. The dedicated runtime memory tests linked below use Redis and SlateDB. The PostgreSQL completed-session checks in the next table cover a different capability.
+
+| Runtime | Shared + cold history | Workspace profile | Native memory create / edit / remove / recall | Tested memory scope |
 | --- | --- | --- | --- | --- |
-| nanobot | Verified | Verified | Verified for reading and patching an existing `USER.md`, creating it for a second member, and cold read-back. `memory/MEMORY.md` is writable through the same adapter. A pinned tool probe removed one note via a blank `apply_patch` replacement, advanced the workspace revision, and read the retained entries with a fresh tool. It rejected whole-document deletion. Database restart coverage is pending for removal. | Default turns load recent history into memory. The optional native mode restores completed session messages and tool context. Separate opt-in modes on Actionbase and PostgreSQL can resume a single managed read or whole-file replacement after it commits. A same-ID write retry returns the original workspace revision. [Read recovery](../contracts/README.md#one-recoverable-nanobot-read) · [Write recovery](../contracts/README.md#one-recoverable-nanobot-write) |
-| OpenClaw | Verified | Verified | The pinned runtime verifies native writes and edits to `USER.md` and `MEMORY.md` and bounded `memory_get` cold reads on Redis and SlateDB. Cold reads were also verified for both members in standalone and shared-process browser demos. Indexed search, daily notes, and removal are outside this coverage. | Default turns load recent transcript. The optional fixed OpenClaw 2026.12.7 mode restores the completed read-only conversation statistics tool result from a private checkpoint on both backends. [Native checkpoint contract](../contracts/README.md#native-openclaw-checkpoints) |
-| ZeroClaw | Verified | Verified | Direct Redis and SlateDB tests verify keyed store, overwrite, forget, and cold recall. Browser parity verifies keyed store and cold recall for both members in standalone and shared processes. Entries live in `memory_entries`. The adapter supports one action per turn, with literal matching and recency ordering. | Default turns load the recent transcript. The pinned 0.9.0 single-shot mode preserves exact browser text and restores a completed read-only statistics result from its private v2 session on both backends. The standard adapter handles keyed memory. [Native checkpoint contract](../contracts/README.md#native-zeroclaw-checkpoints) |
-| PicoClaw | Verified | Verified | Direct Redis and SlateDB tests verify reading, writing, editing, and appending `USER.md` and `memory/MEMORY.md`. Browser parity verifies native writes and cold reads for both members in standalone and shared processes. The adapter supports one action per turn. Dated notes are outside this memory coverage. | Default turns load recent transcript. The pinned native runner can restore a completed session summary and retained messages. |
-| Hermes Agent | Verified | Verified | A dedicated Redis and SlateDB contract verifies native add, patch, remove, and restart persistence. Standalone and shared-process browser parity verifies add and cold recall for both members. | Default turns load recent history. The optional fixed Hermes Agent v1.0.0 mode restores a completed read-only conversation statistics tool result from a private checkpoint on both backends. [Native checkpoint contract](../contracts/README.md#native-hermes-agent-checkpoints) |
-| NanoClaw | Verified | Verified | Cold Actionbase workspace reads are verified. A stock-compatible, fileless adapter for native group memory remains unavailable. | A fresh container uses a temporary SQLite mailbox. Recovery covers completed turns and workspace. |
-| Browser Use | Partial. Two fixed catalog stages over a demo restart. | Absent in the catalog sample. | Absent in the catalog sample. | A fresh Chrome profile restores the selected item from a bounded completed checkpoint. [Browser Use contract](../contracts/README.md#browser-use-on-actionbase-and-postgresql) |
+| nanobot 0.5.0 | O | O | O / O / △ / O | Native `USER.md` create, patch, and cold read-back. `memory/MEMORY.md` is writable through the same adapter. A pinned tool probe removed one note via a blank patch and read back retained entries. Whole-document deletion is rejected. Cold database removal remains unverified. |
+| OpenClaw 2026.12.7 | O | O | O / O / ? / O | `USER.md` and `MEMORY.md` writes and edits, with bounded cold `memory_get`. Indexed search and daily notes are outside the check. [Memory contract](../contracts/openclaw_memory.py) |
+| ZeroClaw 0.9.0 | O | O | O / O / O / O | Standard adapter uses `memory_entries` for keyed store, overwrite, forget, and cold recall. One action per turn with literal matching and recency ordering. [Memory contract](../contracts/zeroclaw_memory.py) |
+| PicoClaw 0.3.1 | O | O | O / O / ? / O | Native read, write, edit, and append of `USER.md` and `memory/MEMORY.md`. One action per turn. Dated notes are outside the check. [Memory contract](../contracts/picoclaw_memory.py) |
+| Hermes Agent 1.0.0 | O | O | O / O / O / O | Native add, patch, remove, and restart persistence. Standalone and shared browser checks cover add and cold recall. [Memory contract](../contracts/hermes_memory.py) |
+| NanoClaw 2026.11.0 (legacy) | O | O | X / X / X / X | Previously verified cold workspace reads. A stock-compatible fileless group-memory adapter is absent. [Browser parity contract](../contracts/README.md#single-and-shared-demo-processes) |
 
-**Verified** means the browser contracts checked the behavior with a
-deterministic model and the named runtime. The shared-process case runs two
-members in one demo process. Each member has separate saved history and
-workspace data.
+## Native continuation and service execution
 
-The optional native mode can switch nanobot and PicoClaw within one member
-on Actionbase and PostgreSQL. Each runtime restores its own native state.
-Only completed user and assistant text crosses runtimes. In-flight recovery
-and provider-managed continuation IDs are outside these checks.
-[Mixed-runtime browser contract](../contracts/mixed_native_browser.py)
+A completed checkpoint preserves runtime-specific state, such as an exact tool call and result, in its private sidecar. The default chat path restores recent conversation text. Actionbase uses Redis, Kafka, and durable SlateDB for the integrated service checks. PostgreSQL is independently selectable and runs the same host-side contract without those services.
 
-The demo's **Capabilities** tab uses **O** for verified behavior, **△**
-for partial support or verification, and **X** for capabilities absent
-from the demo integration. Each cell identifies its scope.
+| Runtime | Completed native state on Actionbase | Completed native state on PostgreSQL | Recoverable in-flight on both | Service API final result on both | Service live progress | Strict filesystem |
+| --- | --- | --- | --- | --- | --- | --- |
+| nanobot 0.5.0 | △ Completed messages and tool context | △ Same fixed native scope and mixed-runtime branch | △ One managed read or one whole-file replacement | ? | X | O Verified nanobot path on macOS |
+| OpenClaw 2026.12.7 | △ Fixed native stats tool result | △ Same fixed native stats check | X | ? | X | △ Scoped launcher evidence |
+| ZeroClaw 0.9.0 | △ Patched single-shot v2 session and stats tool result | △ Same fixed native stats check | X | △ Real non-browser ZeroClaw, standalone/shared and cold retrieval | X | △ Scoped single-shot scratch evidence |
+| PicoClaw 0.3.1 | △ Direct completed native messages, tool context, and summary | △ Mixed-runtime tool-context check | X | ? | X | △ Direct pinned macOS runner denies local writes and session reads with host-prepared config |
+| Hermes Agent 1.0.0 | △ Fixed native stats tool result | △ Same fixed native stats check | X | ? | X | △ Scoped launcher evidence |
+| NanoClaw 2026.11.0 (legacy) | X | X | X | X | X | △ Read-only container and temporary SQLite mailbox on scratch |
 
-The Workspace panel can edit the five managed documents for every runtime.
-The native-memory column tracks writes made by the runtime itself.
-[nanobot filesystem tools](https://github.com/HKUDS/nanobot/blob/v0.5.0/nanobot/agent/tools/filesystem.py)
-· [Hermes memory tool](https://github.com/NousResearch/hermes-agent/blob/v1.0.0/tools/memory_tool.py)
-· [OpenClaw memory documentation](https://docs.openclaw.ai/concepts/memory)
+- **nanobot.** The in-flight read/write modes are separate opt-ins. Repeating a completed write with the same request ID returns the original workspace revision. [Completed sessions](../contracts/README.md#completed-nanobot-sessions) · [Read recovery](../contracts/README.md#one-recoverable-nanobot-read) · [Write recovery](../contracts/README.md#one-recoverable-nanobot-write)
+- **OpenClaw, ZeroClaw, and Hermes Agent.** The completed checks use a read-only conversation statistics tool. ZeroClaw’s separate keyed-memory adapter is covered in the first table. [OpenClaw](../contracts/README.md#native-openclaw-checkpoints) · [ZeroClaw](../contracts/README.md#native-zeroclaw-checkpoints) · [Hermes Agent](../contracts/README.md#native-hermes-agent-checkpoints)
+- **PicoClaw.** The mixed nanobot → PicoClaw → nanobot check keeps each runtime’s native state private and shares only completed user and assistant text. The direct PicoClaw contract covers compaction and summary. [Direct sessions](../contracts/README.md#completed-picoclaw-sessions) · [Mixed-runtime browser contract](../contracts/mixed_native_browser.py)
+- **Service API.** The current profile exposes authenticated execution and exact receipt lookup. A successful final response requires the accepted turn and private checkpoint. Browser traces, provider streaming, and runtime-native progress prototypes sit outside this service guarantee. [Service setup and receipt semantics](README.md#serve-completed-turns-to-another-service) · [Scoped API contract](../contracts/agent_execution.py)
+- **Filesystem.** The macOS nanobot contract checks kernel denial of prior application-state reads and writes, symlink reads, installed asset writes, host service sockets, and named profile/session files in scratch. Ordinary scratch stays writable. Each other row is limited to the isolation checked for that configuration. [Seatbelt contract](../contracts/strict_workspace.py) · [Launch instructions](README.md#check-local-state-isolation-on-macos)
 
-## Filesystem isolation evidence
+## Storage behavior profiles
 
-The [macOS Seatbelt contract](../contracts/strict_workspace.py) verifies
-kernel denials for prior application state, symlink reads, installed asset
-writes, host service sockets, and named profile and session files in
-temporary scratch. Ordinary scratch stays writable. Strict nanobot
-execution also passed the kernel checks. The launcher and the NanoClaw
-container provide partial evidence for the other runtime configurations.
-See [Check local state isolation on macOS](README.md#check-local-state-isolation-on-macos).
+`CONVERSATION` covers ordered recent turns and append. `WORKSPACE` covers managed profile documents, and `KEYED_MEMORY` covers scoped entries. `NATIVE_SESSION` covers fixed-runtime completed checkpoints, with `MIXED_NATIVE_SESSION` requiring its own restore operation. `TURN_ADMISSION` and the admitted workspace and memory profiles require the matching coordinated operations. `RECOVERABLE_READ` and `RECOVERABLE_WRITE` require the corresponding in-flight checkpoint mode. Profiles describe operations the integration needs and are checked at the storage binding. [Profile contract](../contracts/runtime-adapter.md)
 
-## Updating this matrix
+## Browser Use catalog sample
 
-Run the [standalone and shared-process browser contracts](../contracts/README.md#single-and-shared-demo-processes)
-with the matching runtime versions. For a native-memory change, exercise
-save, edit, and removal separately. Check the tool result, the corresponding
-Actionbase row and revision, and a fresh runtime read after restart with an
-empty recent-turn cache. Include a second member to detect cross-member
-changes. Update only the capabilities those checks demonstrate and link
-to the relevant contract. For a filesystem guarantee, run the kernel
-probe in the claimed runtime environment.
+Browser Use 1.0.12 with Playwright 1.65.2 verifies two fixed read-only catalog stages over restart with a fresh Chrome profile. The bounded completed checkpoint retains the selected item on Actionbase and PostgreSQL (△). Managed workspace, native memory editing, and in-flight recovery are absent from this sample (X). [Browser Use contract](../contracts/README.md#browser-use-on-actionbase-and-postgresql)

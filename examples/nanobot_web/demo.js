@@ -1211,19 +1211,32 @@ traceTurnTabs.addEventListener("keydown", (event) => {
   selectTraceTurn(next.dataset.turn ? Number(next.dataset.turn) : null);
 });
 
-for (const [index, tab] of traceTabs.entries()) {
-  tab.addEventListener("click", () => selectTraceTab(tab));
-  tab.addEventListener("keydown", (event) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    const direction = event.key === "ArrowLeft" ? -1 : 1;
-    const next = event.key === "Home" ? traceTabs[0]
-      : event.key === "End" ? traceTabs.at(-1)
-        : traceTabs[(index + direction + traceTabs.length) % traceTabs.length];
-    selectTraceTab(next);
-    next.focus();
-  });
+function bindViewTabs(tabs, select) {
+  for (const [index, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const direction = event.key === "ArrowLeft" ? -1 : 1;
+      const next = event.key === "Home" ? tabs[0]
+        : event.key === "End" ? tabs.at(-1)
+          : tabs[(index + direction + tabs.length) % tabs.length];
+      select(next);
+      next.focus();
+    });
+  }
 }
+
+bindViewTabs(traceTabs, selectTraceTab);
+const capabilityTabs = [...capabilitiesView.querySelectorAll(".capability-tabs [role=tab]")];
+bindViewTabs(capabilityTabs, (tab) => {
+  for (const candidate of capabilityTabs) {
+    const active = candidate === tab;
+    candidate.setAttribute("aria-selected", String(active));
+    candidate.tabIndex = active ? 0 : -1;
+    document.getElementById(candidate.getAttribute("aria-controls")).hidden = !active;
+  }
+});
 reload.addEventListener("click", async () => {
   selectTraceTurn(null);
   await load();

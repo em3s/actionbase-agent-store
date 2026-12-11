@@ -201,7 +201,17 @@ button:disabled { opacity: .55; cursor: default; }
 #database-delete:hover:not(:disabled) { filter: none; background: #3a2226; }
 
 /* ---------- Capabilities (O / △ / X grid) ---------- */
-#capabilities-view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; }
+#capabilities-view, .capability-panel { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+#capabilities-view { padding: 12px 14px; }
+.capability-tabs { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 4px; }
+.capability-tabs button { min-height: 30px; padding: 4px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--subtle); font-size: .75rem; font-weight: 600; }
+.capability-tabs button:hover { filter: none; background: var(--hover); color: var(--text); }
+.capability-tabs button[aria-selected="true"] { border-color: var(--line); background: var(--raised); color: var(--accent); }
+.capability-note a { color: var(--accent); text-underline-offset: .15em; }
+#capability-runtime table { min-width: 65rem; }
+#capability-service table { min-width: 43rem; }
+.service-table td { line-height: 1.4; vertical-align: top; }
+.service-table .capability-mark { width: 1.2rem; height: 1.2rem; margin-bottom: 3px; vertical-align: middle; }
 .capability-legend, .capability-note { margin: 0; color: var(--subtle); font-size: .74rem; line-height: 1.5; }
 .capability-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
 .capability-legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -221,7 +231,7 @@ button:disabled { opacity: .55; cursor: default; }
 .capability-legend .capability-mark { width: 1.25rem; height: 1.25rem; font-size: .7rem; }
 .capability-mark.verified { color: #9cdbbc; background: #9cdbbc1a; border-color: #9cdbbc55; }
 .capability-mark.partial { color: #ffd484; background: #ffd4841a; border-color: #ffd48466; }
-.capability-mark.absent { color: #9aa6ba; }
+.capability-mark.absent, .capability-mark.unverified { color: #9aa6ba; }
 
 /* ---------- Database explorer ---------- */
 #database-view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 10px; }

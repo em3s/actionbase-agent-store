@@ -113,11 +113,105 @@
             </div>
           </section>
           <section id="capabilities-view" role="tabpanel" aria-labelledby="capabilities-tab" hidden>
-            <p id="capability-backend" class="capability-legend" hidden>Verification results shown here are for Actionbase.</p>
+            <div class="capability-tabs" role="tablist" aria-label="Capability matrices">
+              <button type="button" id="capability-service-tab" role="tab" aria-selected="false" aria-controls="capability-service" tabindex="-1">Service comparison</button>
+              <button type="button" id="capability-runtime-tab" role="tab" aria-selected="true" aria-controls="capability-runtime">Runtime adapters</button>
+            </div>
+            <section class="capability-panel" id="capability-service" role="tabpanel" aria-labelledby="capability-service-tab" hidden>
+              <p class="capability-note" id="service-legend">Prototype tests and vendor documentation. O Observed or documented · △ Limited · X Out of scope · ? Unverified</p>
+              <div class="capability-table-region service-table" role="region" aria-label="Service capability comparison" aria-describedby="service-legend" tabindex="0">
+                <table>
+                  <thead><tr>
+                    <th scope="col">Capability</th>
+                    <th scope="col">Actionbase Agent Store</th>
+                    <th scope="col">OpenClaw Gateway</th>
+                    <th scope="col">AWS AgentCore</th>
+                    <th scope="col">Cloudflare Agents</th>
+                    <th scope="col">LangSmith Agent Server</th>
+                  </tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Authorization</th>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. App auth, scoped service bearers." title="Observed or documented. App auth, scoped service bearers.">O</span> <span aria-hidden="true">App auth, scoped service bearers</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Gateway trust boundary and operator scopes." title="Limited. Gateway trust boundary and operator scopes.">△</span> <span aria-hidden="true">Gateway trust boundary and operator scopes</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. JWT or SigV4 session identity." title="Limited. JWT or SigV4 session identity.">△</span> <span aria-hidden="true">JWT or SigV4 session identity</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. App authorization at the Worker boundary." title="Limited. App authorization at the Worker boundary.">△</span> <span aria-hidden="true">App authorization at the Worker boundary</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Custom auth and resource filters." title="Observed or documented. Custom auth and resource filters.">O</span> <span aria-hidden="true">Custom auth and resource filters</span></td>
+                    </tr>
+                    <tr><th scope="row">Tenant isolation</th>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Separate member state and credentials." title="Observed or documented. Separate member state and credentials.">O</span> <span aria-hidden="true">Separate member state and credentials</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. State isolation within a trusted Gateway." title="Limited. State isolation within a trusted Gateway.">△</span> <span aria-hidden="true">State isolation within a trusted Gateway</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Per-session microVM isolation." title="Observed or documented. Per-session microVM isolation.">O</span> <span aria-hidden="true">Per-session microVM isolation</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. App-scoped Durable Objects." title="Limited. App-scoped Durable Objects.">△</span> <span aria-hidden="true">App-scoped Durable Objects</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Owner filters and per-thread state." title="Limited. Owner filters and per-thread state.">△</span> <span aria-hidden="true">Owner filters and per-thread state</span></td>
+                    </tr>
+                    <tr><th scope="row">Agents per owner</th>
+                      <td><span class="capability-mark absent" role="img" aria-label="Out of scope. One configured runtime scope per member." title="Out of scope. One configured runtime scope per member.">X</span> <span aria-hidden="true">One configured runtime scope per member</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Separate agent workspaces and sessions." title="Observed or documented. Separate agent workspaces and sessions.">O</span> <span aria-hidden="true">Separate agent workspaces and sessions</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. App assigns sessions and runtimes." title="Limited. App assigns sessions and runtimes.">△</span> <span aria-hidden="true">App assigns sessions and runtimes</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. App composes scoped objects." title="Limited. App composes scoped objects.">△</span> <span aria-hidden="true">App composes scoped objects</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. App configures assistants and threads." title="Limited. App configures assistants and threads.">△</span> <span aria-hidden="true">App configures assistants and threads</span></td>
+                    </tr>
+                    <tr><th scope="row">Retry and result</th>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Exact retry and final receipt." title="Observed or documented. Exact retry and final receipt.">O</span> <span aria-hidden="true">Exact retry and final receipt</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Durable submission and run ID." title="Limited. Durable submission and run ID.">△</span> <span aria-hidden="true">Durable submission and run ID</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Session identity and app-managed outcomes." title="Limited. Session identity and app-managed outcomes.">△</span> <span aria-hidden="true">Session identity and app-managed outcomes</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Experimental run and event storage." title="Limited. Experimental run and event storage.">△</span> <span aria-hidden="true">Experimental run and event storage</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Addressable runs and workflow state." title="Limited. Addressable runs and workflow state.">△</span> <span aria-hidden="true">Addressable runs and workflow state</span></td>
+                    </tr>
+                    <tr><th scope="row">Live progress</th>
+                      <td><span class="capability-mark absent" role="img" aria-label="Out of scope. Final results only." title="Out of scope. Final results only.">X</span> <span aria-hidden="true">Final results only</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Gateway WebSocket events." title="Observed or documented. Gateway WebSocket events.">O</span> <span aria-hidden="true">Gateway WebSocket events</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. SSE or WebSocket invocation streaming." title="Observed or documented. SSE or WebSocket invocation streaming.">O</span> <span aria-hidden="true">SSE or WebSocket invocation streaming</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Experimental output streams." title="Limited. Experimental output streams.">△</span> <span aria-hidden="true">Experimental output streams</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Token and state streaming." title="Observed or documented. Token and state streaming.">O</span> <span aria-hidden="true">Token and state streaming</span></td>
+                    </tr>
+                    <tr><th scope="row">Reconnect replay</th>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Exact receipt and app-owned final-event replay." title="Limited. Exact receipt and app-owned final-event replay.">△</span> <span aria-hidden="true">Exact receipt and app-owned final-event replay</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Transcript reconciliation and same-key retry." title="Limited. Transcript reconciliation and same-key retry.">△</span> <span aria-hidden="true">Transcript reconciliation and same-key retry</span></td>
+                      <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Ordered invocation replay unverified." title="Unverified. Ordered invocation replay unverified.">?</span> <span aria-hidden="true">Ordered invocation replay unverified</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Experimental replay of saved streams." title="Limited. Experimental replay of saved streams.">△</span> <span aria-hidden="true">Experimental replay of saved streams</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Thread resume with Last-Event-ID." title="Observed or documented. Thread resume with Last-Event-ID.">O</span> <span aria-hidden="true">Thread resume with Last-Event-ID</span></td>
+                    </tr>
+                    <tr><th scope="row">Active stop</th>
+                      <td><span class="capability-mark absent" role="img" aria-label="Out of scope. Outside the service API." title="Out of scope. Outside the service API.">X</span> <span aria-hidden="true">Outside the service API</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Abort an exact chat run." title="Observed or documented. Abort an exact chat run.">O</span> <span aria-hidden="true">Abort an exact chat run</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Stop a runtime session." title="Limited. Stop a runtime session.">△</span> <span aria-hidden="true">Stop a runtime session</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Think cancellation, app-owned for external loops." title="Limited. Think cancellation, app-owned for external loops.">△</span> <span aria-hidden="true">Think cancellation, app-owned for external loops</span></td>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Run cancellation sent to worker." title="Observed or documented. Run cancellation sent to worker.">O</span> <span aria-hidden="true">Run cancellation sent to worker</span></td>
+                    </tr>
+                    <tr><th scope="row">Cold native state</th>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Pinned Claw checkpoints." title="Observed or documented. Pinned Claw checkpoints.">O</span> <span aria-hidden="true">Pinned Claw checkpoints</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Native transcripts and replay data." title="Limited. Native transcripts and replay data.">△</span> <span aria-hidden="true">Native transcripts and replay data</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Experimental OpenClaw state sample." title="Limited. Experimental OpenClaw state sample.">△</span> <span aria-hidden="true">Experimental OpenClaw state sample</span></td>
+                      <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Exact Claw recovery unverified." title="Unverified. Exact Claw recovery unverified.">?</span> <span aria-hidden="true">Exact Claw recovery unverified</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Framework maps its native state." title="Limited. Framework maps its native state.">△</span> <span aria-hidden="true">Framework maps its native state</span></td>
+                    </tr>
+                    <tr><th scope="row">State stores</th>
+                      <td><span class="capability-mark verified" role="img" aria-label="Observed or documented. Actionbase or PostgreSQL." title="Observed or documented. Actionbase or PostgreSQL.">O</span> <span aria-hidden="true">Actionbase or PostgreSQL</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. SQLite and PostgreSQL by state family." title="Limited. SQLite and PostgreSQL by state family.">△</span> <span aria-hidden="true">SQLite and PostgreSQL by state family</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Managed memory and filesystem options." title="Limited. Managed memory and filesystem options.">△</span> <span aria-hidden="true">Managed memory and filesystem options</span></td>
+                      <td><span class="capability-mark unverified" role="img" aria-label="Unverified. HarnessStore uses Durable Object SQLite." title="Unverified. HarnessStore uses Durable Object SQLite.">?</span> <span aria-hidden="true">HarnessStore uses Durable Object SQLite</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. PostgreSQL and checkpoint options." title="Limited. PostgreSQL and checkpoint options.">△</span> <span aria-hidden="true">PostgreSQL and checkpoint options</span></td>
+                    </tr>
+                    <tr><th scope="row">Downstream replay</th>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Kafka relay and durable history replay." title="Limited. Kafka relay and durable history replay.">△</span> <span aria-hidden="true">Kafka relay and durable history replay</span></td>
+                      <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Comparable downstream replay unverified." title="Unverified. Comparable downstream replay unverified.">?</span> <span aria-hidden="true">Comparable downstream replay unverified</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Memory events feed extraction." title="Limited. Memory events feed extraction.">△</span> <span aria-hidden="true">Memory events feed extraction</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. External harness can persist events." title="Limited. External harness can persist events.">△</span> <span aria-hidden="true">External harness can persist events</span></td>
+                      <td><span class="capability-mark partial" role="img" aria-label="Limited. Run webhooks and thread streams." title="Limited. Run webhooks and thread streams.">△</span> <span aria-hidden="true">Run webhooks and thread streams</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="capability-note"><a href="https://github.com/em3s/actionbase-agent-store/blob/main/examples/agent-service-capabilities.md" target="_blank" rel="noopener">Comparison scope and sources</a></p>
+            </section>
+            <section class="capability-panel" id="capability-runtime" role="tabpanel" aria-labelledby="capability-runtime-tab">
+            <p id="capability-backend" class="capability-note" hidden>Workspace and memory evidence in this table uses Actionbase. The service and checkpoint cells state their backend scope.</p>
             <p id="capability-legend" class="capability-legend">
               <span><b class="capability-mark verified">O</b> Verified</span>
               <span><b class="capability-mark partial">△</b> Partial</span>
               <span><b class="capability-mark absent">X</b> Absent in demo</span>
+              <span><b class="capability-mark unverified">?</b> Unverified</span>
             </p>
             <div class="capability-table-region" role="region" aria-label="Runtime capability matrix" aria-describedby="capability-legend" tabindex="0">
               <table>
@@ -131,6 +225,8 @@
                   <th scope="col">Native session resume</th>
                   <th scope="col">In-flight tool checkpoint</th>
                   <th scope="col">Strict local file policy</th>
+                  <th scope="col">Service API final result</th>
+                  <th scope="col">Service live progress</th>
                 </tr></thead>
                 <tbody>
                   <tr><th scope="row">nanobot</th>
@@ -143,17 +239,21 @@
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Optional mode resumes completed native turns after restart." title="Partial. Optional mode resumes completed native turns after restart.">△</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Separate opt-in modes on Actionbase and PostgreSQL resume one committed managed read or authenticated whole-file replacement. A write retry returns the original revision." title="Partial. Separate opt-in modes on Actionbase and PostgreSQL resume one committed managed read or authenticated whole-file replacement. A write retry returns the original revision.">△</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. The strict nanobot turn passed the macOS kernel policy checks." title="Verified. The strict nanobot turn passed the macOS kernel policy checks.">O</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. No matching completed-turn service API runtime check in this matrix." title="Unverified. No matching completed-turn service API runtime check in this matrix.">?</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                   <tr><th scope="row">OpenClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Native OpenClaw write persists the selected USER.md or MEMORY.md document." title="Verified. Native OpenClaw write persists the selected USER.md or MEMORY.md document.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Native OpenClaw edit changes the addressed resident document bytes." title="Verified. Native OpenClaw edit changes the addressed resident document bytes.">O</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Managed writes and edits are covered. Native removal has no matching check." title="Unverified. Managed writes and edits are covered. Native removal has no matching check.">?</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Cold memory_get reads the two resident documents. Indexed search and dated notes are not covered." title="Partial. Cold memory_get reads the two resident documents. Indexed search and dated notes are not covered.">△</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The fixed OpenClaw 2026.12.7 mode restores a completed conversation statistics tool result from a private checkpoint after restart." title="Partial. The fixed OpenClaw 2026.12.7 mode restores a completed conversation statistics tool result from a private checkpoint after restart.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Cold native browser restore was checked through the chat demo." title="Unverified. Cold native browser restore was checked through the chat demo.">?</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                   <tr><th scope="row">ZeroClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
@@ -165,17 +265,21 @@
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Fixed ZeroClaw 0.9.0 single-shot mode restores a completed read-only statistics result from a private v2 session after restart on either backend." title="Partial. Fixed ZeroClaw 0.9.0 single-shot mode restores a completed read-only statistics result from a private v2 session after restart on either backend.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. The real fixed runner recovered an exact final receipt after restart on Actionbase and PostgreSQL in standalone and shared layouts." title="Partial. The real fixed runner recovered an exact final receipt after restart on Actionbase and PostgreSQL in standalone and shared layouts.">△</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results. The runner-level progress prototype is outside this API." title="Absent. The current service API returns final results. The runner-level progress prototype is outside this API.">X</span></td>
                   </tr>
                   <tr><th scope="row">PicoClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Native file tools write USER.md and resident memory/MEMORY.md through Actionbase." title="Verified. Native file tools write USER.md and resident memory/MEMORY.md through Actionbase.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Resident file edits and appends preserve the tested native results." title="Verified. Resident file edits and appends preserve the tested native results.">O</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The chat adapter does not expose native file removal. The Database tab can delete a workspace file." title="Absent. The chat adapter does not expose native file removal. The Database tab can delete a workspace file.">X</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. The native file tools were checked for reading, writing, editing, and appending." title="Unverified. The native file tools were checked for reading, writing, editing, and appending.">?</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Native read_file restored resident memory after restart in standalone and shared processes." title="Verified. Native read_file restored resident memory after restart in standalone and shared processes.">O</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Opt-in mode restores native tool context for completed direct sessions after restart." title="Partial. Opt-in mode restores native tool context for completed direct sessions after restart.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The pinned direct runner passed macOS file-write and session-read denial with host-prepared config." title="Partial. The pinned direct runner passed macOS file-write and session-read denial with host-prepared config.">△</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Pinned native restore was checked through the chat demo." title="Unverified. Pinned native restore was checked through the chat demo.">?</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                   <tr><th scope="row">Hermes Agent</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
@@ -187,6 +291,8 @@
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The fixed Hermes Agent v1.0.0 mode restores a completed conversation statistics tool result from a private checkpoint after restart." title="Partial. The fixed Hermes Agent v1.0.0 mode restores a completed conversation statistics tool result from a private checkpoint after restart.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. Cold native browser restore was checked through the chat demo." title="Unverified. Cold native browser restore was checked through the chat demo.">?</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                   <tr><th scope="row">NanoClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
@@ -198,6 +304,8 @@
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. A fresh container uses guest isolation. Equivalent host file policy is unverified." title="Partial. A fresh container uses guest isolation. Equivalent host file policy is unverified.">△</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The legacy chat adapter has no fixed completed-native service profile." title="Absent. The legacy chat adapter has no fixed completed-native service profile.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                   <tr><th scope="row">Browser Use</th>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. Restart continuation covers the two fixed catalog stages." title="Partial. Restart continuation covers the two fixed catalog stages.">△</span></td>
@@ -209,11 +317,14 @@
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. A fresh Chrome profile restores the bounded completed catalog checkpoint." title="Partial. A fresh Chrome profile restores the bounded completed catalog checkpoint.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The sample resumes completed stages only." title="Absent. The sample resumes completed stages only.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The sample uses a temporary profile and the Chromium sandbox. A general runtime file policy is outside this sample." title="Partial. The sample uses a temporary profile and the Chromium sandbox. A general runtime file policy is outside this sample.">△</span></td>
+                    <td><span class="capability-mark unverified" role="img" aria-label="Unverified. The two-stage sample was checked through the chat demo." title="Unverified. The two-stage sample was checked through the chat demo.">?</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The current service API returns final results." title="Absent. The current service API returns final results.">X</span></td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <p class="capability-note">Filesystem evidence covers strict nanobot execution, the optional macOS launcher, and NanoClaw guest isolation.</p>
+            <p class="capability-note"><a href="https://github.com/em3s/actionbase-agent-store/blob/main/examples/runtime-capabilities.md" target="_blank" rel="noopener">Runtime scopes and evidence</a></p>
+            </section>
           </section>
           <section id="database-view" role="tabpanel" aria-labelledby="database-tab" hidden>
             <nav class="database-tree" aria-label="Managed database">

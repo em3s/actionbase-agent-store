@@ -134,7 +134,8 @@ and restores a completed read-only statistics result from its private v2
 session on either backend.
 [ZeroClaw setup](examples/README.md#resume-completed-zeroclaw-sessions) ·
 [ZeroClaw contract](contracts/README.md#native-zeroclaw-checkpoints) ·
-[Runtime capability matrix](examples/runtime-capabilities.md)
+[Service comparison](examples/agent-service-capabilities.md) ·
+[Runtime adapter matrix](examples/runtime-capabilities.md)
 
 ## Example: save a nanobot turn
 
