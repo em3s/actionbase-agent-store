@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from time import monotonic, sleep
 
 from backend_parity_browser import DSN_ENV, unused_actionbase
@@ -124,7 +124,7 @@ class Contract:
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
 
-    def execute(self, name, step):
+    def execute(self, name, step, *, completion_gate=None):
         request_id = self.identities[step]
         token = self.tokens[name]
         body = {"requestId": request_id, "throughTurn": step, "message": (FIRST, NEXT)[step]}
@@ -136,10 +136,22 @@ class Contract:
         execute = route(name, "execute-if-unseen" if step == 0 else "execute")
         # Both deliveries use the exact same persisted request bytes and identity.
         with ThreadPoolExecutor(max_workers=2) as pool:
-            responses = list(pool.map(lambda _: call(self.args.port, "POST", execute, token, payload), range(2)))
+            first = pool.submit(call, self.args.port, "POST", execute, token, payload)
+            if completion_gate is None:
+                second = pool.submit(call, self.args.port, "POST", execute, token, payload)
+                responses = [first.result(), second.result()]
+            else:
+                entered, release = completion_gate
+                try:
+                    assert entered.wait(15), "The native model did not reach the completion gate"
+                    second = pool.submit(call, self.args.port, "POST", execute, token, payload)
+                    busy = second.result(timeout=5)
+                    assert busy == (503, {"status": "unknown", "requestId": request_id, "turn": step + 1}), busy
+                    assert not first.done(), "The duplicate did not return while the native turn was held"
+                finally:
+                    release.set()
+                responses = [first.result(), busy]
         assert all(status in (200, 503) for status, _ in responses), responses
-        if step == 0:
-            assert any(status == 503 and body["status"] == "unknown" for status, body in responses), responses
         status, result = next((reply for reply in responses if reply[0] == 200), responses[0])
         deadline = monotonic() + 40
         while status == 503:
@@ -211,6 +223,7 @@ class Contract:
         exact = {}
         log = {}
         barrier = Barrier(2, timeout=15) if shared else None
+        completion_gates = {name: (Event(), Event()) for name in NAMES}
         lock = Lock()
 
         def respond(request):
@@ -227,6 +240,9 @@ class Contract:
                 with lock:
                     assert scope not in log, "Native tool was unexpectedly repeated"
                     log[scope] = tools
+                entered, release = completion_gates[scope]
+                entered.set()
+                assert release.wait(12), "The contract did not release the model completion"
                 return completion(f"Completed {scope} step 1.")
             assert user == NEXT and tools == log[scope]
             ordinary = [row for row in rows if row["role"] != "tool"]
@@ -251,8 +267,10 @@ class Contract:
                     for name in selected:
                         self.check_already_admitted(name, repos[name])
                     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-                        for name, first in zip(selected, pool.map(lambda name: self.execute(name, 0), selected), strict=True):
-                            exact[name] = [first]
+                        first_turns = [pool.submit(self.execute, name, 0, completion_gate=completion_gates[name])
+                                       for name in selected]
+                        for name, first in zip(selected, first_turns, strict=True):
+                            exact[name] = [first.result()]
                     for name in selected:
                         repo = repos[name]
                         assert repo.replace_workspace({"revision": 1, "files": {}}) == {"revision": 2, "files": {}}

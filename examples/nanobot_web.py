@@ -750,7 +750,10 @@ class Conversation:
                 validate_prompt(message, through_turn)
             except ValueError as error:
                 raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
-        with self.lock:
+        if not self.lock.acquire(blocking=not if_unseen):
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
+                               delivery_uncertain=True)
+        try:
             if self.admission is None:
                 self.ensure_cursor()
                 if through_turn != self.through_turn:
@@ -777,6 +780,8 @@ class Conversation:
                                                    progress=progress, if_unseen=if_unseen)
                 observed["status"] = 202
                 return result
+        finally:
+            self.lock.release()
 
     def append_approval_result(self, message, through_turn, request_id, *, identity_message):
         if (self.checkpoint_runtime != "zeroclaw" or self.calendar_proposal_callback is None
