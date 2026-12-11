@@ -43,12 +43,14 @@ const workspaceEditor = document.querySelector("#workspace-editor");
 const workspaceSource = document.querySelector("#workspace-source");
 const workspaceStatus = document.querySelector("#workspace-status");
 const workspaceSave = document.querySelector("#workspace-save");
-const workspaceReload = document.querySelector("#workspace-reload");
+const workspaceDraft = new Map();
+const workspacePollMillis = 1600;
 let workspaceRevision = null;
 let workspaceSavedFiles = {};
-let workspaceFiles = {};
-let workspaceBusy = false;
-let workspaceConflict = false;
+let workspaceSaving = false;
+let workspacePoll;
+let workspaceTimer;
+let workspacePollFailed = false;
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
 const modelRequestActions = new Set(["demo.request", "Request completion"]);
@@ -98,61 +100,124 @@ async function call(path, options) {
 }
 
 function updateWorkspaceControls() {
-  const dirty = Object.keys(workspaceFiles).some((name) => workspaceFiles[name] !== workspaceSavedFiles[name]);
-  workspaceEditor.disabled = workspaceBusy || workspaceRevision === null;
-  workspaceReload.disabled = workspaceBusy;
-  workspaceSave.disabled = workspaceBusy || workspaceConflict || workspaceRevision === null || !dirty;
+  workspaceEditor.disabled = workspaceSaving || workspaceRevision === null;
+  workspaceSave.disabled = workspaceSaving || workspaceRevision === null || !workspaceDraft.size;
 }
 
 function showWorkspaceFile() {
-  workspaceEditor.value = workspaceFiles[workspaceFile.value] ?? "";
-  workspaceEditor.setAttribute("aria-label", `${workspaceFile.value} content`);
+  const name = workspaceFile.value;
+  const text = workspaceDraft.get(name) ?? workspaceSavedFiles[name] ?? "";
+  if (workspaceEditor.value !== text) workspaceEditor.value = text;
+  workspaceEditor.setAttribute("aria-label", `${name} content`);
 }
 
-async function requestWorkspace(save, discardDraft = false) {
-  if (workspaceBusy) return;
-  const dirty = Object.keys(workspaceFiles).some((name) => workspaceFiles[name] !== workspaceSavedFiles[name]);
-  if (!save && dirty && !discardDraft && !window.confirm("Reload the Actionbase workspace and discard your unsaved edits?")) return;
-  workspaceBusy = true;
-  updateWorkspaceControls();
-  workspaceStatus.textContent = save ? "Saving to Actionbase…" : "Loading from Actionbase…";
+function workspaceIsVisible() {
+  return !workspaceView.hidden && !document.hidden;
+}
+
+function cancelWorkspacePoll() {
+  clearTimeout(workspaceTimer);
+  workspacePoll?.abort();
+  workspacePoll = undefined;
+}
+
+function scheduleWorkspacePoll() {
+  if (workspaceIsVisible()) workspaceTimer = setTimeout(refreshWorkspace, workspacePollMillis);
+}
+
+function applyWorkspaceSnapshot({revision, files}) {
+  if (workspaceRevision !== null && revision <= workspaceRevision) return false;
+  workspaceRevision = revision;
+  workspaceSavedFiles = files;
+  workspaceSource.textContent = `Actionbase · Revision ${revision}`;
+  showWorkspaceFile();
+  return true;
+}
+
+async function refreshWorkspace() {
+  cancelWorkspacePoll();
+  if (!workspaceIsVisible() || workspaceSaving) return;
+  const controller = new AbortController();
+  workspacePoll = controller;
+  if (workspaceRevision === null) workspaceStatus.textContent = "Loading from Actionbase…";
   try {
-    const result = await call("/api/workspace", save ? {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({revision: workspaceRevision, files: workspaceFiles}),
-    } : {cache: "no-store"});
-    workspaceRevision = result.revision;
-    workspaceSavedFiles = result.files;
-    workspaceFiles = {...result.files};
-    workspaceConflict = false;
-    workspaceSource.textContent = `Actionbase · Revision ${workspaceRevision}`;
-    showWorkspaceFile();
-    workspaceStatus.textContent = save ? "Workspace saved." : "Workspace loaded.";
+    const result = await call("api/workspace", {
+      cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    if (workspacePoll !== controller) return;
+    const changed = applyWorkspaceSnapshot(result);
+    if (changed && workspaceDraft.size) {
+      workspaceStatus.textContent = "Saved files changed. Your edits are still here.";
+    } else if (changed || workspacePollFailed) {
+      workspaceStatus.textContent = workspaceDraft.size ? "Unsaved edits." : "Workspace up to date.";
+    }
+    workspacePollFailed = false;
   } catch (error) {
-    if (error.status === 409) {
-      workspaceConflict = true;
-      workspaceStatus.textContent = "A newer revision exists. Copy your edits before reloading.";
-    } else {
-      workspaceStatus.textContent = save ? "Could not save. Your edits are still here." : "Could not load. Try Reload.";
+    if (workspacePoll === controller) {
+      workspacePollFailed = true;
+      workspaceStatus.textContent = "Could not check Actionbase. Retrying automatically.";
     }
   } finally {
-    workspaceBusy = false;
+    if (workspacePoll === controller) {
+      workspacePoll = undefined;
+      updateWorkspaceControls();
+      scheduleWorkspacePoll();
+    }
+  }
+}
+
+async function saveWorkspace() {
+  if (workspaceSaving || !workspaceDraft.size) return;
+  cancelWorkspacePoll();
+  workspaceSaving = true;
+  updateWorkspaceControls();
+  workspaceStatus.textContent = "Saving to Actionbase…";
+  const edits = Object.fromEntries(workspaceDraft);
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = await call("api/workspace", {cache: "no-store", signal: AbortSignal.timeout(5000)});
+      applyWorkspaceSnapshot(latest);
+      try {
+        const result = await call("api/workspace", {
+          method: "PUT",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({revision: workspaceRevision, files: {...workspaceSavedFiles, ...edits}}),
+          signal: AbortSignal.timeout(5000),
+        });
+        workspaceDraft.clear();
+        applyWorkspaceSnapshot(result);
+        showWorkspaceFile();
+        workspaceStatus.textContent = "Workspace saved.";
+        return;
+      } catch (error) {
+        if (error.status !== 409 || attempt === 2) throw error;
+      }
+    }
+  } catch (error) {
+    workspaceStatus.textContent = error.status === 409
+      ? "Workspace changed again. Your edits are still here. Try Save again."
+      : "Could not save. Your edits are still here.";
+  } finally {
+    workspaceSaving = false;
     updateWorkspaceControls();
+    scheduleWorkspacePoll();
   }
 }
 
 workspaceFile.addEventListener("change", showWorkspaceFile);
 workspaceEditor.addEventListener("input", () => {
-  if (workspaceEditor.value || Object.hasOwn(workspaceSavedFiles, workspaceFile.value)) {
-    workspaceFiles[workspaceFile.value] = workspaceEditor.value;
-  } else {
-    delete workspaceFiles[workspaceFile.value];
-  }
+  const name = workspaceFile.value;
+  if (workspaceEditor.value === (workspaceSavedFiles[name] ?? "")) workspaceDraft.delete(name);
+  else workspaceDraft.set(name, workspaceEditor.value);
+  workspaceStatus.textContent = workspaceDraft.size ? "Unsaved edits." : "Workspace up to date.";
   updateWorkspaceControls();
 });
-workspaceSave.addEventListener("click", () => requestWorkspace(true));
-workspaceReload.addEventListener("click", () => requestWorkspace(false));
+workspaceSave.addEventListener("click", saveWorkspace);
+document.addEventListener("visibilitychange", () => {
+  if (workspaceIsVisible()) refreshWorkspace();
+  else cancelWorkspacePoll();
+});
 
 function updateRuntime() {
   const name = runtimeLabels.get(runtime.value);
@@ -278,7 +343,7 @@ async function refresh() {
   let state;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      state = await call("/api/state");
+      state = await call("api/state");
       break;
     } catch (error) {
       if (error.status !== 503 || attempt === attempts) throw error;
@@ -333,7 +398,7 @@ form.addEventListener("submit", async (event) => {
   setStatus(`Running ${runtimeLabels.get(runtime.value)}…`);
   let accepted = false;
   try {
-    const result = await call("/api/turns", {
+    const result = await call("api/turns", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(request),
@@ -341,8 +406,13 @@ form.addEventListener("submit", async (event) => {
     accepted = true;
     throughTurn = result.throughTurn;
     setDelivery("accepted", "Sent · Waiting for history");
+    if (Number.isSafeInteger(result.workspaceRevision)) refreshWorkspaceAfterTurn();
     await refresh();
+    if (!pendingTurn && Number.isSafeInteger(result.workspaceRevision)) {
+      setStatus(`Workspace saved to Actionbase · Revision ${result.workspaceRevision}`);
+    }
   } catch (error) {
+    refreshWorkspaceAfterTurn();
     if (!accepted) {
       setDelivery("failed", "Send failed");
       message.value = pendingTurn.draft;
@@ -722,9 +792,10 @@ function selectTraceTab(tab) {
   agentView.hidden = !agent;
   workspaceView.hidden = !workspace;
   if (workspace) {
-    if (workspaceRevision === null) requestWorkspace(false, true);
+    refreshWorkspace();
     return;
   }
+  cancelWorkspacePoll();
   if (agent) {
     renderAgentActivity();
     return;
@@ -746,7 +817,7 @@ function refreshTrace() {
   const request = {scope, controller};
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
   traceRequest = request;
-  request.promise = call(`/api/trace?turn=${scope}`, {cache: "no-store", signal})
+  request.promise = call(`api/trace?turn=${scope}`, {cache: "no-store", signal})
     .then(({events, turns}) => {
       if (traceRequest !== request) return;
       tracedTurnNumbers = turns.map(({turnNumber}) => turnNumber).sort((left, right) => left - right);
