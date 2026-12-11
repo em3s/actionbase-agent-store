@@ -6,6 +6,7 @@
 """Verify private native checkpoint send and restore against a loopback HTTP fixture."""
 
 import asyncio
+from copy import deepcopy
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -149,6 +150,66 @@ def archived_restore(transport):
         assert exported["start"] == boundary + len(retained)
         assert exported["state"]["lastArchived"] == boundary
         assert [message["content"] for message in exported["messages"]] == ["New input", "New reply"]
+
+    second_summary = "An archived fact; a newer retained fact"
+    with TemporaryDirectory() as directory, memory_sessions(Path(directory)) as manager:
+        prior = restore_completed_session(manager, "test:summary", (*restored, exported), allow_summary=True)
+        local = manager._store.load("test:summary")
+        local.add_message("user", "Second archive trigger")
+        local.commit_summary_checkpoint(second_summary, insert_at=len(prior) + 1)
+        local.add_message("assistant", "After second archive")
+        manager._store.save(local)
+        second_anchor = asyncio.run(export_completed_turn(
+            manager, "test:summary", previous_messages=prior, allow_summary=True,
+        ))
+    second_boundary = boundary + len(prior) + 1
+    assert second_anchor["start"] == second_boundary - 1
+    assert second_anchor["state"]["lastArchived"] == second_boundary
+    assert second_anchor["state"]["generation"] == restored[0]["state"]["generation"]
+
+    with TemporaryDirectory() as directory, memory_sessions(Path(directory)) as manager:
+        prior = restore_completed_session(manager, "test:summary", (second_anchor,), allow_summary=True)
+        local = manager._store.load("test:summary")
+        assert local.last_archived == 0 and local.metadata["_last_summary"]["text"] == second_summary
+        local.add_message("user", "Second cold input")
+        local.add_message("assistant", "Second cold reply")
+        manager._store.save(local)
+        second_tail = asyncio.run(export_completed_turn(
+            manager, "test:summary", previous_messages=prior, allow_summary=True,
+        ))
+        assert second_tail["start"] == second_boundary + len(prior)
+        assert second_tail["state"]["lastArchived"] == second_boundary
+
+    def recompacted(page):
+        compacted(page)
+        appends = {5001: exported, 5002: second_anchor, 5003: second_tail}
+        for record in page["checkpoints"]:
+            if record["turnNumber"] in appends:
+                record["state"] = deepcopy(appends[record["turnNumber"]])
+
+    Fixture.mutation = recompacted
+    requests = len(Fixture.requests)
+    final = transport.load_chain(5003, allow_summary=True)
+    assert final == (second_anchor, second_tail) and len(Fixture.requests) == requests + 1
+    with TemporaryDirectory() as directory, memory_sessions(Path(directory)) as manager:
+        prior = restore_completed_session(manager, "test:summary", final, allow_summary=True)
+        local = manager._store.load("test:summary")
+        assert manager._restored_offset == second_boundary
+        assert local.metadata["_last_summary"] == second_anchor["state"]["metadata"]["_last_summary"]
+        assert [message["content"] for message in prior[1:]] == [
+            "After second archive", "Second cold input", "Second cold reply",
+        ]
+    for corrupt in (
+        lambda row: row["state"].update(generation="b" * 32),
+        lambda row: row["state"].update(lastArchived=second_boundary - 1),
+    ):
+        def invalid_second_anchor(page):
+            recompacted(page)
+            for record in page["checkpoints"]:
+                if record["turnNumber"] == 5002:
+                    corrupt(record["state"])
+        Fixture.mutation = invalid_second_anchor
+        expect_failure("stale", lambda: transport.load_chain(5003, allow_summary=True))
 
     # Wrong marker, broken retained offsets, and mutated summary metadata all
     # fail without reading earlier pages as a fallback.
