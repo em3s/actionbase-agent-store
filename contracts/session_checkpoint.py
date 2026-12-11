@@ -21,19 +21,29 @@ from kafka_relay import eventually
 FORMAT = "nanobot-0.5.0-completed-v1"
 SECRET_STATE = "private-native-fixture"
 RUNTIME = "nanobot"
+PICO_RUNTIME = "picoclaw"
+PICO_FORMAT = "picoclaw-0.3.1-snapshot-v1"
 SESSION_PATH = "/agent-store/internal/v1/sessions/{}"
 TABLE = "/graph/v3/databases/agent_store/tables/session_checkpoints"
 
 
-def turn(number):
+def turn(number, runtime=RUNTIME):
     return {"eventId": f"checkpoint-{number}", "turnNumber": number,
-            "payload": {"runtime": RUNTIME, "messages": [{"role": "user", "content": f"message {number}"}]}}
+            "payload": {"runtime": runtime, "messages": [{"role": "user", "content": f"message {number}"}]}}
 
 
 def checkpoint(number, *, state_bytes=120 * 1024):
     return {"runtime": RUNTIME, "format": FORMAT, "state": {
         "format": FORMAT, "start": number * 1000,
         "memory": SECRET_STATE + "x" * state_bytes,
+    }}
+
+
+def pico_checkpoint():
+    return {"runtime": PICO_RUNTIME, "format": PICO_FORMAT, "state": {
+        "format": PICO_FORMAT, "summary": SECRET_STATE,
+        "messages": [{"role": "user", "content": "prior prompt"},
+                     {"role": "assistant", "content": "prior reply", "tool_calls": []}],
     }}
 
 
@@ -45,12 +55,12 @@ class SessionCheckpointContract(ExternalWorkerBatchContract):
         self.external.update(ACTIONBASE_AGENT_STORE_SESSION_TOKEN=self.session_token,
                              ACTIONBASE_AGENT_STORE_TRACE_FILE=str(self.trace))
 
-    def private(self, method, turn_number, status, *, token=None, member=MEMBER, event_id=None, body=None):
+    def private(self, method, turn_number, status, *, token=None, member=MEMBER, event_id=None, body=None, runtime=RUNTIME, format=FORMAT):
         headers = {"Content-Type": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         if method == "GET":
-            params = urlencode({"runtime": RUNTIME, "format": FORMAT, "throughTurn": turn_number,
+            params = urlencode({"runtime": runtime, "format": format, "throughTurn": turn_number,
                                 "eventId": event_id or turn(turn_number)["eventId"]})
             path = SESSION_PATH.format(member) + f"/checkpoint?{params}"
         else:
@@ -73,10 +83,19 @@ class SessionCheckpointContract(ExternalWorkerBatchContract):
             **checkpoint(number), "turnNumber": number, "eventId": turn(number)["eventId"],
         }, "exact private checkpoint")
 
+    def verify_pico(self, number):
+        expect(self.private("GET", number, 200, token=self.session_token, runtime=PICO_RUNTIME,
+                            format=PICO_FORMAT), {
+            **pico_checkpoint(), "turnNumber": number, "eventId": turn(number)["eventId"],
+        }, "exact PicoClaw snapshot")
+        self.private("GET", number, 409, token=self.session_token)
+
     def run(self):
         self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
         public = WRITE_PATH.format(MEMBER)
-        last_turn = 10
+        last_turn = 11
+        pico_turn = turn(last_turn, PICO_RUNTIME)
+        pico_candidate = {**pico_turn, "checkpoint": pico_checkpoint()}
         with self.process("checkpoint-pending", self.initial_group, extra_env=self.external):
             candidate = {**turn(2), "checkpoint": checkpoint(2)}
             self.private("POST", 2, 401, body=candidate)
@@ -93,21 +112,35 @@ class SessionCheckpointContract(ExternalWorkerBatchContract):
             self.private("POST", 2, 413, token=self.session_token, body={
                 **candidate, "checkpoint": checkpoint(2, state_bytes=128 * 1024),
             })
+            self.private("POST", last_turn, 401, body=pico_candidate)
+            self.private("POST", last_turn, 409, token=self.session_token, body={
+                **pico_candidate, "checkpoint": {**pico_checkpoint(), "format": FORMAT},
+            })
+            for invalid in ({"summary": []}, {"messages": None}, {"messages": [12]}, {"format": FORMAT},
+                            {"messages": [{"role": "system", "content": "unexpected"}]},
+                            {"messages": [{"role": "tool", "media": ["unexpected"]}]}):
+                invalid_snapshot = {**pico_checkpoint()["state"], **invalid}
+                self.private("POST", last_turn, 400, token=self.session_token, body={
+                    **pico_candidate, "checkpoint": {**pico_checkpoint(), "state": invalid_snapshot},
+                })
             expect(self.end_offset(), 0, "rejected requests leave the broker unchanged")
             self.write(turn(1), cached=True)
-            for number in range(2, last_turn + 1):
+            for number in range(2, last_turn):
                 response = self.private("POST", number, 202, token=self.session_token,
                                         body={**turn(number), "checkpoint": checkpoint(number)})
                 expect(response, {"eventId": turn(number)["eventId"], "cached": True}, "private append acknowledgement")
+            self.private("POST", last_turn, 202, token=self.session_token, body=pico_candidate)
+            self.private("GET", last_turn, 503, token=self.session_token, runtime=PICO_RUNTIME, format=PICO_FORMAT)
+            self.private("GET", last_turn, 409, token=self.session_token, runtime=PICO_RUNTIME, format=FORMAT)
             self.private("GET", 2, 503, token=self.session_token)
             self.private("GET", 2, 409, token=self.session_token, event_id="foreign-event")
             self.private("GET", 2, 409, token=self.session_token, member=MEMBER + 1)
             expect(self.cache("inspect")["entries"][-1]["event"], {
-                "kind": "conversation", "memberId": MEMBER, **turn(last_turn),
+                "kind": "conversation", "memberId": MEMBER, **pico_turn,
             }, "Redis carries display payload only")
             status, body = self.request("GET", f"{public}?limit=1&throughTurn={last_turn}")
             expect((status, body), (200, {"turns": [{
-                "eventId": turn(last_turn)["eventId"], "turn": last_turn, "payload": turn(last_turn)["payload"],
+                "eventId": turn(last_turn)["eventId"], "turn": last_turn, "payload": pico_turn["payload"],
             }]}), "public pending read contains display payload only")
             expect(self.request("GET", TABLE)[0], 200, "checkpoint schema is registered")
             expect(self.request("GET", f"{TABLE}/edges/scan/by_turn?start={MEMBER}&direction=OUT")[0],
@@ -131,9 +164,9 @@ class SessionCheckpointContract(ExternalWorkerBatchContract):
 
             with self.worker(self.token, "checkpoint-replay", batch_size=last_turn):
                 eventually("replayed checkpoint records to reach the expected offset",
-                           lambda: self.committed(self.initial_group) == last_turn)
+                           lambda: self.committed(self.initial_group) == last_turn, timeout=90)
                 self.verify_private(2)
-                self.verify_private(last_turn)
+                self.verify_pico(last_turn)
                 self.private("GET", 1, 409, token=self.session_token)
                 self.private("GET", 2, 409, token=self.session_token, event_id="wrong-event")
                 expect(self.end_offset(), last_turn, "worker replay does not publish records")
@@ -141,8 +174,8 @@ class SessionCheckpointContract(ExternalWorkerBatchContract):
 
         with self.process("checkpoint-cold", self.initial_group, extra_env=self.external):
             self.verify_private(2)
-            self.verify_private(last_turn)
-            self.visible_turns([turn(last_turn)])
+            self.verify_pico(last_turn)
+            self.visible_turns([pico_turn])
             expect(self.request("GET", f"{TABLE}/edges/get?source={MEMBER}&target=nanobot")[0],
                    403, "generic graph point route cannot read checkpoints")
         embedded = {**self.external, "ACTIONBASE_AGENT_STORE_KAFKA_RELAY_MODE": "embedded"}

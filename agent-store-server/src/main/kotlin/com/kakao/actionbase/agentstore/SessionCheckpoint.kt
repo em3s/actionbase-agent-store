@@ -8,8 +8,10 @@ import java.util.HexFormat
 internal const val SESSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_SESSION_TOKEN"
 internal const val MAX_CHECKPOINT_EVENT_BYTES = 512 * 1024
 private const val MAX_CHECKPOINT_STATE_BYTES = 128 * 1024
-private const val CHECKPOINT_RUNTIME = "nanobot"
-private const val CHECKPOINT_FORMAT = "nanobot-0.5.0-completed-v1"
+private const val NANOBOT_CHECKPOINT_FORMAT = "nanobot-0.5.0-completed-v1"
+private const val PICOCLAW_CHECKPOINT_FORMAT = "picoclaw-0.3.1-snapshot-v1"
+private const val MAX_PICOCLAW_MESSAGES = 1024
+private val PICOCLAW_MESSAGE_ROLES = setOf("user", "assistant", "tool")
 private const val CHECKPOINT_INDEX = "by_turn"
 private const val CHECKPOINT_STORAGE = "datastore://$MANAGED_DATABASE/$MANAGED_SESSION_TABLE"
 
@@ -43,10 +45,7 @@ internal data class NativeCheckpoint(val runtime: String, val format: String, va
             val format = value.text("format")
             requireCheckpointScope(runtime, format)
             val state = value.path("state")
-            require(state.isObject) { "Native checkpoint state must be an object" }
-            require(!state.has("format") || state.path("format").textValue() == format) {
-                "Native checkpoint state format does not match"
-            }
+            validateCheckpointState(state, format)
             val canonical = state.canonicalCheckpointState()
             if (json.writeValueAsBytes(canonical).size > MAX_CHECKPOINT_STATE_BYTES) {
                 throw HttpFailure(413, "Native checkpoint state is too large")
@@ -93,8 +92,8 @@ internal class SessionCheckpointTable(
             val encoded = properties.text("state")
             check(checkpointHash(encoded) == properties.text("sha256"))
             state = conversationEventReader.readTree(encoded)
-            check(state.isObject && (!state.has("format") || state.path("format").textValue() == format) &&
-                encoded.toByteArray(UTF_8).size <= MAX_CHECKPOINT_STATE_BYTES)
+            check(encoded.toByteArray(UTF_8).size <= MAX_CHECKPOINT_STATE_BYTES)
+            validateCheckpointState(state, format)
         } catch (_: Exception) {
             throw HttpFailure(503, "Native checkpoint is temporarily unavailable")
         }
@@ -154,10 +153,39 @@ internal class SessionCheckpointEndpoint(
 }
 
 private fun requireCheckpointScope(runtime: String, format: String) {
-    if (runtime != CHECKPOINT_RUNTIME || format != CHECKPOINT_FORMAT) {
+    val supportedFormat = when (runtime) {
+        "nanobot" -> NANOBOT_CHECKPOINT_FORMAT
+        "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT
+        else -> null
+    }
+    if (format != supportedFormat) {
         throw HttpFailure(409, "Native checkpoint format is not supported")
     }
 }
+
+private fun validateCheckpointState(state: JsonNode, format: String) {
+    require(state.isObject) { "Native checkpoint state must be an object" }
+    require(!state.has("format") || state.path("format").textValue() == format) {
+        "Native checkpoint state format does not match"
+    }
+    if (format == PICOCLAW_CHECKPOINT_FORMAT) {
+        val messages = state.path("messages")
+        require(state.fieldNames().asSequence().toSet() == setOf("format", "messages", "summary") &&
+            state.path("summary").isTextual && messages.isArray
+        ) { "Invalid PicoClaw checkpoint snapshot" }
+        if (messages.size() > MAX_PICOCLAW_MESSAGES) {
+            throw HttpFailure(413, "PicoClaw checkpoint contains too many messages")
+        }
+        require(messages.all { message ->
+            message.isObject && message.path("role").textValue() in PICOCLAW_MESSAGE_ROLES &&
+                (!message.has("content") || message.path("content").isTextual) &&
+                message.path("media").isEmptyOptionalArray() && message.path("attachments").isEmptyOptionalArray()
+        }) { "Invalid PicoClaw checkpoint message" }
+    }
+}
+
+private fun JsonNode.isEmptyOptionalArray(): Boolean =
+    isMissingNode || isNull || (isArray && isEmpty)
 
 private fun JsonNode.canonicalCheckpointState(): JsonNode = when {
     isObject -> json.createObjectNode().also { sorted ->
