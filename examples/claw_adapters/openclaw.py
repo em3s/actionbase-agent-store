@@ -9,17 +9,18 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import UUID
 
+from .demo_tool import demo_tool_server
 from .stub_model import openai_stub
 
 
-def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None) -> tuple[str, dict]:
     """Record the lifecycle of the real runtime invocation."""
     started = monotonic()
     if trace is not None:
         trace("Runtime", "Adapter started", {"runtime": "OpenClaw"})
     try:
         event_id, payload, observed = _run_turn(
-            message, turns, executable, provider=provider, trace=trace,
+            message, turns, executable, provider=provider, trace=trace, workspace=workspace,
         )
     except Exception:
         if trace is not None:
@@ -35,7 +36,7 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
     return event_id, payload
 
 
-def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict, dict]:
+def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None) -> tuple[str, dict, dict]:
     """Return the runtime turn ID and message pair to persist in Agent Store."""
     command = shutil.which(executable)
     if command is None:
@@ -54,16 +55,26 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
 
     with TemporaryDirectory(prefix="agent-store-openclaw-") as directory:
         root = Path(directory)
-        workspace = root / "workspace"
-        workspace.mkdir()
+        scratch = root / "workspace"
+        scratch.mkdir()
         home = root / "home"
         home.mkdir()
+        temp = root / "tmp"
+        temp.mkdir()
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(home),
+            "TMPDIR": str(temp),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
             "OPENCLAW_HOME": str(home),
             "OPENCLAW_STATE_DIR": str(root / "state"),
         }
-        with openai_stub(message, turns, provider=provider, trace=trace) as base_url:
+        with (
+            openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True) as base_url,
+            demo_tool_server(turns, trace, native_name="demo__conversation_stats") as tool_url,
+        ):
             config = root / "openclaw.json"
             config.write_text(json.dumps({
                 "agents": {"defaults": {
@@ -71,7 +82,9 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
                     "contextInjection": "never",
                 }},
                 "plugins": {"enabled": False},
-                "tools": {"deny": ["*"], "toolSearch": False},
+                "tools": {"allow": ["demo__conversation_stats"], "toolSearch": False},
+                "mcp": {"servers": {"demo": {"transport": "streamable-http", "url": tool_url, "enabled": True,
+                                               "toolFilter": {"include": ["conversation_stats"]}}}},
                 "models": {"providers": {"local": {
                     "baseUrl": base_url,
                     "api": "openai-completions",
@@ -83,16 +96,16 @@ def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None
                         "input": ["text"],
                         "contextWindow": 65536,
                         "maxTokens": 1024,
-                        "compat": {"supportsTools": False},
+                        "compat": {"supportsTools": True},
                     }],
                 }}},
             }), encoding="utf-8")
             try:
                 result = subprocess.run(
                     [command, "agent", "exec", "--config", str(config),
-                     "--cwd", str(workspace), "--message-file", "-", "--json",
+                     "--cwd", str(scratch), "--message-file", "-", "--json",
                      "--code-mode", "direct", "--thinking", "off", "--timeout", "20"],
-                    cwd=workspace,
+                    cwd=scratch,
                     env=env,
                     input=prompt,
                     encoding="utf-8",

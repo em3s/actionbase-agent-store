@@ -12,7 +12,7 @@ COPY --from=source /upstream/container/agent-runner/package.json /upstream/conta
 RUN bun install --frozen-lockfile --production
 COPY --from=source /upstream/container/agent-runner/src ./src
 COPY --from=source /upstream/src/mailbox/sqlite/schema.ts ./mailbox-schema.ts
-COPY run-turn.ts ./
+COPY run-turn.ts stats.ts ./
 RUN mkdir -p /workspace/agent && chown -R node:node /workspace
 USER node
 ENTRYPOINT ["bun", "/app/run-turn.ts"]

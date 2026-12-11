@@ -30,12 +30,12 @@ class DemoModel(LLMProvider):
         return LLMResponse(content="Hello from the demo model.")
 
 
-def request(url, *, body=None, headers=None):
+def request(url, *, body=None, headers=None, method=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = dict(headers or {})
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=data, headers=headers)
+    req = Request(url, data=data, headers=headers, method=method)
     with urlopen(req, timeout=10) as response:
         return response.status, json.load(response)
 

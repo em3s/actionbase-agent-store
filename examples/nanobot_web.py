@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+from http.client import HTTPException
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
@@ -15,25 +16,26 @@ import os
 from pathlib import Path
 from shutil import which
 from subprocess import SubprocessError
-from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 from loguru import logger
-from nanobot import Nanobot, SessionTurnPersisted
+from nanobot import Nanobot
 from nanobot.agent.context import ContextBuilder
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.config.schema import Config
 from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
-from nanobot.session.manager import Session, SessionManager
+from nanobot.session.manager import SessionManager
 
 from demo_markdown import format_history
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE
+from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace, runtime_workspace
+from claw_adapters.demo_tool import conversation_stats
 from claw_adapters.provider import LiveProvider, ModelError
 
 
@@ -41,6 +43,7 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/demo.css": ("demo.css", "text/css; charset=utf-8"),
     "/demo.js": ("demo.js", "text/javascript; charset=utf-8"),
+    "/favicon.png": ("favicon.png", "image/png"),
 }
 MAX_MESSAGE = 2000
 MAX_REQUEST = 16_384
@@ -54,6 +57,14 @@ RUNTIME_NAMES = {
     "picoclaw": "PicoClaw",
     "hermes": "Hermes Agent",
     "nanoclaw": "NanoClaw",
+}
+RUNTIME_TOOL_CAPABILITIES = {
+    "nanobot": ("conversation_stats", ("live",)),
+    "openclaw": ("demo__conversation_stats", ("demo", "live")),
+    "zeroclaw": ("demo__conversation_stats", ("demo", "live")),
+    "picoclaw": ("mcp_demo_conversation_stats", ("demo", "live")),
+    "hermes": ("conversation_stats", ("demo", "live")),
+    "nanoclaw": ("mcp__demo__conversation_stats", ("demo", "live")),
 }
 
 
@@ -93,23 +104,31 @@ def model_tool_calls(calls):
 
 
 class WebDemoModel(DemoModel):
-    def __init__(self, message, provider=None, trace=None):
+    def __init__(self, message, provider, trace, workspace):
         super().__init__(provider_name="demo")
         self.message = message
         self.provider = provider
         self.trace = trace
+        self.workspace = workspace
         self.failure = None
         self.tool_rounds = 0
         self.tool_ids = set()
 
     async def chat(self, messages, **kwargs):
         try:
-            conversation = chat_messages(messages, self.message)
+            conversation = self.workspace.model_messages(chat_messages(messages, self.message))
             if self.provider:
                 tools = kwargs.get("tools", []) if self.tool_rounds < MAX_TOOL_ROUNDS else []
                 response = await asyncio.to_thread(self.provider.chat, conversation, tools=tools, trace=self.trace)
                 calls = model_tool_calls(response["toolCalls"])
                 if calls:
+                    if self.tool_rounds >= MAX_TOOL_ROUNDS or any(call.name != ConversationStats.name for call in calls):
+                        raise ModelError("The model requested an unavailable tool.")
+                    for call in calls:
+                        try:
+                            conversation_stats((), call.arguments)
+                        except ValueError:
+                            raise ModelError("The model supplied invalid tool arguments.") from None
                     call_ids = {call.id for call in calls}
                     if self.tool_ids & call_ids:
                         raise ModelError("The model API reused a tool call ID.")
@@ -141,72 +160,53 @@ class WebDemoModel(DemoModel):
         return LLMResponse(content=reply)
 
 
-async def run_nanobot(message, turns, provider=None, trace=None):
-    captured = []
-    with TemporaryDirectory(prefix="nanobot-web-") as directory:
-        root = Path(directory)
-        workspace = root / "workspace"
-        workspace.mkdir()
-        sessions = SessionManager(workspace, sessions_root=root / "sessions")
-        if turns:
-            history = Session(key=SESSION_KEY)
-            for turn in turns:
-                for item in turn["payload"]["messages"]:
-                    history.add_message(item["role"], item["content"])
-            sessions.save(history)
+class WorkspaceContextBuilder(ContextBuilder):
+    def __init__(self, workspace, snapshot):
+        super().__init__(workspace)
+        self.skills.shared_skills = workspace / "skills"
+        self.profile = snapshot.context_message
 
-        config = Config()
-        config.agents.defaults.workspace = str(workspace)
-        config.agents.defaults.model = provider.model if provider else "demo-model"
-        config.agents.defaults.max_tool_iterations = MAX_TOOL_ROUNDS + 1
-        config.agents.defaults.langfuse_enabled = False
-        model = WebDemoModel(message, provider, trace)
-        tools = ToolRegistry()
-        loop = AgentLoop.from_config(
-            config,
-            context_builder=ContextBuilder(workspace),
-            provider=model,
-            tool_registry=tools,
-            session_manager=sessions,
-            hooks=[ToolTrace(trace)] if trace else None,
-        )
-        # The normal runtime registers built-ins during assembly. Before starting
-        # this demo loop, leave only the read-only demo tool in the registry.
-        for name in list(tools.tool_names):
-            tools.unregister(name)
-        if provider:
-            tools.register(ConversationStats(turns))
-        async with Nanobot(loop) as bot:
-            async def capture_turn(event: SessionTurnPersisted):
-                if event.context.session_key != SESSION_KEY:
-                    return
-                snapshot = await bot.sessions.get(SESSION_KEY)
-                if snapshot is None:
-                    return
-                latest_user = next((row for row in reversed(snapshot.messages) if row["role"] == "user"), None)
-                last = snapshot.messages[-1] if snapshot.messages else {}
-                if (latest_user and latest_user["content"] == message
-                        and last.get("role") == "assistant" and not last.get("tool_calls")
-                        and isinstance(last.get("content"), str) and last["content"].strip()):
-                    pair = [
-                        {"role": "user", "content": message},
-                        {"role": "assistant", "content": last["content"]},
-                    ]
-                    captured.append((f"nanobot:{event.turn_id}", {"messages": pair}))
+    def build_system_prompt(self, **_):
+        # The workspace supplies the demo profile without loading local skill
+        # aliases, bootstrap files, or memory from the nanobot instance home.
+        return self.profile["content"] if self.profile else ""
 
-            unsubscribe = bot.runtime.on_session_turn_persisted(capture_turn)
-            try:
-                await bot.run(message, session_key=SESSION_KEY)
-            finally:
-                unsubscribe()
 
-    # nanobot handles provider errors internally. Only finished model replies
-    # may become turns in Agent Store.
+async def run_nanobot(message, turns, provider, trace, runtime_workspace):
+    root = runtime_workspace.root
+    workspace = root / "workspace"
+    workspace.mkdir()
+    sessions = SessionManager(workspace, sessions_root=root / "sessions")
+    config = Config()
+    config.agents.defaults.workspace = str(workspace)
+    config.agents.defaults.model = provider.model if provider else "demo-model"
+    config.agents.defaults.max_tool_iterations = MAX_TOOL_ROUNDS + 1
+    config.agents.defaults.langfuse_enabled = False
+    model = WebDemoModel(message, provider, trace, runtime_workspace)
+    tools = ToolRegistry()
+    loop = AgentLoop.from_config(
+        config, context_builder=WorkspaceContextBuilder(workspace, runtime_workspace), provider=model, tool_registry=tools,
+        session_manager=sessions, hooks=[ToolTrace(trace)] if trace else None,
+    )
+    # Native assembly installs built-ins. Expose only this demo's read-only tool.
+    for name in list(tools.tool_names):
+        tools.unregister(name)
+    if provider:
+        tools.register(ConversationStats(turns))
+    async with Nanobot(loop) as bot:
+        await sessions.state.register_transient(SESSION_KEY)
+        history = [item for turn in turns for item in turn["payload"]["messages"]]
+        if history:
+            await sessions.state.import_messages(SESSION_KEY, history, require_empty=True)
+        result = await bot.run(message, session_key=SESSION_KEY, ephemeral=True)
+
     if model.failure is not None:
         raise model.failure from None
-    if len(captured) != 1:
-        raise RuntimeError("nanobot did not produce one persisted turn")
-    return captured[0]
+    if result.error or not isinstance(result.content, str) or not result.content.strip():
+        raise RuntimeError("nanobot did not produce a complete reply")
+    return f"nanobot:{uuid4()}", {"messages": [
+        {"role": "user", "content": message}, {"role": "assistant", "content": result.content},
+    ]}
 
 
 class RequestError(Exception):
@@ -216,15 +216,51 @@ class RequestError(Exception):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, through_turn, external_runtimes=None, provider=None):
-        self.turns_url = f"{base_url.rstrip('/')}/agent-store/v1/conversations/{member_id}/turns"
+    def __init__(self, base_url, member_id, external_runtimes=None, provider=None):
+        api = f"{base_url.rstrip('/')}/agent-store/v1"
+        conversation_url = f"{api}/conversations/{member_id}"
+        self.turns_url = f"{conversation_url}/turns"
+        self.head_url = f"{conversation_url}/head"
+        self.workspace_url = f"{api}/workspaces/{member_id}"
         self.member_id = member_id
-        self.through_turn = through_turn
+        self.through_turn = None
         self.pending = None
         self.lock = Lock()
         self.external_runtimes = external_runtimes or {}
         self.provider = provider
         self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
+
+    def read_workspace(self):
+        _, snapshot = request(self.workspace_url)
+        decode_workspace(snapshot)
+        return snapshot
+
+    def replace_workspace(self, snapshot):
+        try:
+            decode_workspace(snapshot)
+        except (UnicodeError, ValueError) as error:
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
+        try:
+            _, updated = request(self.workspace_url, body=snapshot, method="PUT")
+        except HTTPError as error:
+            error.close()
+            if error.code == HTTPStatus.CONFLICT:
+                raise RequestError(HTTPStatus.CONFLICT, "Workspace changed. Reload and try again.") from None
+            if error.code == HTTPStatus.BAD_REQUEST:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid workspace update.") from None
+            raise
+        return updated
+
+    def ensure_cursor(self):
+        if self.through_turn is not None:
+            return
+        _, head = request(self.head_url)
+        cursor = head["throughTurn"]
+        if type(cursor) is not int or not 0 <= cursor < 2**63:
+            raise RuntimeError("Agent Store returned an invalid conversation head")
+        self.through_turn = cursor
+        if self.pending is not None and cursor >= self.pending[1]["turnNumber"]:
+            self.pending = None
 
     def read_window(self, turn_number=None):
         if self.through_turn == 0:
@@ -240,6 +276,7 @@ class Conversation:
 
     def state(self):
         with self.lock:
+            self.ensure_cursor()
             live_enabled = self.provider is not None
             return {
                 "memberId": str(self.member_id),
@@ -250,25 +287,32 @@ class Conversation:
                     {"id": "live", "label": "OpenAI", "enabled": live_enabled},
                     {"id": "demo", "label": "Local stub", "enabled": True},
                 ],
-                "runtimes": [
-                    {"id": name, "label": label, "liveEnabled": live_enabled,
-                     "enabled": name == "nanobot" or name in self.external_runtimes,
-                     "models": {
-                         "demo": "claude-sonnet-4-6" if name == "nanoclaw" else "demo-model",
-                         "live": self.provider.model if live_enabled else None,
-                     },
-                     "tools": [{
-                         "name": ConversationStats.name,
-                         "description": ConversationStats.description,
-                         "parameters": ConversationStats.parameters,
-                         "providers": ["live"],
-                     }] if name == "nanobot" and live_enabled else []}
-                    for name, label in RUNTIME_NAMES.items()
-                ],
+                "runtimes": [self.runtime_option(name, label) for name, label in RUNTIME_NAMES.items()],
             }
+
+    def runtime_option(self, name, label):
+        enabled = name == "nanobot" or name in self.external_runtimes
+        live_enabled = enabled and self.provider is not None
+        native_name, modes = RUNTIME_TOOL_CAPABILITIES[name]
+        providers = [mode for mode in modes if enabled and (mode == "demo" or live_enabled)]
+        return {
+            "id": name, "label": label, "enabled": enabled, "liveEnabled": live_enabled,
+            "models": {
+                "demo": "claude-sonnet-4-6" if name == "nanoclaw" else "demo-model",
+                "live": self.provider.model if live_enabled else None,
+            },
+            "tools": [{
+                "name": ConversationStats.name,
+                "nativeName": native_name,
+                "description": ConversationStats.description,
+                "parameters": ConversationStats.parameters,
+                "providers": providers,
+            }] if providers else [],
+        }
 
     def append(self, message, through_turn, runtime="nanobot", provider_mode="demo"):
         with self.lock:
+            self.ensure_cursor()
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
@@ -288,25 +332,34 @@ class Conversation:
                 return result
 
     def _append_turn(self, message, turn_number, runtime, provider_mode, provider):
-        turn_request = (message, runtime, provider_mode)
+        turn_request = (turn_number, message, runtime, provider_mode)
         if self.pending:
             if turn_request != self.pending[0]:
                 raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
         else:
             history = self.read_window(turn_number)
+            workspace_state = self.read_workspace()
 
             def model_trace(component, action, detail):
                 self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
 
             try:
-                with self.trace.step(runtime, "Run turn", provider=provider_mode,
-                                     turnNumber=turn_number, contextTurns=len(history)) as observed:
+                with (
+                    self.trace.step(runtime, "Run turn", provider=provider_mode,
+                                    turnNumber=turn_number, contextTurns=len(history)) as observed,
+                    runtime_workspace(workspace_state) as workspace,
+                ):
+                    model_trace("Runtime", "Restore Actionbase workspace", {
+                        "source": "Actionbase", "revision": workspace.revision,
+                        "files": sorted(workspace.files), "freshScratch": not any(workspace.root.iterdir()),
+                    })
+                    runtime_trace = workspace.trace_callback(model_trace)
                     if runtime == "nanobot":
-                        event_id, payload = asyncio.run(run_nanobot(message, history, provider, model_trace))
+                        event_id, payload = asyncio.run(run_nanobot(message, history, provider, runtime_trace, workspace))
                     else:
                         run_turn, executable = self.external_runtimes[runtime]
                         event_id, payload = run_turn(message, history, executable,
-                                                     provider=provider, trace=model_trace)
+                                                     provider=provider, trace=runtime_trace, workspace=workspace)
                     messages = payload["messages"]
                     if self.provider and any(self.provider.api_key in row["content"] for row in messages):
                         raise ModelError("The model API returned a response containing the credential.")
@@ -320,12 +373,23 @@ class Conversation:
                 "payload": {**payload, "runtime": runtime},
             })
         event = self.pending[1]
-        with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
-                             turnNumber=turn_number, eventId=event["eventId"], request=event) as observed:
-            status, ack = request(self.turns_url, body=event)
-            observed.update(status=status, response=ack)
-        if status != 202 or ack.get("eventId") != event["eventId"]:
-            raise RuntimeError("Agent Store returned an unexpected acknowledgment")
+        try:
+            with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
+                                 turnNumber=turn_number, eventId=event["eventId"], request=event) as observed:
+                try:
+                    status, ack = request(self.turns_url, body=event)
+                except ValueError:
+                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.") from None
+                if status != 202 or not isinstance(ack, dict) or ack.get("eventId") != event["eventId"]:
+                    raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.")
+                observed.update(status=status, response=ack)
+        except (OSError, HTTPException, RequestError) as error:
+            # The Kafka append may have succeeded before the response failed.
+            self.through_turn = None
+            if isinstance(error, RequestError):
+                raise
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                               "Turn acknowledgment unavailable. Reload history before sending another message.") from error
         self.through_turn = event["turnNumber"]
         self.pending = None
         return {"throughTurn": self.through_turn, "runtime": runtime}
@@ -368,6 +432,8 @@ def create_handler(conversation):
             def get():
                 if self.path == "/api/state":
                     self.json_reply(HTTPStatus.OK, conversation.state())
+                elif self.path == "/api/workspace":
+                    self.json_reply(HTTPStatus.OK, conversation.read_workspace())
                 elif self.path.partition("?")[0] == "/api/trace":
                     _, separator, query = self.path.partition("?")
                     scope = None
@@ -389,6 +455,22 @@ def create_handler(conversation):
                 else:
                     raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
             self.guard(get)
+
+        def do_PUT(self):
+            def put():
+                if self.path != "/api/workspace":
+                    raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > MAX_WORKSPACE_REQUEST:
+                        raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Workspace update is too large.")
+                    if length <= 0 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("invalid workspace update")
+                    snapshot = json.loads(self.rfile.read(length))
+                except (UnicodeError, ValueError):
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Send a workspace revision and files as JSON.") from None
+                self.json_reply(HTTPStatus.OK, conversation.replace_workspace(snapshot))
+            self.guard(put)
 
         def do_POST(self):
             def post():
@@ -451,22 +533,21 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--member-id", type=int, default=(uuid4().int % (2**63 - 1)) + 1)
-    parser.add_argument("--through-turn", type=int, default=0,
-                        help="Last accepted turn when reopening an existing member")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Enable an external runtime. Repeat for each executable.")
     args = parser.parse_args()
-    if not 1 <= args.member_id < 2**63 or not 0 <= args.through_turn < 2**63:
-        parser.error("member ID and through-turn must be within the signed 64-bit range")
+    if not 1 <= args.member_id < 2**63:
+        parser.error("member ID must be within the positive signed 64-bit range")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
+    # Nanobot's tokenizer otherwise creates an instance-home vocabulary cache.
+    os.environ["TIKTOKEN_CACHE_DIR"] = ""
     logger.disable("nanobot")
     try:
         provider = LiveProvider.from_environment()
     except (ModelError, ValueError) as error:
         parser.error(str(error))
-    conversation = Conversation(args.base_url, args.member_id, args.through_turn,
-                                configure_runtimes(parser, args.runtime), provider)
+    conversation = Conversation(args.base_url, args.member_id, configure_runtimes(parser, args.runtime), provider)
     with ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(conversation)) as server:
         print(f"Open http://127.0.0.1:{server.server_port} (member {args.member_id})", flush=True)
         try:

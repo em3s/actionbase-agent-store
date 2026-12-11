@@ -96,11 +96,11 @@ class NanobotBrowserContract(ExternalWorkerContract):
             self.external["ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS"] = "10"
 
     @contextmanager
-    def demo(self, through_turn, provider_env=None):
+    def demo(self, phase, provider_env=None):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", self.demo_port))
-        path = self.logs / f"{self.runtime}-through-{through_turn}.log"
+        path = self.logs / f"{self.runtime}-{phase}.log"
         runtime_args = [
             argument
             for name, executable in self.runtime_paths.items()
@@ -113,7 +113,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                 [
                     "uv", "run", "--no-env-file", "examples/nanobot_web.py", "--base-url", self.base_url,
                     "--port", str(self.demo_port), "--member-id", str(self.member),
-                    "--through-turn", str(through_turn), *runtime_args,
+                    *runtime_args,
                 ],
                 cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True,
             )

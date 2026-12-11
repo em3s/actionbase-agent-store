@@ -1,8 +1,12 @@
 import { Database } from "bun:sqlite";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from "./mailbox-schema";
 
+const toolName = "mcp__demo__conversation_stats";
+type ToolCall = { id: string; last_n?: number };
+type Stats = { turns: number; userMessages: number; assistantMessages: number };
+type ModelReply = { reply?: string; call?: ToolCall };
 type Message = { role: "user" | "assistant"; content: string };
 
 // In live mode, model requests use this line protocol so the container can
@@ -10,19 +14,17 @@ type Message = { role: "user" | "assistant"; content: string };
 const stdin = createInterface({ input: process.stdin });
 const lines = stdin[Symbol.asyncIterator]();
 const input = JSON.parse((await lines.next()).value) as {
-  message: string; history: Message[]; live?: boolean;
+  message: string; history: Message[]; live?: boolean; windows: Stats[];
 };
 if (!input.live) stdin.close();
 
 let modelQueue = Promise.resolve();
-function liveCompletion(): Promise<string> {
+function liveCompletion(toolAvailable: boolean, result?: Stats): Promise<ModelReply> {
   const request = modelQueue.then(async () => {
-    console.log(JSON.stringify({ providerRequest: true }));
+    console.log(JSON.stringify({ providerRequest: true, toolAvailable, result }));
     const response = await lines.next();
     if (response.done) throw new Error("The host model bridge disconnected");
-    const { reply } = JSON.parse(response.value);
-    if (typeof reply !== "string" || !reply.trim()) throw new Error("The host model did not return text");
-    return reply;
+    return JSON.parse(response.value);
   });
   modelQueue = request.then(() => {}, () => {});
   return request;
@@ -35,6 +37,7 @@ function textContent(content: unknown): string {
 }
 const messageId = crypto.randomUUID();
 const timestamp = new Date().toISOString();
+mkdirSync("/workspace/agent");
 const inbox = new Database("/workspace/inbound.db");
 inbox.exec(INBOUND_SCHEMA);
 inbox.run("INSERT INTO session_routing (id, channel_type, platform_id) VALUES (1, 'cli', 'demo')");
@@ -62,6 +65,8 @@ outbox.exec("PRAGMA busy_timeout = 5000");
 outbox.exec(OUTBOUND_SCHEMA);
 writeFileSync("/workspace/agent/container.json", JSON.stringify({
   provider: "claude", model: "claude-sonnet-4-6",
+  mcpServers: { demo: { command: "bun", args: ["/app/stats.ts"],
+    env: { AGENT_STORE_STATS: JSON.stringify(input.windows) } } },
 }));
 
 function escapeXml(text: string): string {
@@ -71,6 +76,8 @@ function escapeXml(text: string): string {
 
 const previous = input.history.findLast(item => item.role === "user")?.content;
 const modelCalls: string[] = [];
+let issued: ToolCall | undefined;
+let observed: Stats | undefined;
 const endpoint = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -79,7 +86,7 @@ const endpoint = Bun.serve({
     if (pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 32 });
     if (pathname !== "/v1/messages") return Response.json({});
     const body = await request.json() as {
-      model: string; stream?: boolean; messages: { role: string; content: unknown }[];
+      model: string; stream?: boolean; tools?: { name: string }[]; messages: { role: string; content: unknown }[];
     };
     const prompt = body.messages.filter(item => item.role === "user")
       .map(item => textContent(item.content))
@@ -91,20 +98,53 @@ const endpoint = Bun.serve({
       }, { status: 400 });
     }
 
-    let reply: string;
+    const toolsAvailable = body.tools?.some(tool => tool.name === toolName) === true;
+    if (issued) {
+      const toolResult = body.messages.flatMap(item =>
+        Array.isArray(item.content) ? item.content : [],
+      ).find(block => block.type === "tool_result" && block.tool_use_id === issued?.id);
+      if (!toolResult || toolResult.is_error) {
+        return Response.json({ type: "error", error: { type: "api_error", message: "Missing demo tool result" } }, { status: 502 });
+      }
+      const stats = input.windows[(issued.last_n ?? 20) - 1];
+      if (!Array.isArray(toolResult.content) || !toolResult.content.some(
+        (block: { text?: string }) => block.text?.trim() === JSON.stringify(stats),
+      )) {
+        return Response.json({ type: "error", error: { type: "api_error", message: "Invalid demo tool result" } }, { status: 502 });
+      }
+      observed = stats;
+    }
+    let completion: ModelReply;
     if (input.live) {
       try {
-        reply = await liveCompletion();
+        completion = await liveCompletion(toolsAvailable && !issued, observed);
       } catch {
         return Response.json({
           type: "error", error: { type: "api_error", message: "The host model bridge failed" },
         }, { status: 502 });
       }
+    } else if (observed) {
+      completion = { reply: `Conversation stats: ${JSON.stringify(observed)}` };
+    } else if (/conversation[_ ]stats|count.*(?:turns|messages)|(?:how many|number of).*?(?:turns|messages)/i.test(input.message)) {
+      if (!toolsAvailable) throw new Error("NanoClaw did not expose the demo tool");
+      completion = { call: { id: "toolu_agent_store_demo" } };
     } else {
-      reply = `You said: ${input.message}${previous ? `\n\nPrevious message: ${previous}` : ""}`;
-      modelCalls.push(reply);
+      completion = { reply: `You said: ${input.message}${previous ? `\n\nPrevious message: ${previous}` : ""}` };
     }
-    const text = `<message to="web">${escapeXml(reply)}</message>`;
+    if (completion.call) {
+      if (!toolsAvailable || issued) throw new Error("Unexpected demo tool call");
+      issued = completion.call;
+    } else if (typeof completion.reply !== "string" || !completion.reply.trim()) {
+      throw new Error("Missing demo model text");
+    }
+    if (completion.reply && !input.live) modelCalls.push(completion.reply);
+    const text = `<message to="web">${escapeXml(completion.reply ?? "")}</message>`;
+    const call = completion.call;
+    const args = call?.last_n === undefined ? {} : { last_n: call.last_n };
+    const stopReason = call ? "tool_use" : "end_turn";
+    const content = call
+      ? { type: "tool_use", name: toolName, id: call.id, input: args }
+      : { type: "text", text };
     const message = {
       id: "msg_agent_store_demo",
       type: "message",
@@ -117,14 +157,14 @@ const endpoint = Bun.serve({
     };
     const events: [string, object][] = [
       ["message_start", { message }],
-      ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
-      ["content_block_delta", { index: 0, delta: { type: "text_delta", text } }],
+      ["content_block_start", { index: 0, content_block: call ? { ...content, input: {} } : { type: "text", text: "" } }],
+      ["content_block_delta", { index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(args) } : { type: "text_delta", text } }],
       ["content_block_stop", { index: 0 }],
-      ["message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 8 } }],
+      ["message_delta", { delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 8 } }],
       ["message_stop", {}],
     ];
     if (!body.stream) return Response.json({
-      ...message, content: [{ type: "text", text }], stop_reason: "end_turn",
+      ...message, content: [content], stop_reason: stopReason,
       usage: { ...message.usage, output_tokens: 8 },
     });
     return new Response(events.map(([type, data]) =>
@@ -142,6 +182,7 @@ const runner = Bun.spawn(["bun", "/app/src/index.ts"], {
     PATH: process.env.PATH,
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${endpoint.port}`,
     ANTHROPIC_AUTH_TOKEN: "local-placeholder",
+    ENABLE_TOOL_SEARCH: "false",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   },
 });
@@ -161,7 +202,7 @@ try {
     if (row) {
       const content = JSON.parse(row.content);
       if (content.failureNotice || typeof content.text !== "string") break;
-      console.log(JSON.stringify({ inReplyTo: row.in_reply_to, text: content.text, modelCalls }));
+      console.log(JSON.stringify({ inReplyTo: row.in_reply_to, text: content.text, modelCalls, tool: observed && { call: issued, result: observed } }));
       process.exitCode = 0;
       break;
     }

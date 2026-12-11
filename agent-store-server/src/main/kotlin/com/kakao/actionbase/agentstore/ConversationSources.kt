@@ -133,6 +133,19 @@ internal fun conversationKey(member: Long, turn: Long): ByteArray {
     return conversationKeyPrefix(member) + longKey(turn)
 }
 
+internal fun lastDurableTurn(storage: AgentStoreStorage, member: Long): Long {
+    val prefix = conversationKeyPrefix(member)
+    val row = storage.last(prefix) ?: return 0L
+    return try {
+        check(row.key.size == prefix.size + Long.SIZE_BYTES)
+        val turn = ByteBuffer.wrap(row.key, prefix.size, Long.SIZE_BYTES).long
+        check(turn > 0)
+        decodeTurn(conversationEventReader.readTree(row.value), member, turn).turn
+    } catch (_: Exception) {
+        throw IllegalStateException("Invalid stored conversation head")
+    }
+}
+
 private fun conversationKeyPrefix(member: Long): ByteArray =
     "conversation\u0000".toByteArray(Charsets.UTF_8) + longKey(member)
 

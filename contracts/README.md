@@ -16,7 +16,8 @@ queue v1 and aggregation v1 are outside this surface.
 append, sorted indexed scan and cursor pagination. It checks descriptor and
 mutation response fields, scan order and envelope, and the HTTP 400 responses
 for unsupported immutable-edge schemas, GET and POST point lookup, and row
-update/delete. Range deletion has its own endpoint and remains a future contract.
+update/delete. The [indexed range contract](#immutable-indexed-ranges)
+covers deletion through the separate scan endpoint.
 
 The synchronous append check uses a separate source partition and exercises the
 upstream `lock` and `force` query parsing rules on a SYNC table, including
@@ -270,6 +271,38 @@ with the correct token retries using the same group, commits only after
 a durable HTTP acknowledgment, and leaves the Kafka topic unchanged.
 The contract also checks authenticated replay and a cold SlateDB read
 after restarting Agent Store.
+
+## Workspace state and conversation recovery
+
+`GET /agent-store/v1/workspaces/{memberId}` reads one member's workspace.
+An empty workspace has revision `0` and an empty `files` object. Send the
+current revision and full file map to `PUT` on the same path. An update
+replaces the file set and returns the new revision. Omitted files are
+removed. A stale revision returns `409`.
+
+The accepted filenames are `SOUL.md`, `MEMORY.md`, `USER.md`,
+`IDENTITY.md`, and `AGENTS.md`. Values are strings with a 64 KiB UTF-8
+limit per file and a 2 MiB limit for the encoded HTTP request.
+
+The dual-backend suite runs `workspace_storage.py` on Redis and SlateDB
+backed by MinIO. It checks exact UTF-8 text, blank and omitted files, member
+isolation, validation before writing, and one winner for two concurrent
+writes at the same revision. It repeats read checks after restarting.
+
+`GET /agent-store/v1/conversations/{memberId}/head` returns
+`{"throughTurn": N}`, the highest durable or broker-admitted turn
+number. A new conversation returns `0`. This recovery call uses the
+configured relay group's committed offsets and a bounded Kafka read.
+A broker outage, retention gap, or exceeded recovery bound returns
+`503`. Use a noncompacted topic with nontransactional producers so
+pending offsets remain contiguous. A recovered turn can still be pending
+apply and temporarily unavailable to the turn-window endpoint.
+
+The external worker contract checks workspace revision conflicts and
+member isolation. It clears the fixture's Redis stream, restarts the
+server with the worker stopped, and recovers the broker-admitted head
+before the turn becomes visible. It checks the durable head again
+after replay and restart.
 
 ## External worker batch apply
 

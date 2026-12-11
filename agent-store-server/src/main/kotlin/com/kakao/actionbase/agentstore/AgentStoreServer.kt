@@ -16,6 +16,14 @@ internal val json = ObjectMapper()
 private val edgePointParameter = Regex("(source|target)(?:\\[\\d*\\])?")
 internal class HttpFailure(val status: Int, message: String) : RuntimeException(message)
 
+internal fun positiveMemberId(value: String): Long {
+    val member = value.toLongOrNull()
+    require(value.all { it in '0'..'9' } && member != null && member > 0) {
+        "member must be a positive integer"
+    }
+    return member
+}
+
 fun main(args: Array<String>) {
     if (args.contentEquals(arrayOf("worker"))) {
         runAgentStoreWorker()
@@ -61,6 +69,10 @@ fun main(args: Array<String>) {
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
     val catalog = MetadataCatalog(storage)
+    val workspaces = AgentWorkspace(storage)
+    val conversationHead = ConversationHead(storage, relaySettings?.let {
+        KafkaConversationHead(it.bootstrapServers, it.topic, it.groupId)
+    })
     val api = ImmutableEdgeApi(storage, catalog)
     val mutable = MutableEdgeApi(storage, catalog)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
@@ -82,7 +94,10 @@ fun main(args: Array<String>) {
     server.createContext("/") { exchange ->
         exchange.use {
             try {
-                val response = route(exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead, ingress, externalApply)
+                val response = route(
+                    exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead,
+                    ingress, externalApply, workspaces, conversationHead,
+                )
                 if (response is StatusResponse) {
                     val body = response.body
                     if (body == null) exchange.sendResponseHeaders(response.status, -1)
@@ -151,12 +166,23 @@ private fun route(
     conversationRead: ConversationRead?,
     ingress: ConversationIngress?,
     externalApply: ExternalRelayApply?,
+    workspaces: AgentWorkspace,
+    conversationHead: ConversationHead,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
     val method = exchange.requestMethod
     if (method == "GET" && path == listOf("health")) {
         if (relayFailed) throw HttpFailure(503, "Kafka relay stopped")
         return mapOf("status" to "UP")
+    }
+    if (path.size == 4 && path.take(3) == listOf("agent-store", "v1", "workspaces")) {
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+        return when (method) {
+            "GET" -> workspaces.read(path[3])
+            "PUT" -> workspaces.replace(path[3], exchange.body(conversationEventReader, MAX_WORKSPACE_JSON_BYTES))
+            else -> throw HttpFailure(405, "Method not allowed")
+        }
     }
     if (method == "POST" && path.size == 4 && path.take(3) == listOf("agent-store", "internal", "v1") &&
         (path[3] == "apply" || path[3] == "apply-turns")
@@ -184,6 +210,13 @@ private fun route(
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
             return StatusResponse(202, writer.append(path[3], exchange.body(conversationEventReader)))
         }
+    }
+    if (method == "GET" && path.size == 5 && path.take(3) ==
+        listOf("agent-store", "v1", "conversations") && path[4] == "head"
+    ) {
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
+        return conversationHead.read(path[3])
     }
     if (method == "GET" && path == listOf("graph", "v3")) return mapOf("engine" to "v3")
     if (method == "GET" && path == listOf("graph", "v3", "datastore")) {
@@ -343,12 +376,12 @@ private fun HttpExchange.queryParameters(rejectDuplicates: Boolean = false): Map
     }
 }
 
-private fun HttpExchange.body(reader: ObjectReader = json.reader()): JsonNode =
-    requireNotNull(reader.readTree(bodyBytes())) { "Request body is required" }
+private fun HttpExchange.body(reader: ObjectReader = json.reader(), maxBytes: Int = 1_048_576): JsonNode =
+    requireNotNull(reader.readTree(bodyBytes(maxBytes))) { "Request body is required" }
 
-private fun HttpExchange.bodyBytes(): ByteArray = requestBody.use {
-    val bytes = it.readNBytes(1_048_577)
-    if (bytes.size > 1_048_576) throw HttpFailure(413, "Request body is too large")
+private fun HttpExchange.bodyBytes(maxBytes: Int = 1_048_576): ByteArray = requestBody.use {
+    val bytes = it.readNBytes(maxBytes + 1)
+    if (bytes.size > maxBytes) throw HttpFailure(413, "Request body is too large")
     bytes
 }
 

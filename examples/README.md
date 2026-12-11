@@ -37,7 +37,8 @@ docker build -t actionbase-agent-store/nanoclaw-demo:2026.11.0 \
 ```
 
 The NanoClaw turn runs in a fresh container with an isolated network and a
-loopback model. The container needs no mounted project or session data.
+loopback model bridge. The container uses temporary scratch storage for its
+mailbox and runtime files. Actionbase holds the saved workspace and conversation.
 
 ## Start the demo
 
@@ -57,8 +58,41 @@ uv run examples/nanobot_web.py --base-url http://127.0.0.1:8080 \
 Open `http://127.0.0.1:8090`. Choose **Local stub**, send a message, then ask
 what you said. Press Enter to send or Shift+Enter for a newline. Reload
 history to read the stored conversation through Agent Store.
-To reopen a conversation after restarting the demo, pass its
-`--member-id` and the last accepted turn as `--through-turn`.
+
+## Workspace and restart recovery
+
+Open **Workspace** in the inspector to edit `AGENTS.md`, `SOUL.md`,
+`IDENTITY.md`, `USER.md`, or `MEMORY.md`. **Reload** reads the saved snapshot
+and **Save** replaces it using the displayed revision. An empty workspace is
+shown as unconfigured. If a save reports a revision conflict, copy your
+unsaved edits before reloading. A workspace read failure stops the turn.
+
+The editor uses `GET` and `PUT /agent-store/v1/workspaces/{member}`. The
+snapshot contains `revision` and `files`. A fresh runtime uses the saved
+profile and recent conversation as context. Runtime adapters can use
+temporary files and databases during the turn. Use synthetic content for
+demos. In live mode, the selected model provider receives the turn context.
+
+Omit `--member-id` to open a new demo conversation. To reopen an existing
+one after restarting, pass the member ID printed at startup as `--member-id`.
+The demo discovers the last accepted turn through
+`GET /agent-store/v1/conversations/{member}/head`. If the turn is accepted
+and the history is still catching up, the chat shows a waiting state. Use
+**Reload history** to check again.
+
+Run one demo writer per member. Member IDs scope the local demo's data.
+The demo assumes a trusted local environment and provides no end-user
+authentication, OAuth session restoration, or account connectors.
+
+### Verify recovery and tool calls
+
+| Check | Passing evidence |
+| --- | --- |
+| Fresh workspace | Save a synthetic marker in each supported file. A fresh runtime receives all five markers. After an edit, the next fresh runtime receives the new revision. |
+| Empty workspace and read failure | An empty member shows an unconfigured workspace. A workspace read failure results in zero model requests and zero appended turns. |
+| Cold conversation recovery | After persistence, expire the member's Redis cache and restart the demo against the same store. History reloads in order and the next turn uses the restored context. |
+| Member scope | Two disposable members with distinct markers each see their own workspace, history, and tool results. |
+| Tool observability | Match the read-only tool call and result in **Agent & tools** to the following model request. |
 
 ## Inspect a turn
 
@@ -102,10 +136,9 @@ OpenAI is the default when the server has a key. To override the
 `ACTIONBASE_DEMO_MODEL` or `ACTIONBASE_DEMO_API_BASE` in the server environment.
 Select **Local stub** to run an offline turn.
 
-With nanobot and OpenAI selected, try “Use the conversation statistics
-tool to summarize the last three turns.” The read-only tool counts messages
-in the context already loaded for the turn. The other demo runtime profiles
-run with tools disabled.
+For a runtime that offers `conversation_stats` in **Agent & tools**, try
+“Use the conversation statistics tool to summarize the last three turns.”
+The tool reads message counts from the context already loaded for the turn.
 
 The [browser contract](../contracts/README.md#optional-browser-contract)
 accepts the same runtime flags and verifies that each runtime can continue

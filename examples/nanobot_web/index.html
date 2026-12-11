@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'self'">
-  <title>Nanobot · Actionbase Agent Store</title>
+  <title>Actionbase Agent Store</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
   <link rel="stylesheet" href="/demo.css">
   <script src="/demo.js" defer></script>
 </head>
@@ -13,8 +14,8 @@
     <header>
       <div>
         <p class="eyebrow">Actionbase Agent Store</p>
-        <h1 id="title">Chat with nanobot</h1>
-        <p class="intro" id="intro">A local demo model reads recent turns from Agent Store before each reply. Send two messages to see it recall the previous one.</p>
+        <h1>Agent chat</h1>
+        <p class="intro">Switch runtimes while keeping the same conversation in Actionbase.</p>
       </div>
       <button type="button" class="secondary" id="reload">Reload history</button>
     </header>
@@ -65,6 +66,7 @@
             <button type="button" id="timeline-tab" role="tab" aria-selected="true" aria-controls="trace-view" data-view="timeline">Timeline</button>
             <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
             <button type="button" id="agent-tab" role="tab" aria-selected="false" aria-controls="agent-view" tabindex="-1" data-view="agent">Agent &amp; tools</button>
+            <button type="button" id="workspace-tab" role="tab" aria-selected="false" aria-controls="workspace-view" tabindex="-1" data-view="workspace">Workspace</button>
           </div>
           <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
             <div class="trace-columns" aria-hidden="true">
@@ -94,6 +96,25 @@
             <p id="agent-empty" class="trace-empty" role="status">Select a turn to see agent activity.</p>
             <div id="agent-activity"></div>
           </div>
+          <section id="workspace-view" role="tabpanel" aria-labelledby="workspace-tab" hidden>
+            <div class="workspace-toolbar">
+              <label for="workspace-file">File</label>
+              <select id="workspace-file">
+                <option>AGENTS.md</option>
+                <option>IDENTITY.md</option>
+                <option>MEMORY.md</option>
+                <option>SOUL.md</option>
+                <option>USER.md</option>
+              </select>
+              <span id="workspace-source">Actionbase</span>
+            </div>
+            <textarea id="workspace-editor" aria-label="Workspace file content" aria-describedby="workspace-status" spellcheck="false" disabled></textarea>
+            <div class="workspace-footer">
+              <p id="workspace-status" role="status">Open the Workspace tab to load files.</p>
+              <button id="workspace-reload" type="button">Reload</button>
+              <button id="workspace-save" type="button" disabled>Save</button>
+            </div>
+          </section>
         </div>
       </aside>
     </div>

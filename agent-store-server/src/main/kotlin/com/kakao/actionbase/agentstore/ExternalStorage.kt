@@ -2,11 +2,14 @@ package com.kakao.actionbase.agentstore
 
 import io.slatedb.uniffi.Db
 import io.slatedb.uniffi.DbBuilder
+import io.slatedb.uniffi.DurabilityLevel
 import io.slatedb.uniffi.IsolationLevel
+import io.slatedb.uniffi.IterationOrder
 import io.slatedb.uniffi.KeyRange
 import io.slatedb.uniffi.ObjectStore
 import io.slatedb.uniffi.ObjectStoreBuilder
 import io.slatedb.uniffi.ObjectStoreType
+import io.slatedb.uniffi.ScanOptions
 import io.slatedb.uniffi.WriteBatch
 import redis.clients.jedis.JedisPooled
 import java.net.URI
@@ -122,10 +125,26 @@ private class RedisStorage(uri: URI, keyspace: String) : AgentStoreStorage {
         return results.chunked(2).map { (key, value) -> StorageRow(key, value) }
     }
 
+    override fun last(prefix: ByteArray): StorageRow? {
+        val start = byteArrayOf('['.code.toByte()) + prefix
+        val stop = prefixSuccessor(prefix)?.let { byteArrayOf('('.code.toByte()) + it } ?: "+".toByteArray()
+        @Suppress("UNCHECKED_CAST")
+        val result = redis.eval(LAST, keys, listOf(stop, start)) as List<ByteArray>
+        return if (result.isEmpty()) null else StorageRow(result[0], result[1])
+    }
+
     override fun close() = redis.close()
 
     companion object {
         // Both keys share the same Redis Cluster slot. Each script holds a consistent view of the index and rows.
+        private val LAST = """
+            local rows = redis.call('ZREVRANGEBYLEX', KEYS[2], ARGV[1], ARGV[2], 'LIMIT', 0, 1)
+            if #rows == 0 then return {} end
+            local value = redis.call('HGET', KEYS[1], rows[1])
+            if not value then return redis.error_reply('Missing indexed storage row') end
+            return {rows[1], value}
+        """.trimIndent().toByteArray()
+
         private val PUT_IF_ABSENT = """
             local inserted = redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
             if inserted == 1 then redis.call('ZADD', KEYS[2], 0, ARGV[1]) end
@@ -351,6 +370,15 @@ private class SlateStorage(private val store: ObjectStore, private val db: Db) :
         val range = KeyRange(bounds.start, bounds.includeStart, bounds.stop, false)
         db.scan(range).join().use { iterator ->
             iterator.nextBatch(limit).join().map { StorageRow(it.key(), it.value()) }
+        }
+    }
+
+    override fun last(prefix: ByteArray): StorageRow? = lifecycle.read {
+        checkOpen()
+        val range = KeyRange(prefix, true, prefixSuccessor(prefix), false)
+        val options = ScanOptions(DurabilityLevel.REMOTE, false, 64 * 1024L, true, 1, IterationOrder.DESCENDING, null, null)
+        db.scanWithOptions(range, options).join().use { iterator ->
+            iterator.nextBatch(1).join().firstOrNull()?.let { StorageRow(it.key(), it.value()) }
         }
     }
 

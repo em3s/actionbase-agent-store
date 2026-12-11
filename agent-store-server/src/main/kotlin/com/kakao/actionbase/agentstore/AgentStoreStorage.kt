@@ -29,6 +29,9 @@ interface AgentStoreStorage : AutoCloseable {
     fun scan(prefix: ByteArray, after: ByteArray?, limit: Int): List<StorageRow> =
         scanRange(prefix, prefixSuccessor(prefix), after, limit)
 
+    /** Returns the last row under the prefix in unsigned byte order. */
+    fun last(prefix: ByteArray): StorageRow?
+
     /** Scans in unsigned byte order. The optional pagination cursor is exclusive. */
     fun scanRange(
         startInclusive: ByteArray,
@@ -117,6 +120,14 @@ internal class MemoryAgentStoreStorage : AgentStoreStorage {
             .take(limit)
             .map { StorageRow(it.key.copyOf(), it.value.copyOf()) }
             .toList()
+    }
+
+    @Synchronized
+    override fun last(prefix: ByteArray): StorageRow? {
+        val tail = entries.tailMap(prefix, true)
+        val stop = prefixSuccessor(prefix)
+        val row = (if (stop == null) tail else tail.headMap(stop, false)).lastEntry() ?: return null
+        return StorageRow(row.key.copyOf(), row.value.copyOf())
     }
 
     override fun close() = Unit

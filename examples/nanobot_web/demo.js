@@ -7,10 +7,7 @@ const reload = document.querySelector("#reload");
 const status = document.querySelector("#status");
 const runtime = document.querySelector("#runtime");
 const provider = document.querySelector("#provider");
-const title = document.querySelector("#title");
-const intro = document.querySelector("#intro");
 const runtimeNote = document.querySelector("#runtime-note");
-const nanobotIntro = intro.textContent;
 const canUseLiveMode = window.isSecureContext && (
   location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
 );
@@ -40,6 +37,18 @@ const traceDetailsSection = document.querySelector("#trace-data");
 const agentView = document.querySelector("#agent-view");
 const agentActivity = document.querySelector("#agent-activity");
 const agentEmpty = document.querySelector("#agent-empty");
+const workspaceView = document.querySelector("#workspace-view");
+const workspaceFile = document.querySelector("#workspace-file");
+const workspaceEditor = document.querySelector("#workspace-editor");
+const workspaceSource = document.querySelector("#workspace-source");
+const workspaceStatus = document.querySelector("#workspace-status");
+const workspaceSave = document.querySelector("#workspace-save");
+const workspaceReload = document.querySelector("#workspace-reload");
+let workspaceRevision = null;
+let workspaceSavedFiles = {};
+let workspaceFiles = {};
+let workspaceBusy = false;
+let workspaceConflict = false;
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
 const modelRequestActions = new Set(["demo.request", "Request completion"]);
@@ -88,17 +97,71 @@ async function call(path, options) {
   return result;
 }
 
+function updateWorkspaceControls() {
+  const dirty = Object.keys(workspaceFiles).some((name) => workspaceFiles[name] !== workspaceSavedFiles[name]);
+  workspaceEditor.disabled = workspaceBusy || workspaceRevision === null;
+  workspaceReload.disabled = workspaceBusy;
+  workspaceSave.disabled = workspaceBusy || workspaceConflict || workspaceRevision === null || !dirty;
+}
+
+function showWorkspaceFile() {
+  workspaceEditor.value = workspaceFiles[workspaceFile.value] ?? "";
+  workspaceEditor.setAttribute("aria-label", `${workspaceFile.value} content`);
+}
+
+async function requestWorkspace(save, discardDraft = false) {
+  if (workspaceBusy) return;
+  const dirty = Object.keys(workspaceFiles).some((name) => workspaceFiles[name] !== workspaceSavedFiles[name]);
+  if (!save && dirty && !discardDraft && !window.confirm("Reload the Actionbase workspace and discard your unsaved edits?")) return;
+  workspaceBusy = true;
+  updateWorkspaceControls();
+  workspaceStatus.textContent = save ? "Saving to Actionbase…" : "Loading from Actionbase…";
+  try {
+    const result = await call("/api/workspace", save ? {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({revision: workspaceRevision, files: workspaceFiles}),
+    } : {cache: "no-store"});
+    workspaceRevision = result.revision;
+    workspaceSavedFiles = result.files;
+    workspaceFiles = {...result.files};
+    workspaceConflict = false;
+    workspaceSource.textContent = `Actionbase · Revision ${workspaceRevision}`;
+    showWorkspaceFile();
+    workspaceStatus.textContent = save ? "Workspace saved." : "Workspace loaded.";
+  } catch (error) {
+    if (error.status === 409) {
+      workspaceConflict = true;
+      workspaceStatus.textContent = "A newer revision exists. Copy your edits before reloading.";
+    } else {
+      workspaceStatus.textContent = save ? "Could not save. Your edits are still here." : "Could not load. Try Reload.";
+    }
+  } finally {
+    workspaceBusy = false;
+    updateWorkspaceControls();
+  }
+}
+
+workspaceFile.addEventListener("change", showWorkspaceFile);
+workspaceEditor.addEventListener("input", () => {
+  if (workspaceEditor.value || Object.hasOwn(workspaceSavedFiles, workspaceFile.value)) {
+    workspaceFiles[workspaceFile.value] = workspaceEditor.value;
+  } else {
+    delete workspaceFiles[workspaceFile.value];
+  }
+  updateWorkspaceControls();
+});
+workspaceSave.addEventListener("click", () => requestWorkspace(true));
+workspaceReload.addEventListener("click", () => requestWorkspace(false));
+
 function updateRuntime() {
   const name = runtimeLabels.get(runtime.value);
-  title.textContent = `Chat with ${name}`;
   message.placeholder = `Tell ${name} something to remember…`;
   renderProviders();
 }
 
 function updateProvider() {
   const demo = provider.value === "demo";
-  intro.textContent = demo && runtime.value === "nanobot"
-    ? nanobotIntro : "This runtime reads the shared Agent Store history before each reply.";
   runtimeNote.textContent = demo ? "Local stub" : "OpenAI";
 }
 
@@ -653,9 +716,15 @@ function selectTraceTab(tab) {
     traceTab.tabIndex = traceTab === tab ? 0 : -1;
   }
   const agent = traceMode === "agent";
-  traceView.hidden = agent;
-  traceDetailsSection.hidden = agent;
+  const workspace = traceMode === "workspace";
+  traceView.hidden = agent || workspace;
+  traceDetailsSection.hidden = agent || workspace;
   agentView.hidden = !agent;
+  workspaceView.hidden = !workspace;
+  if (workspace) {
+    if (workspaceRevision === null) requestWorkspace(false, true);
+    return;
+  }
   if (agent) {
     renderAgentActivity();
     return;

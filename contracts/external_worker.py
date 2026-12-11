@@ -2,6 +2,7 @@
 """Check the external Kafka worker against the authenticated durable apply API."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -22,6 +23,16 @@ READ_PATH = f"{WRITE_PATH.format(MEMBER)}?limit=1&throughTurn=1"
 TURN = TURNS[0]
 EVENT = {"kind": "conversation", "memberId": MEMBER, **TURN}
 EXPECTED = {"turns": [{"eventId": TURN["eventId"], "turn": TURN["turnNumber"], "payload": TURN["payload"]}]}
+HEAD_PATH = f"/agent-store/v1/conversations/{MEMBER}/head"
+WORKSPACE_PATH = f"/agent-store/v1/workspaces/{MEMBER}"
+EMPTY_WORKSPACE = {"revision": 0, "files": {}}
+WORKSPACE_FILES = {
+    "SOUL.md": "Keep answers concise.",
+    "MEMORY.md": "Remember the launch date.",
+    "USER.md": "Prefer Korean answers.",
+    "IDENTITY.md": "Fixture assistant",
+    "AGENTS.md": "Call the workspace tools.",
+}
 
 
 class ExternalWorkerContract(ConversationWriteContract):
@@ -95,20 +106,46 @@ class ExternalWorkerContract(ConversationWriteContract):
         expect(status, 503, f"unavailable durable turn: {body}")
         expect(body.get("message"), "Recent turns are temporarily incomplete", "no durable rows")
 
+    def expect_head(self, turn):
+        expect(self.request("GET", HEAD_PATH), (200, {"throughTurn": turn}), "recoverable latest turn")
+
+    def seed_workspace(self):
+        expect(self.request("GET", WORKSPACE_PATH), (200, EMPTY_WORKSPACE), "new workspace")
+        for invalid in ({"../SOUL.md": "escape"}, {"SOUL.md": "한" * 22_000}):
+            status, _ = self.request("PUT", WORKSPACE_PATH, {"revision": 0, "files": invalid})
+            expect(status, 400, "invalid workspace input")
+
+        def replace():
+            return self.request("PUT", WORKSPACE_PATH, {"revision": 0, "files": WORKSPACE_FILES})
+
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            replies = list(threads.map(lambda _: replace(), range(2)))
+        expect(sorted(status for status, _ in replies), [200, 409], "one concurrent workspace write")
+        expect(self.request("GET", WORKSPACE_PATH), (200, {"revision": 1, "files": WORKSPACE_FILES}),
+               "canonical workspace snapshot")
+        another = f"/agent-store/v1/workspaces/{MEMBER + 1}"
+        expect(self.request("GET", another), (200, EMPTY_WORKSPACE), "workspace member isolation")
+
     def run(self):
         self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
         with self.process("without-worker", self.initial_group, extra_env=self.external):
+            self.expect_head(0)
+            self.seed_workspace()
             self.write(TURN, cached=True)
             self.expect_ttl([TURN], 3540)
             self.expect_visible()
             expect(self.committed(self.initial_group), None, "external server has no embedded consumer")
             expect(self.end_offset(), 1, "public POST appends one Kafka record")
+            expect(self.cache("clear"), 1, "clear the fixture's Redis stream")
 
         redis_prefix = self.write_env["ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX"]
         cold = {**self.external, "ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_PREFIX": redis_prefix + ":cold"}
         with self.process("cold-with-worker", self.initial_group, extra_env=cold):
             self.expect_missing()
-            self.expect_ttl([TURN], 3500)
+            self.expect_head(1)
+            expect(self.cache("inspect")["ttl"], -2, "original Redis stream stays cleared")
+            expect(self.request("GET", WORKSPACE_PATH), (200, {"revision": 1, "files": WORKSPACE_FILES}),
+                   "workspace survives restart while the consumer is stopped")
             self.apply(401)
             wrong_token = token_urlsafe(32)
             self.apply(401, wrong_token)
@@ -131,6 +168,7 @@ class ExternalWorkerContract(ConversationWriteContract):
 
                 eventually("same consumer group to apply and commit the original event", committed)
                 self.expect_visible()
+                self.expect_head(1)
                 self.apply(204, self.token)
                 self.expect_visible()
                 expect(self.end_offset(), 1, "worker and direct replay cannot re-publish")
@@ -143,8 +181,19 @@ class ExternalWorkerContract(ConversationWriteContract):
         }
         with self.process("read-only-restart", extra_env=read_only):
             self.expect_visible()
+            self.expect_head(1)
+            expect(self.request("PUT", WORKSPACE_PATH, {"revision": 1, "files": {"MEMORY.md": "Updated"}}),
+                   (200, {"revision": 2, "files": {"MEMORY.md": "Updated"}}), "replace the full workspace file set")
+            fully_escaped = {name: chr(1) * 65_536 for name in WORKSPACE_FILES}
+            status, snapshot = self.request("PUT", WORKSPACE_PATH, {"revision": 2, "files": fully_escaped})
+            expect(status, 200, "accept all five files at the UTF-8 limit even when JSON-escaped")
+            assert snapshot == {"revision": 3, "files": fully_escaped}, "workspace size-limit round trip"
             expect(self.committed(self.initial_group), 1, "committed next offset survives restart")
             expect(self.end_offset(), 1, "no Kafka re-publish after restart")
+
+        with self.process("unavailable-head", self.initial_group, topic=self.topic + "-missing", extra_env=cold):
+            status, _ = self.request("GET", HEAD_PATH)
+            expect(status, 503, "unknown broker state cannot fall back to the durable cursor")
 
         print(
             f"External worker contract passed for {self.topic}: cached acknowledgment before worker, "

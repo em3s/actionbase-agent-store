@@ -19,7 +19,7 @@ internal class ConversationRead(private val sources: ConversationSources) : Auto
     @JvmOverloads
     fun read(member: String, params: Map<String, String>, traceTurn: Long? = null): Map<String, List<ConversationTurn>> {
         require(params.keys == setOf("limit", "throughTurn")) { "limit and throughTurn are required" }
-        val memberId = positiveLong(member, "member")
+        val memberId = positiveMemberId(member)
         val limit = positiveLong(params.getValue("limit"), "limit")
         require(limit <= 100) { "limit must be between 1 and 100" }
         val through = positiveLong(params.getValue("throughTurn"), "throughTurn")

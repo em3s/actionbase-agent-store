@@ -66,7 +66,7 @@ button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3p
 .trace-turn-tabs button { flex: 0 0 auto; min-height: 34px; padding: 0 11px; border: 0; border-radius: 0; background: transparent; color: var(--subtle); font: .75rem var(--mono); }
 .trace-turn-tabs button + button { border-left: 1px solid var(--line); }
 .trace-turn-tabs button[aria-selected="true"] { background: #293951; color: #eef2f8; box-shadow: inset 0 -2px var(--accent); }
-.trace-tabs { display: flex; padding: 0 8px; background: #222c3c; border-bottom: 1px solid var(--line); }
+.trace-tabs { display: flex; flex: 0 0 auto; overflow-x: auto; padding: 0 8px; background: #222c3c; border-bottom: 1px solid var(--line); }
 .trace-tabs button { min-height: 38px; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--subtle); font-size: .8rem; }
 .trace-tabs button[aria-selected="true"] { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
 .inspector button:focus-visible, .inspector pre:focus-visible, .inspector summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -124,6 +124,17 @@ button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3p
 .agent-meta { margin-inline-start: 8px; color: var(--subtle); font-size: .7rem; }
 .agent-card pre { margin: 0; padding: 8px 14px 10px; background: #1b2931; color: #c1e9da; font: .72rem/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-payload h4 { margin: 0; padding: 7px 14px 0; color: var(--subtle); font: .72rem var(--mono); }
+#workspace-view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; }
+#workspace-view[hidden] { display: none; }
+.workspace-toolbar, .workspace-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.workspace-toolbar label, #workspace-source, #workspace-status { color: var(--subtle); font-size: .75rem; }
+#workspace-source { margin-inline-start: auto; font-family: var(--mono); }
+#workspace-file, #workspace-editor { border: 1px solid var(--line); border-radius: 5px; background: #19212e; color: #eef2f8; font: .8rem var(--mono); }
+#workspace-file { padding: 5px 7px; }
+#workspace-editor { flex: 1; min-height: 72px; padding: 10px; resize: none; line-height: 1.55; }
+#workspace-editor:focus-visible, #workspace-file:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#workspace-status { flex: 1 1 150px; margin: 0; }
+.workspace-footer button { min-height: 34px; padding: 4px 9px; font-size: .76rem; }
 @media (min-width: 961px) {
   .shell { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100vh; height: 100dvh; min-height: 410px; }
 }

@@ -1,12 +1,17 @@
 # Actionbase Agent Store
 
-> **Status: experimental personal project**, developed separately from official Actionbase releases. The conversation path and immutable-edge tables are covered by contracts today. Full Actionbase v3 API parity is in progress.
+Actionbase Agent Store is a shared store for Claw and custom conversation
+runtimes. A runtime can restart with an empty workspace and load a member's
+saved profile and recent turns through one Actionbase API. The goal is one
+database for stateless, multi-tenant services, including memory and application
+state.
 
+This is an experimental personal project developed separately from official
+Actionbase releases. Actionbase v3 API parity is in progress.
 [Upstream discussion · kakao/actionbase#516](https://github.com/kakao/actionbase/issues/516)
 
-Agent services usually pair a cache with a durable database. Each team then rebuilds the same plumbing on top: event delivery, replay after failures, cache updates, and merging recent turns with long-term history.
-
-Actionbase Agent Store packages that plumbing behind one tested API, built on Actionbase v3. Conversation is the first workload. An agent appends a turn with one call. Kafka carries the event, Redis serves recent turns, and SlateDB keeps durable history. The agent loop and the chat UI read the same ordered, deduplicated turns.
+The local demo scopes data by member ID and assumes one writer per member.
+Hosted use requires tenant authentication and write coordination.
 
 ## How it works
 
@@ -23,7 +28,7 @@ flowchart TB
     end
     Chat -->|Send message| Runtime
     Runtime --> Context
-    Context -->|Read recent turns| Store["Actionbase Agent Store<br/>One API · Ordered, deduplicated turns"]
+    Context -->|Read profile and recent turns| Store["Actionbase Agent Store<br/>One API · Member-scoped state"]
     Save -.->|Append turn| Store
     Chat -->|Read history| Store
     Store -.->|Publish turn| Kafka[("Kafka<br/>Buffers write bursts")]
@@ -45,27 +50,30 @@ flowchart TB
 
 **Arrow legend** · `──▶` Read or loop step · `┄┄▶` Write or asynchronous event
 
-- **Async write.** An append is accepted once Kafka acknowledges it. The store then updates Redis. Kafka buffers write bursts, and the async worker can send turns back to Agent Store in batches. The worker commits its offset after SlateDB makes the batch durable. If Kafka does not acknowledge the append, the call returns HTTP 503 and Redis is left untouched.
-- **Hot tier.** Redis keeps a bounded window of recent turns, so the agent loop reads its next context from memory when Redis has the requested window.
-- **Durable tier.** SlateDB on object storage keeps full history for the chat UI and for recovery after a cache miss. Long-term growth stays off the in-memory tier.
-- **One read contract.** Reads query both tiers in parallel and merge them into one window. If SlateDB misses its 50 ms budget, Redis answers alone when it covers every requested turn. Otherwise the read returns HTTP 503.
+Conversation was the first workload. Kafka confirms each append before Agent
+Store updates Redis. A cache update failure can still return HTTP 503 after
+Kafka accepts the turn. The worker applies turns in batches and commits its
+offset after SlateDB persists them.
 
-The write path follows the [Actionbase async processing pattern](https://kakao.github.io/actionbase/stories/use-cases/kakaotalk-gift-recent-views/). The streaming worker can run in the server process or [as a separate process](contracts/README.md#external-kafka-worker).
+Redis caches recent turns. SlateDB keeps the full history on object storage.
+The API gives the runtime and chat UI the same bounded, ordered, deduplicated
+window. It reads both stores in parallel. If SlateDB exceeds 50 ms, the API
+returns the Redis result only when it covers the entire window. An incomplete
+window returns HTTP 503.
 
-Separate Kafka consumers can feed OLAP, full-text search indexes, and
-[Iceberg tables](https://iceberg.apache.org/docs/nightly/kafka-connect/).
+The write path follows the [Actionbase async processing pattern](https://kakao.github.io/actionbase/stories/use-cases/kakaotalk-gift-recent-views/).
+The worker can run [in a separate process](contracts/README.md#external-kafka-worker).
 
-## Example: save a nanobot turn
+## Try the chat demo
 
-The [runnable example](examples/nanobot_turn.py) uses nanobot's `on_session_turn_persisted` hook to send one completed user and assistant exchange to Agent Store, then reads it back through the same API a chat UI would use. It uses a stub model and a temporary nanobot SQLite session.
-
-Start the [test services](.agents/README.md) with a disposable Redis instance, a SlateDB test bucket, and an existing Kafka topic named `nanobot-demo`. Then [build](#build) and run the server with conversation writes enabled, using the same S3 configuration as the harness.
+Start the [test services](.agents/README.md) with Redis, a SlateDB test bucket,
+and a Kafka topic named `nanobot-demo`. [Build](#build) the server and run it
+with the test bucket's S3 configuration.
 
 ```sh
 export ACTIONBASE_AGENT_STORE_STORAGE=slatedb
 export ACTIONBASE_AGENT_STORE_SLATE_URL=s3://actionbase-agent-store-test
 export ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI=redis://127.0.0.1:16379
-export ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS=10
 export ACTIONBASE_AGENT_STORE_KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:19092
 export ACTIONBASE_AGENT_STORE_KAFKA_TOPIC=nanobot-demo
 export ACTIONBASE_AGENT_STORE_KAFKA_GROUP_ID=nanobot-demo
@@ -73,54 +81,40 @@ export ACTIONBASE_AGENT_STORE_CONVERSATION_WRITE_ENABLED=true
 agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store
 ```
 
-In another terminal, run the example with [uv](https://docs.astral.sh/uv/).
+In another terminal, start the demo with [uv](https://docs.astral.sh/uv/).
 
 ```sh
-uv run examples/nanobot_turn.py --base-url http://127.0.0.1:8080
+uv run examples/nanobot_web.py
 ```
 
-The example expects HTTP 202 on append and prints the turn it reads back. The same turn stays readable from SlateDB after a server restart with an empty Redis cache.
+Open `http://127.0.0.1:8090`, save a note in `MEMORY.md` under **Workspace**,
+and send a message. Restart the demo with the same `--member-id` and add a
+second runtime with `--runtime NAME=EXECUTABLE`. Select that runtime in the
+chat and ask about the previous turn. The [demo guide](examples/README.md)
+covers runtime setup, live models, and turn traces.
 
-### Try it in a browser
+## Example: save a nanobot turn
 
-With the same server running, start the [nanobot web demo](examples/nanobot_web.py).
+With the same server running, `uv run examples/nanobot_turn.py` saves one
+stub-model exchange through nanobot's `on_session_turn_persisted` hook and
+prints the stored turn.
 
-```sh
-uv run examples/nanobot_web.py --base-url http://127.0.0.1:8080 --port 8090
-```
+## Tests and direction
 
-Open `http://127.0.0.1:8090`, send a message, and then ask what you said. The
-demo model recalls the previous message from the context loaded from Agent
-Store. **Reload history** reads the same turn window a chat UI would use.
-To select another runtime, follow the [runtime setup](examples/README.md).
-The [trace inspector](examples/README.md#inspect-a-turn) shows each turn's
-model, HTTP, Kafka, Redis, and SlateDB activity. The demo supports a local
-stub and a [live model API](examples/README.md#use-a-live-model).
+Graph contracts cover database, table and alias operations, immutable-edge
+writes and range operations, and mutable-edge inserts and point reads. They
+run on Redis and SlateDB with MinIO. Conversation tests use Kafka and both
+stores and check replay and restart. [HTTP contracts](contracts/README.md)
 
-## What is covered
+Agent Store targets overall request throughput comparable to Actionbase's
+reported production peak of about two million requests per minute. The
+Actionbase figure covers a mix of reads and writes on HBase. Agent Store
+still needs a benchmark at that scale and horizontal write scaling that
+preserves turn order. [Actionbase benchmarks](https://kakao.github.io/actionbase/operations/benchmarks/#production-traffic)
 
-- Database and immutable-edge table lifecycle
-- Alias metadata and resolution
-- Indexed immutable-edge writes, scans, and range operations
-- Conversation writes and reads across Kafka, Redis, and SlateDB
-- A runnable nanobot example and a shared chat demo for multiple runtimes
-
-Graph contracts run against both Redis and SlateDB on MinIO. The conversation contracts exercise Kafka, Redis, and SlateDB together. Persistence checks restart the server.
-
-## Direction
-
-[Actionbase reports a production peak of about two million requests per minute](https://kakao.github.io/actionbase/operations/benchmarks/#production-traffic).
-Agent Store targets comparable request throughput for conversation workloads.
-Write capacity must scale horizontally while preserving turn order within
-each conversation.
-
-Conversations are the first workload. The longer-term goal is one primary database API for an entire agent service, with no separate MySQL or PostgreSQL application database. That includes indexing, querying, durable updates, and recovery for conversations and the service's other data.
-
-Mature, broadly useful changes will be contributed back to [upstream Actionbase](https://github.com/kakao/actionbase).
-
-## How it is built
-
-AI coding agents implement and test this project. Each change adds one behavior. Its contract is captured from the upstream documentation and the pinned reference server, then the same checks run against every backend that implements it. See [AGENTS.md](AGENTS.md) for the workflow.
+AI coding agents implement and test one contract at a time against the pinned
+Actionbase reference and each supported backend. We plan to contribute broadly
+useful changes upstream. [Development workflow](AGENTS.md) · [Actionbase](https://github.com/kakao/actionbase)
 
 ## Build
 
@@ -130,4 +124,4 @@ Use JDK 25 and the included Gradle wrapper.
 ./gradlew -p agent-store-server installDist
 ```
 
-Run local checks and the Redis, SlateDB/MinIO, and Kafka integration suites with the [verification harness](.agents/README.md).
+Run the [local checks and integration tests](.agents/README.md).

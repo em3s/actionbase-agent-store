@@ -1,11 +1,14 @@
 """Loopback model for demo runtimes, with optional live provider forwarding."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from threading import Lock, Thread
 from urllib.parse import urlsplit
 
+from .demo_tool import DESCRIPTION, PARAMETERS, TOOL_NAMES, conversation_stats
 from .provider import ModelError, trace_event
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -13,6 +16,10 @@ COMPLETIONS = "/v1/chat/completions"
 MODEL_ROUTES = {"/v1/models", "/api/v1/models"}
 JSON_PROMPT_MARKER = "Demo conversation input (JSON):"
 USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+class _RejectedToolRequest(ModelError):
+    pass
 
 
 def _history(turns):
@@ -82,7 +89,7 @@ def _verify_messages(messages, expected_history, message):
 
 
 @contextmanager
-def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None):
+def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     Accepts structured chat history, the demo JSON prompt, or a role-labelled
@@ -95,6 +102,85 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     if history:
         reply += f"\n\nPrevious message: {history[-2]['content']}"
     conversation = [*history, {"role": "user", "content": message}]
+    if workspace is not None:
+        conversation = workspace.model_messages(conversation)
+    calls = {}
+
+    def model_trace(component, operation, detail):
+        payload = detail.get("payload")
+        if workspace is not None and isinstance(payload, dict) and "messages" in payload:
+            payload = {**payload, "messages": [item for item in payload["messages"] if item.get("role") != "system"]}
+            detail = {**detail, "payload": payload}
+        if trace is not None:
+            trace(component, operation, detail)
+    tools_requested = bool(re.search(r"conversation_stats|count.*(?:turns|messages)|(?:how many|number of).*?(?:turns|messages)", message, re.I))
+    count_argument = re.search(r"last_n\s*[:=]\s*(\d+)|last\s+(\d+)\s+turns", message, re.I)
+
+    def authorized_tools(body):
+        tools = body.get("tools") or []
+        if not isinstance(tools, list) or (tools and not tools_enabled):
+            raise _RejectedToolRequest("Unexpected runtime tool registrations.")
+        names = []
+        for item in tools:
+            function = item.get("function") if isinstance(item, dict) else None
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str) or name not in TOOL_NAMES or name in names:
+                raise _RejectedToolRequest("Unexpected runtime tool registration.")
+            names.append(name)
+        if len(names) > 1:
+            raise _RejectedToolRequest("The demo permits one read-only tool.")
+        return [{"type": "function", "function": {
+            "name": name, "description": DESCRIPTION, "parameters": PARAMETERS,
+        }} for name in names]
+
+    def accepted_result(body):
+        for item in reversed(body["messages"]):
+            if item.get("role") != "tool":
+                continue
+            identity = item.get("tool_call_id")
+            if not isinstance(identity, str) or identity not in calls:
+                raise _RejectedToolRequest("Unexpected runtime tool result.")
+            call, expected = calls[identity]
+            actual = _text(item.get("content"))
+            if not actual or len(actual) > 8192:
+                raise _RejectedToolRequest("Invalid runtime tool result.")
+            try:
+                value = json.loads(actual)
+                if isinstance(value, dict) and isinstance(value.get("content"), list):
+                    value = json.loads(_text(value["content"]))
+                elif isinstance(value, list):
+                    value = json.loads(_text(value))
+            except (TypeError, ValueError):
+                value = None
+            if value != expected:
+                raise _RejectedToolRequest("Runtime tool result did not match Agent Store history.")
+            return call, expected
+        return None
+
+    def checked_call(call, tools):
+        try:
+            identity, function = call["id"], call["function"]
+            if (not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity)
+                    or function["name"] not in [item["function"]["name"] for item in tools]
+                    or call["type"] != "function"):
+                raise ValueError
+            arguments = json.loads(function["arguments"])
+            expected = conversation_stats(turns, arguments)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise _RejectedToolRequest("The model requested an invalid tool call.") from None
+        # OpenClaw strips punctuation from returned tool IDs. Use one
+        # alphanumeric ID on both sides while preserving the provider's uniqueness.
+        identity = "call" + sha256(identity.encode()).hexdigest()[:24]
+        known = {
+            "id": identity, "type": "function",
+            "function": {"name": function["name"], "arguments": json.dumps(arguments)},
+        }
+        with proof_lock:
+            if calls:
+                raise _RejectedToolRequest("The demo permits one read-only tool call per turn.")
+            calls[identity] = known, expected
+        return known
+
     proof_lock = Lock()
     verified = 0
     rejection = None
@@ -151,32 +237,73 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
 
             with proof_lock:
                 verified += 1
-            if provider is not None:
-                options = body.get("stream_options")
-                try:
-                    content_type, response, _ = provider.request(
-                        conversation, stream=body.get("stream") is True,
+            try:
+                tools = authorized_tools(body)
+                if tools_enabled and tools_requested and not tools:
+                    raise _RejectedToolRequest("The runtime did not expose the read-only demo tool.")
+                returned = accepted_result(body) if tools_enabled else None
+                outbound = conversation
+                if returned is not None:
+                    call, stats = returned
+                    outbound = [*conversation, {"role": "assistant", "content": None, "tool_calls": [call]},
+                                {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(stats)}]
+                tool_call = None
+                answer = reply
+                if provider is not None and not tools and returned is None:
+                    options = body.get("stream_options")
+                    content_type, data, _ = provider.request(
+                        outbound, stream=body.get("stream") is True,
                         include_usage=isinstance(options, dict) and options.get("include_usage") is True,
-                        trace=trace,
+                        trace=model_trace,
                     )
-                except ModelError as error:
-                    with proof_lock:
-                        provider_failure = error
-                    self._json(502, {"error": {"message": str(error), "type": "model_error"}})
+                    self._send(200, content_type, data)
                     return
-                self._send(200, content_type, response)
+                if provider is not None:
+                    completion = provider.chat(outbound, tools=tools if returned is None else [], trace=model_trace)
+                    answer = completion["content"]
+                    requested = completion.get("toolCalls", [])
+                    if requested:
+                        if len(requested) != 1 or returned is not None:
+                            raise _RejectedToolRequest("The demo permits one read-only tool call per turn.")
+                        tool_call = checked_call(requested[0], tools)
+                else:
+                    trace_event(trace, "stub", "Request completion", payload=(
+                        [*outbound] if workspace is None else [item for item in outbound if item.get("role") != "system"]
+                    ))
+                    if returned is not None:
+                        _, stats = returned
+                        answer = ("Conversation stats: "
+                                  f"{stats['turns']} turns, {stats['userMessages']} user messages, "
+                                  f"{stats['assistantMessages']} assistant messages.")
+                    elif tools and tools_requested:
+                        arguments = {"last_n": int(count_argument.group(1) or count_argument.group(2))} if count_argument else {}
+                        tool_call = checked_call({
+                            "id": "call_conversation_stats", "type": "function",
+                            "function": {"name": tools[0]["function"]["name"], "arguments": json.dumps(arguments)},
+                        }, tools)
+                        answer = None
+                    trace_event(trace, "stub", "Completion received", status=200, payload=tool_call or answer)
+            except ModelError as error:
+                trace_event(trace, "runtime", "Completion rejected", status=502, reason=str(error))
+                with proof_lock:
+                    provider_failure = error
+                # Local policy failures are deterministic. A 400 stops native SDK
+                # retries while the re-raised ModelError keeps the browser's 502.
+                status = 400 if isinstance(error, _RejectedToolRequest) else 502
+                self._json(status, {"error": {"message": str(error), "type": "model_error"}})
                 return
 
-            trace_event(trace, "stub", "Request completion", payload=conversation)
             requested_model = body.get("model")
             model_id = requested_model if isinstance(requested_model, str) and requested_model else model
             metadata = {"id": "chatcmpl-local-demo", "created": 0, "model": model_id}
-            trace_event(trace, "stub", "Completion received", status=200, payload=reply)
+            reason = "tool_calls" if tool_call else "stop"
             if body.get("stream") is True:
                 chunks = [
                     {"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
-                    {"choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]},
-                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [{"index": 0, "delta": (
+                        {"tool_calls": [{"index": 0, **tool_call}]} if tool_call else {"content": answer}
+                    ), "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
                 ]
                 options = body.get("stream_options")
                 if isinstance(options, dict) and options.get("include_usage"):
@@ -188,7 +315,10 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 self._send(200, "text/event-stream", stream.encode())
             else:
                 self._json(200, {**metadata, "object": "chat.completion", "usage": USAGE, "choices": [{
-                    "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply},
+                    "index": 0, "finish_reason": reason, "message": {
+                        "role": "assistant", "content": answer,
+                        **({"tool_calls": [tool_call]} if tool_call else {}),
+                    },
                 }]})
 
         def log_message(self, _format, *_args):

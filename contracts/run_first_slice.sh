@@ -94,6 +94,7 @@ for backend in redis slatedb; do
     lifecycle_prefix=$(python3 -B "$contract_dir/metadata_lifecycle.py" check --with-inactive-child --base-url "$base_url")
     table_database=$(python3 -B "$contract_dir/table_lifecycle.py" check --base-url "$base_url")
     alias_prefix=$(python3 -B "$contract_dir/alias_lifecycle.py" check --base-url "$base_url")
+    workspace_member=$(python3 -B "$contract_dir/workspace_storage.py" check --base-url "$base_url")
     stop_server
     start_server "$backend" restart
     python3 -B "$contract_dir/immutable_edge.py" verify --base-url "$base_url" --database "$database" >/dev/null
@@ -103,7 +104,8 @@ for backend in redis slatedb; do
     python3 -B "$contract_dir/metadata_lifecycle.py" verify --with-inactive-child --base-url "$base_url" --prefix "$lifecycle_prefix" >/dev/null
     python3 -B "$contract_dir/table_lifecycle.py" verify --base-url "$base_url" --database "$table_database" >/dev/null
     python3 -B "$contract_dir/alias_lifecycle.py" verify --base-url "$base_url" --prefix "$alias_prefix" >/dev/null
+    python3 -B "$contract_dir/workspace_storage.py" verify --base-url "$base_url" --member "$workspace_member" >/dev/null
     stop_server
-    printf '%s: immutable and mutable edge, indexed ranges, and metadata contracts passed after restart (%s, %s, %s, %s, %s, %s, %s)\n' \
-        "$backend" "$database" "$ranges_database" "$mutable_database" "$metadata_prefix" "$lifecycle_prefix" "$table_database" "$alias_prefix"
+    printf '%s: immutable and mutable edge, indexed ranges, metadata, and workspace contracts passed after restart (%s, %s, %s, %s, %s, %s, %s, member %s)\n' \
+        "$backend" "$database" "$ranges_database" "$mutable_database" "$metadata_prefix" "$lifecycle_prefix" "$table_database" "$alias_prefix" "$workspace_member"
 done

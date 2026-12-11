@@ -8,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from .demo_tool import demo_tool_server
 from .stub_model import openai_stub
 
 
@@ -44,7 +45,7 @@ def _observe_runtime(path, trace):
         pass
 
 
-def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
+def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None, workspace=None) -> tuple[str, dict]:
     binary = which(executable)
     if binary is None:
         raise RuntimeError("ZeroClaw v0.9.0 executable was not found")
@@ -58,37 +59,57 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
     )
     with (
         TemporaryDirectory(prefix="zeroclaw-agent-store-") as directory,
-        openai_stub(message, turns, provider=provider, trace=trace) as base_url,
+        openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True) as base_url,
+        demo_tool_server(turns, trace, native_name="demo__conversation_stats") as tool_url,
     ):
         root = Path(directory)
         config = root / "config"
-        workspace = root / "workspace"
+        workdir = root / "workspace"
         config.mkdir()
-        workspace.mkdir()
+        workdir.mkdir()
         (config / "config.toml").write_text(f'''schema_version = 4
 
 [providers.models.custom.demo]
 uri = "{base_url}"
 model = "demo-model"
 api_key = "fixture-only"
+native_tools = true
 
 [runtime_profiles.demo]
-agentic = false
+agentic = true
+max_tool_iterations = 3
 
 [risk_profiles.demo]
+allowed_tools = ["demo__conversation_stats"]
+auto_approve = ["demo__conversation_stats"]
+
+[[mcp.servers]]
+name = "demo"
+transport = "http"
+url = "{tool_url}"
+
+[mcp_bundles.demo]
+servers = ["demo"]
 
 [agents.demo]
 model_provider = "custom.demo"
 runtime_profile = "demo"
 risk_profile = "demo"
+mcp_bundles = ["demo"]
+
+[agents.demo.memory]
+backend = "none"
 ''', encoding="utf-8")
         environment = {key: os.environ[key] for key in ("PATH", "LANG", "SYSTEMROOT") if key in os.environ}
-        environment["HOME"] = directory
+        environment.update({
+            "HOME": directory, "XDG_CONFIG_HOME": str(root / "xdg-config"),
+            "XDG_DATA_HOME": str(root / "xdg-data"), "XDG_CACHE_HOME": str(root / "xdg-cache"),
+        })
         try:
             completed = subprocess.run(
                 [str(Path(binary).resolve()), "--config-dir", str(config), "agent",
                  "--agent", "demo", "--message", prompt],
-                cwd=workspace, capture_output=True, text=True, timeout=20, env=environment,
+                cwd=workdir, capture_output=True, text=True, timeout=20, env=environment,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError("ZeroClaw did not complete the demo turn") from error

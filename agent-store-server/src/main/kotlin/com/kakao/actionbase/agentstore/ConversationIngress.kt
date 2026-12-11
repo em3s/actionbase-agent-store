@@ -41,8 +41,7 @@ internal class ConversationIngress(
     )
 
     fun append(member: String, body: JsonNode): Any {
-        val memberId = member.toLongOrNull()
-        require(member.all { it in '0'..'9' } && memberId != null && memberId > 0) { "member must be a positive integer" }
+        val memberId = positiveMemberId(member)
         val event = ConversationEvent.fromRequest(memberId, body)
         val bytes = event.encode()
         val record = ProducerRecord(topic, memberId.toString().toByteArray(UTF_8), bytes)
@@ -101,6 +100,14 @@ internal class ConversationIngress(
             cache.close()
         }
     }
+}
+
+internal fun pendingConversationTurn(bytes: ByteArray, memberId: Long): Long {
+    val payload: JsonNode = conversationEventReader.readTree(bytes)
+    require(payload.isObject) { "Kafka event must be an object" }
+    if (!payload.has("kind")) return 0L
+    val event = ConversationEvent.fromEnvelope(payload)
+    return if (event.memberId == memberId) event.turnNumber else 0L
 }
 
 internal fun applyRelayEvent(
