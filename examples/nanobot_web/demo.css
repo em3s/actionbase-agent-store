@@ -95,8 +95,8 @@ button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-
 .trace-label { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .trace-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .trace-component { color: var(--lane-accent); font-weight: 650; }
-.trace-component[data-component="Browser → Demo"] { color: #91bcff; }
-.trace-component[data-component="Demo → Actionbase"] { color: #85dcef; }
+.trace-component[data-component="Client → Server"] { color: #91bcff; }
+.trace-component[data-component="Server → Actionbase"] { color: #85dcef; }
 .trace-component[data-component="Model"] { color: #f2a8dc; }
 .trace-component[data-component="Actionbase"] { color: #ffd484; }
 .trace-component[data-component="Kafka"] { color: #cbb2ff; }

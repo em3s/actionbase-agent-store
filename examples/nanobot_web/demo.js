@@ -46,6 +46,10 @@ const traceDetail = document.querySelector("#trace-detail");
 const traceDetailEmpty = document.querySelector("#trace-detail-empty");
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
+const componentLabels = new Map([
+  ["Browser → Demo", "Client → Server"],
+  ["Demo → Actionbase", "Server → Actionbase"],
+]);
 const traceTurnLimit = 100;
 let tracedTurnNumbers = [];
 let scopedTraceEvents = [];
@@ -288,12 +292,12 @@ function renderTraceDetail() {
   const submission = selectedTrace.eventId && (isPipelineStep(selectedTrace) || selectedTrace.component === "Actionbase")
     ? traceEvents.findLast((event) =>
       event.eventId === selectedTrace.eventId && event.memberId === selectedTrace.memberId
-      && event.component === "Demo → Actionbase" && event.action === "POST turn completed")
+      && event.component === "Server → Actionbase" && event.action === "POST turn completed")
     : undefined;
   const details = submission?.detail.request ? {
     ...selectedTrace,
     relatedRequest: {
-      source: "Turn submitted by the browser demo (Demo → Actionbase)",
+      source: "Server → Actionbase",
       body: submission.detail.request,
     },
   } : selectedTrace;
@@ -449,7 +453,8 @@ function renderTraceTurn() {
   if (!changedTurn && snapshot === traceSnapshot) return;
   displayedTraceTurn = activeTraceTurn;
   traceSnapshot = snapshot;
-  traceEvents = events.toSorted((left, right) => left.at - right.at);
+  traceEvents = events.map((event) => ({...event, component: componentLabels.get(event.component) ?? event.component}))
+    .sort((left, right) => left.at - right.at);
   if (changedTurn) {
     selectedTrace = undefined;
     renderTraceDetail();

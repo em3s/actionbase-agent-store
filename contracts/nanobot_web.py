@@ -148,6 +148,8 @@ class NanobotBrowserContract(ExternalWorkerContract):
         eventually("each turn has its own pipeline trace and submitted payload", observed)
         current = page.get_by_role("tab", name=f"Turn {len(pairs)}", exact=True)
         browser_expect(current).to_have_attribute("aria-selected", "true")
+        browser_expect(page.get_by_text("Client → Server", exact=True).first).to_be_visible()
+        browser_expect(page.get_by_text("Server → Actionbase", exact=True).first).to_be_visible()
         browser_expect(page.get_by_text("publish.ack", exact=True).first).to_be_visible()
         scoped = self.trace(1)
         expect([turn["turnNumber"] for turn in scoped["turns"] if turn["events"]], [1],
