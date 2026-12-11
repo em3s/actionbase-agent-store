@@ -393,9 +393,10 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
 
 
 class RequestError(RepositoryError):
-    def __init__(self, status, message, *, delivery_uncertain=False, interrupted_effects=None):
+    def __init__(self, status, message, *, delivery_uncertain=False, interrupted_effects=None, stopped_effects=None):
         super().__init__(status, message, delivery_uncertain=delivery_uncertain)
         self.interrupted_effects = interrupted_effects
+        self.stopped_effects = stopped_effects
 
 
 @dataclass(repr=False)
@@ -922,6 +923,10 @@ class Conversation:
             writes = ManagedTurnWrites(self.admission, attempt.owner)
             failure = None
             with TurnHeartbeat(self.admission, identity, attempt.owner, interval, writes) as heartbeat:
+                def authorized_progress(event):
+                    if not heartbeat.fenced.is_set():
+                        progress(event)
+
                 try:
                     prepared = self.prepare_turn(turn_number, runtime, attempt)
                     if not heartbeat.fenced.is_set():
@@ -929,7 +934,7 @@ class Conversation:
                             message, turn_number, runtime, provider_mode, provider, request_id, prepared,
                             writes.workspace if self.recovery_mode != "write" else None,
                             write_memory=writes.memory if self.recovery_mode != "write" else None,
-                            admitted_attempt=attempt, progress=progress,
+                            admitted_attempt=attempt, progress=authorized_progress if progress is not None else None,
                         )
                 except Exception as error:
                     failure = error
@@ -950,6 +955,9 @@ class Conversation:
         raise RequestError(HTTPStatus.CONFLICT, message, interrupted_effects=has_effects)
 
     def _check_recovered_interruption(self, receipt):
+        if receipt["status"] == "stopped":
+            self.local_admission = None
+            raise RequestError(HTTPStatus.CONFLICT, "The turn was stopped.", stopped_effects=receipt["hasEffects"])
         if receipt["status"] == "interrupted":
             self.local_admission = None
             if self.inflight_checkpoint is not None and not receipt["hasEffects"]:

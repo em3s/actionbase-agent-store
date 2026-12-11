@@ -48,7 +48,7 @@ def _failure(status, path, message):
         if path == "recover" and message == "Another turn attempt is unresolved":
             return AdmissionError(503, "This turn remains pending. Reload history or retry this request.",
                                   delivery_uncertain=True)
-        if path in {"claim", "recover"} and message == "Turn admission changed concurrently":
+        if path in {"claim", "recover", "stop", "receipt"} and message == "Turn admission changed concurrently":
             return AdmissionError(503, "Actionbase could not confirm the turn. Reload history or retry this request.",
                                   delivery_uncertain=True)
         if path == "workspace" and message != "Workspace revision changed":
@@ -57,7 +57,7 @@ def _failure(status, path, message):
             return AdmissionError(503, "Actionbase could not confirm ownership renewal.", delivery_uncertain=True)
         if path == "release" and message == "Turn attempt cannot be safely released":
             return AdmissionError(409, "The admitted turn cannot be safely released.", reason="effects")
-        if message in ("Turn attempt lease expired", "Turn attempt was interrupted"):
+        if message in ("Turn attempt lease expired", "Turn attempt was interrupted", "Turn attempt was stopped"):
             return AdmissionError(409, "The turn no longer has its execution grant.", reason="lease-ended")
         if path in {"start", "complete"} and message in (
             "No active turn attempt", "Turn attempt owner changed", "Turn request identity does not match",
@@ -132,7 +132,7 @@ class TurnAdmission:
     def claim(self, identity, through_turn):
         status, result = self._request("POST", "claim", body={**identity, "throughTurn": through_turn})
         if status == 200:
-            if result.get("status") in ("completed", "interrupted"):
+            if result.get("status") in ("completed", "interrupted", "stopped"):
                 return self._terminal(result, through_turn)
             if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"} | LEASE_FIELDS
                     and result["status"] == "ready" and self._matches_turn(result, through_turn)
@@ -147,10 +147,22 @@ class TurnAdmission:
             raise AdmissionError(502, "Actionbase did not confirm the prior turn outcome.", delivery_uncertain=True)
         return self._terminal(result, through_turn)
 
+    def stop(self, identity, through_turn):
+        return self._terminal_request("stop", identity, through_turn)
+
+    def receipt(self, request_id, through_turn):
+        return self._terminal_request("receipt", {"requestId": request_id}, through_turn)
+
+    def _terminal_request(self, action, identity, through_turn):
+        status, result = self._request("POST", action, body={**identity, "throughTurn": through_turn})
+        if status != 200:
+            raise AdmissionError(502, "Actionbase did not confirm the turn outcome.", delivery_uncertain=True)
+        return self._terminal(result, through_turn)
+
     def _terminal(self, result, through_turn):
         if result.get("status") == "completed":
             return self._completed(result, through_turn)
-        if (result.keys() == {"status", "turnNumber", "hasEffects"} and result["status"] == "interrupted"
+        if (result.keys() == {"status", "turnNumber", "hasEffects"} and result["status"] in ("interrupted", "stopped")
                 and type(result["turnNumber"]) is int and result["turnNumber"] == through_turn + 1
                 and type(result["hasEffects"]) is bool):
             return result

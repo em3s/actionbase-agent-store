@@ -67,6 +67,8 @@ internal class TurnAdmission(
             when (action) {
                 "claim" -> claim(scope, body)
                 "recover" -> recover(scope, body)
+                "stop" -> stop(scope, body)
+                "receipt" -> receipt(scope, body)
                 "start" -> start(scope, body)
                 "renew" -> renew(scope, body)
                 "tail" -> tail(scope, body, sessionAuthorized)
@@ -99,8 +101,7 @@ internal class TurnAdmission(
         val request = claimRequest(body)
         val (identity, expected) = request
         val record = scope.requestRecord(request)
-        if (record?.status == Phase.COMPLETED) return record.receipt()
-        if (record?.status == Phase.INTERRUPTED) return record.interrupted()
+        record?.terminalReceipt()?.let { return it }
 
         var active = scope.load(CURRENT)
         if (active?.attempt?.status == Phase.STAGED && active.attempt.identity.requestId != identity.requestId) {
@@ -151,14 +152,38 @@ internal class TurnAdmission(
         return withLease(attempt.grant())
     }
 
+    private fun stop(scope: Member, body: JsonNode): Map<String, Any> {
+        val request = claimRequest(body)
+        scope.requestRecord(request)?.terminalReceipt()?.let { return it }
+        val active = scope.load(CURRENT)
+        if (active == null || active.attempt.identity.requestId != request.identity.requestId) pendingOutcome()
+        val attempt = active.attempt
+        checkRequest(attempt, request)
+        attempt.terminalReceipt()?.let { return it }
+        if (attempt.status !in renewablePhases) pendingOutcome()
+        val stopped = attempt.copy(status = Phase.STOPPED, ownerToken = null,
+            toolCheckpointDigest = null, workspaceRevision = null)
+        scope.save(active, stopped, saveRequest = true, leaseChange = LeaseChange(scope.lease(active), null),
+            conflictStatus = 503)
+        return stopped.stopped()
+    }
+
+    private fun receipt(scope: Member, body: JsonNode): Map<String, Any> {
+        requireFields(body, setOf("requestId", "throughTurn"))
+        val requestId = requestId(body)
+        val through = throughTurn(body)
+        val record = scope.requestRecord(requestId) ?: pendingOutcome()
+        if (record.throughTurn != through) changedIdentity()
+        return record.terminalReceipt() ?: pendingOutcome()
+    }
+
+    private fun pendingOutcome(): Nothing = throw HttpFailure(503, "Turn outcome is not confirmed")
+
     private fun recover(scope: Member, body: JsonNode): Map<String, Any> {
         val request = claimRequest(body)
         val record = scope.requestRecord(request)
-        when (record?.status) {
-            Phase.COMPLETED -> return record.receipt()
-            Phase.INTERRUPTED, Phase.RELEASED -> return record.interrupted()
-            else -> Unit
-        }
+        record?.terminalReceipt()?.let { return it }
+        if (record?.status == Phase.RELEASED) return record.interrupted()
         val active = scope.load(CURRENT)
         if (active == null || active.attempt.identity.requestId != request.identity.requestId) {
             throw HttpFailure(409, "No matching turn attempt to recover")
@@ -167,6 +192,7 @@ internal class TurnAdmission(
         return when (active.attempt.status) {
             Phase.COMPLETED -> active.attempt.receipt()
             Phase.INTERRUPTED, Phase.RELEASED -> active.attempt.interrupted()
+            Phase.STOPPED -> active.attempt.stopped()
             Phase.STAGED -> publish(scope, active, checkPreviouslyAccepted = true)
             Phase.READY, Phase.RUNNING -> {
                 val lease = scope.lease(active)
@@ -369,7 +395,7 @@ internal class TurnAdmission(
         return false
     }
 
-    private enum class Phase { READY, RUNNING, STAGED, COMPLETED, RELEASED, INTERRUPTED }
+    private enum class Phase { READY, RUNNING, STAGED, COMPLETED, RELEASED, INTERRUPTED, STOPPED }
 
     private data class Identity(val requestId: String, val inputHash: String)
 
@@ -377,11 +403,15 @@ internal class TurnAdmission(
 
     private fun claimRequest(body: JsonNode): ClaimRequest {
         requireFields(body, identityFields + "throughTurn")
+        return ClaimRequest(identity(body), throughTurn(body))
+    }
+
+    private fun throughTurn(body: JsonNode): Long {
         val through = body.path("throughTurn")
         require(through.isIntegralNumber && through.canConvertToLong() && through.longValue() in 0 until Long.MAX_VALUE) {
             "Invalid admission turn cursor"
         }
-        return ClaimRequest(identity(body), through.longValue())
+        return through.longValue()
     }
 
     private fun checkRequest(attempt: Attempt, request: ClaimRequest) {
@@ -409,6 +439,16 @@ internal class TurnAdmission(
         )
 
         fun interrupted(): Map<String, Any> = mapOf("status" to "interrupted", "turnNumber" to turnNumber, "hasEffects" to hasEffects)
+
+        fun stopped(): Map<String, Any> =
+            mapOf("status" to "stopped", "turnNumber" to turnNumber, "hasEffects" to hasEffects)
+
+        fun terminalReceipt(): Map<String, Any>? = when (status) {
+            Phase.COMPLETED -> receipt()
+            Phase.INTERRUPTED -> interrupted()
+            Phase.STOPPED -> stopped()
+            else -> null
+        }
 
         fun receipt(): Map<String, Any> = buildMap {
             put("status", "completed")
@@ -449,24 +489,29 @@ internal class TurnAdmission(
 
         private fun requestTarget(requestId: String): String = "request:$requestId"
 
-        fun requestRecord(request: ClaimRequest): Attempt? = load(requestTarget(request.identity.requestId))
-            ?.attempt?.also { checkRequest(it, request) }
+        fun requestRecord(requestId: String): Attempt? = load(requestTarget(requestId))?.attempt
+
+        fun requestRecord(request: ClaimRequest): Attempt? = requestRecord(request.identity.requestId)
+            ?.also { checkRequest(it, request) }
 
         fun owned(body: JsonNode): Stored {
             val identity = identity(body)
             val active = load(CURRENT)
             if (active?.attempt?.identity?.requestId != identity.requestId) {
                 val saved = load(requestTarget(identity.requestId))?.attempt
-                if (saved?.identity == identity && saved.status == Phase.INTERRUPTED) {
-                    throw HttpFailure(409, "Turn attempt was interrupted")
+                if (saved?.identity == identity && saved.status in setOf(Phase.INTERRUPTED, Phase.STOPPED)) {
+                    rejectedExecution(saved.status)
                 }
             }
             if (active == null) throw HttpFailure(409, "No active turn attempt")
             checkIdentity(active.attempt, identity)
-            if (active.attempt.status == Phase.INTERRUPTED) throw HttpFailure(409, "Turn attempt was interrupted")
+            if (active.attempt.status in setOf(Phase.INTERRUPTED, Phase.STOPPED)) rejectedExecution(active.attempt.status)
             if (active.attempt.ownerToken != body.text("ownerToken")) throw HttpFailure(409, "Turn attempt owner changed")
             return active
         }
+
+        private fun rejectedExecution(phase: Phase): Nothing =
+            throw HttpFailure(409, if (phase == Phase.STOPPED) "Turn attempt was stopped" else "Turn attempt was interrupted")
 
         fun load(target: String): Stored? {
             val bytes = storage.get(rowKey(target)) ?: return null
@@ -603,6 +648,7 @@ internal class TurnAdmission(
             attempt: Attempt,
             saveRequest: Boolean = false,
             leaseChange: LeaseChange? = null,
+            conflictStatus: Int = 409,
         ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
@@ -623,7 +669,7 @@ internal class TurnAdmission(
                 if (clearTool) add(toolKey)
             }
             if (!storage.compareAndWrite(guards, rows, delete)) {
-                throw HttpFailure(409, "Turn admission changed concurrently")
+                throw HttpFailure(conflictStatus, "Turn admission changed concurrently")
             }
             return Stored(attempt, version, current.value)
         }
@@ -662,10 +708,14 @@ internal class TurnAdmission(
 
     private fun newToken(): String = UUID.randomUUID().toString()
 
+    private fun requestId(body: JsonNode): String = body.text("requestId").also { request ->
+        require(conversationEventIdPattern.matches(request)) { "Invalid turn request identity" }
+    }
+
     private fun identity(body: JsonNode): Identity {
-        val request = body.text("requestId")
+        val request = requestId(body)
         val hash = body.text("inputHash")
-        require(conversationEventIdPattern.matches(request) && hashPattern.matches(hash)) { "Invalid turn request identity" }
+        require(hashPattern.matches(hash)) { "Invalid turn request identity" }
         return Identity(request, hash)
     }
 

@@ -160,9 +160,11 @@ survives worker replacement. Sessions would scope each agent's conversations.
 The current demo exposes member-scoped state and chat routes. An opt-in
 service-only API executes turns and reads exact receipts for completed turns.
 A pinned ZeroClaw mode also streams live text and a read-only statistics
-tool result notification. The calling app owns reconnect replay. Remote
-cancellation remains outside this service profile.
-[Service API setup](examples/README.md#serve-completed-turns-to-another-service)
+tool result notification. The calling app owns reconnect replay. The scoped
+`/stop` endpoint fences an admitted attempt and preserves committed changes.
+Provider termination and product Stop controls remain separate.
+[Service API setup](examples/README.md#serve-completed-turns-to-another-service) ·
+[Stop semantics](examples/README.md#stop-an-admitted-turn)
 
 Agent Store targets overall request throughput comparable to Actionbase's
 reported production peak of about two million requests per minute. The

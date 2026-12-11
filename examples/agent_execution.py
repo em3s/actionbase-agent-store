@@ -9,13 +9,14 @@ import os
 from queue import Empty, Queue
 import re
 import stat
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
 from nanobot_checkpoint import MAX_CHAIN_SECONDS, _event_id, checkpoint_attachment
 from repository import RepositoryError
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
+from turn_admission import AdmissionError, request_fingerprint
 from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
 
 
@@ -30,7 +31,7 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ACTION = r"(?P<action>execute|turns/(?P<request_id>[0-9a-f]{32}))"
+ACTION = r"(?P<action>execute|stop|turns/(?P<request_id>[0-9a-f]{32}))"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/{ACTION}")
 OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/{ACTION}")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
@@ -87,7 +88,7 @@ def _unknown(request_id, turn):
     return 503, {"status": "unknown", **_coordinates(request_id, turn)}
 
 
-def _projection(conversation, request_id, turn, *, expected_message=None):
+def _projection(conversation, request_id, turn, *, expected_message=None, expected_event=None):
     """Read only the accepted projection for this exact request and turn."""
     try:
         status, response = conversation.repository.read_window(turn, 1)
@@ -98,7 +99,11 @@ def _projection(conversation, request_id, turn, *, expected_message=None):
         event_id, payload = row.get("eventId"), row.get("payload")
         if type(row.get("turn")) is not int or row["turn"] != turn or not _event_id(event_id) or not isinstance(payload, dict):
             return _unknown(request_id, turn)
+        if expected_event is not None and event_id != expected_event:
+            return _unknown(request_id, turn)
         if payload.get("requestId") != request_id:
+            if expected_event is not None:
+                return _unknown(request_id, turn)
             return 404, {"status": "not_found", **_coordinates(request_id, turn)}
         runtime, messages = payload.get("runtime"), payload.get("messages")
         if (runtime != conversation.checkpoint_runtime or not isinstance(messages, list) or len(messages) != 2
@@ -118,6 +123,55 @@ def _projection(conversation, request_id, turn, *, expected_message=None):
                  "runtime": runtime, "messages": messages}
 
 
+def _terminal_effects(status, request_id, turn, has_effects):
+    return {"status": status, **_coordinates(request_id, turn), "managedChangesPreserved": has_effects}
+
+
+def _terminal_receipt(conversation, request_id, turn, receipt, *, expected_message=None):
+    if not isinstance(receipt, dict) or type(receipt.get("turnNumber")) is not int or receipt["turnNumber"] != turn:
+        return _unknown(request_id, turn)
+    status = receipt.get("status")
+    if status == "completed" and _event_id(receipt.get("eventId")):
+        return _projection(conversation, request_id, turn, expected_message=expected_message,
+                           expected_event=receipt["eventId"])
+    if status in ("stopped", "interrupted") and type(receipt.get("hasEffects")) is bool:
+        return (200 if status == "stopped" else 409), _terminal_effects(status, request_id, turn, receipt["hasEffects"])
+    return _unknown(request_id, turn)
+
+
+def _lookup_receipt(conversation, request_id, turn):
+    read_receipt = getattr(conversation.admission, "receipt", None)
+    if read_receipt is not None:
+        try:
+            receipt = read_receipt(request_id, turn - 1)
+        except AdmissionError as error:
+            if error.status == 409:
+                return _unknown(request_id, turn)
+        except (OSError, HTTPException, RepositoryError, RuntimeError, ValueError, TypeError, KeyError):
+            return _unknown(request_id, turn)
+        else:
+            return _terminal_receipt(conversation, request_id, turn, receipt)
+    # An independently verified completed projection remains safe to read if
+    # the admission receipt is unavailable, including older authorities.
+    return _projection(conversation, request_id, turn)
+
+
+def _stop(conversation, provider, request):
+    request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
+    turn = through + 1
+    identity = {"requestId": request_id,
+                "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, provider)}
+    try:
+        receipt = conversation.admission.stop(identity, through)
+    except AdmissionError as error:
+        if error.status == 409 and not error.delivery_uncertain:
+            return 409, {"status": "rejected", **_coordinates(request_id, turn)}
+        return _unknown(request_id, turn)
+    except (OSError, HTTPException, RepositoryError, RuntimeError, ValueError, TypeError, KeyError):
+        return _unknown(request_id, turn)
+    return _terminal_receipt(conversation, request_id, turn, receipt, expected_message=message)
+
+
 def _execute(conversation, provider, request, *, progress=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
@@ -127,10 +181,12 @@ def _execute(conversation, provider, request, *, progress=None):
     except RepositoryError as error:
         if error.delivery_uncertain:
             return _unknown(request_id, turn)
+        stopped = getattr(error, "stopped_effects", None)
+        if type(stopped) is bool:
+            return 409, _terminal_effects("stopped", request_id, turn, stopped)
         preserved = getattr(error, "interrupted_effects", None)
-        if preserved is not None:
-            return 409, {"status": "interrupted", **_coordinates(request_id, turn),
-                         "managedChangesPreserved": preserved}
+        if type(preserved) is bool:
+            return 409, _terminal_effects("interrupted", request_id, turn, preserved)
         if 400 <= error.status < 500:
             return 409, {"status": "rejected", **_coordinates(request_id, turn)}
         return _unknown(request_id, turn)
@@ -157,6 +213,16 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
         raise ValueError("Live progress requires fixed ZeroClaw execution for every scope.")
     routes = OWNER_ROUTE if agent_scopes else ROUTE
     streams = BoundedSemaphore(MAX_PROGRESS_STREAMS)
+    viewers_lock = Lock()
+    viewers = {}
+
+    def stop_progress(scope, body):
+        if body.get("status") != "stopped":
+            return
+        key = (scope, body["requestId"], body["turn"])
+        with viewers_lock:
+            for stopped in viewers.get(key, ()):
+                stopped.set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -179,7 +245,7 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
             except (ConnectionError, TimeoutError):
                 pass
 
-        def send_stream(self, events):
+        def send_stream(self, events, stopped):
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -194,6 +260,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                     except Empty:
                         self.wfile.write(b": keepalive\n\n")
                         continue
+                    if stopped.is_set() and event != "result":
+                        continue
                     data = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
                     self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("ascii"))
                     if event == "result":
@@ -202,7 +270,7 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 # Execution and commit stay on the request thread.
                 return
 
-        def stream_execution(self, conversation, request):
+        def stream_execution(self, scope, conversation, request):
             if not streams.acquire(blocking=False):
                 return self.respond(503, {"status": "not_sent"})
             self.close_connection = True
@@ -210,10 +278,11 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
             event_count = 0
             remaining = MAX_PROGRESS_CHARACTERS
             preview_closed = False
+            stopped = Event()
 
             def progress(event):
                 nonlocal event_count, remaining, preview_closed
-                if preview_closed:
+                if preview_closed or stopped.is_set():
                     return
                 kind = event.get("type")
                 size = 0
@@ -238,17 +307,25 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 remaining -= size
                 events.put_nowait(frame)
 
-            writer = Thread(target=self.send_stream, args=(events,))
+            writer = Thread(target=self.send_stream, args=(events, stopped))
             request_id, turn = request["requestId"], request["throughTurn"] + 1
+            key = (scope, request_id, turn)
+            with viewers_lock:
+                viewers.setdefault(key, set()).add(stopped)
             try:
                 writer.start()
                 status, body = _unknown(request_id, turn)
                 try:
                     status, body = _execute(conversation, provider, request, progress=progress)
                 finally:
+                    stop_progress(scope, body)
                     events.put_nowait(("result", {**body, "httpStatus": status}))
                     writer.join()
             finally:
+                with viewers_lock:
+                    viewers[key].remove(stopped)
+                    if not viewers[key]:
+                        del viewers[key]
                 streams.release()
 
         def dispatch(self):
@@ -272,8 +349,10 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 match = re.fullmatch(r"turn=([1-9][0-9]{0,18})", url.query)
                 if match is None or int(match[1]) > MAX_CURSOR:
                     return self.respond(400, {"status": "not_sent"})
-                return self.respond(*_projection(conversation, request_id, int(match[1])))
-            if self.command != "POST" or action != "execute":
+                status, body = _lookup_receipt(conversation, request_id, int(match[1]))
+                stop_progress(scope, body)
+                return self.respond(status, body)
+            if self.command != "POST" or action not in ("execute", "stop"):
                 return self.respond(405, {"status": "not_sent"})
             if url.query or self.headers.get_content_type() != "application/json" or self.headers.get_all("Transfer-Encoding"):
                 return self.respond(400, {"status": "not_sent"})
@@ -309,10 +388,14 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 request["message"] = message
             except (OSError, ValueError, RecursionError):
                 return self.respond(400, {"status": "not_sent"})
+            if action == "stop":
+                status, body = _stop(conversation, provider, request)
+                stop_progress(scope, body)
+                return self.respond(status, body)
             if self.headers.get_all("Accept", []) == ["text/event-stream"]:
                 if not live_progress:
                     return self.respond(406, {"status": "not_sent"})
-                return self.stream_execution(conversation, request)
+                return self.stream_execution(scope, conversation, request)
             return self.respond(*_execute(conversation, provider, request))
 
         do_GET = dispatch

@@ -190,10 +190,45 @@ Comment keepalives may occur. A stream delivers up to 64 progress frames
 and 16,384 text characters as a contiguous prefix. After either bound
 would be exceeded, the service sends only the terminal result. A broken
 connection does not cancel execution. Use the exact receipt GET to recover
-the final result after disconnect. Progress replay, remote cancellation,
-and product callbacks are outside this profile. Run the
+the final result after disconnect. For execution control, see
+[Stop an admitted turn](#stop-an-admitted-turn). Progress replay and product
+callbacks remain outside this profile. Run the
 [progress contract](../contracts/agent_progress.py) with
 `uv run --no-env-file contracts/agent_progress.py`.
+
+#### Stop an admitted turn
+
+Use the opt-in service listener with a fixed completed-native runtime and
+turn admission. Send the original `requestId`, `throughTurn`, and
+`message` as a JSON body. Use the same bearer as execution.
+
+- Member scope uses `POST /agent-store/service/v1/scopes/{scope}/stop`.
+- Owner and agent scope uses
+  `POST /agent-store/service/v1/owners/{owner}/agents/{agent}/stop`.
+
+Stop and the exact receipt GET return HTTP 200 with `status: stopped`,
+`requestId`, `turn`, and `managedChangesPreserved` for a stopped attempt.
+Retrying execution with the same body returns HTTP 409 with that receipt.
+If completion won, Stop returns HTTP 200 with the exact accepted receipt
+once it is readable. A changed request identity returns HTTP 409. A receipt lookup
+while execution is in progress returns HTTP 503 with `status: unknown`.
+Stop before a claim or after a released attempt also returns `unknown`.
+
+Already-committed managed changes remain. Stop fences late results and
+managed changes from the stopped attempt. The model process can keep
+running and incur charges. For an open SSE preview, the terminal
+`result` frame carries `httpStatus: 409` for a stopped attempt. The
+listener suppresses further preview frames on its own streams once it
+observes the stopped receipt.
+
+The [service Stop contract](../contracts/service_stop.py) exercises
+Actionbase with Redis, Kafka, and SlateDB, plus standalone PostgreSQL.
+Set the Actionbase session and admission tokens and the isolated PostgreSQL
+DSN described above.
+
+```sh
+uv run --no-env-file contracts/service_stop.py --backend both
+```
 
 ## Workspace and restart recovery
 

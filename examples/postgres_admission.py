@@ -17,6 +17,7 @@ from turn_admission import AdmissionError, EVENT_ID, _failure
 
 LEASE_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS"
 ACTIVE = {"ready", "running"}
+TERMINAL = {"completed", "interrupted", "stopped"}
 
 
 def initialize_admission(connection):
@@ -73,13 +74,13 @@ class PostgresAdmission:
         self.schedule = {"leaseDurationMs": lease_seconds * 1000, "renewAfterMs": lease_seconds * 1000 // 3}
 
     @contextmanager
-    def _transaction(self, *, timeout=None):
+    def _transaction(self, *, timeout=None, write=True):
         try:
-            with self.repository.connection(write=True) as connection:
+            with self.repository.connection(write=write) as connection:
                 if timeout is not None:
                     milliseconds = max(1, int(min(timeout, 5) * 1000))
                     connection.execute("SELECT set_config('statement_timeout', %s, true)", (str(milliseconds),))
-                head, _ = self.repository.lock_member(connection)
+                head = self.repository.lock_member(connection)[0] if write else None
                 yield connection, head
         except RepositoryError as error:
             raise AdmissionError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
@@ -88,13 +89,17 @@ class PostgresAdmission:
                                  delivery_uncertain=True) from None
 
     @staticmethod
-    def _identity(identity, through_turn=None):
-        if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
-                or not isinstance(identity["requestId"], str) or not EVENT_ID.fullmatch(identity["requestId"])
-                or not isinstance(identity["inputHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"])
-                or (through_turn is not None and
-                    (type(through_turn) is not int or not 0 <= through_turn < 2**63 - 1))):
+    def _coordinates(request_id, through_turn):
+        if (not isinstance(request_id, str) or not EVENT_ID.fullmatch(request_id)
+                or type(through_turn) is not int or not 0 <= through_turn < 2**63 - 1):
             raise AdmissionError(400, "Invalid turn request identity or cursor.")
+
+    @classmethod
+    def _identity(cls, identity, through_turn=0):
+        if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
+                or not isinstance(identity["inputHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"])):
+            raise AdmissionError(400, "Invalid turn request identity or cursor.")
+        cls._coordinates(identity["requestId"], through_turn)
         return identity["requestId"], identity["inputHash"]
 
     def _find(self, connection, request_id):
@@ -141,7 +146,8 @@ class PostgresAdmission:
     def _terminal(row):
         if row["status"] == "completed":
             return row["receipt"]
-        return {"status": "interrupted", "turnNumber": row["through_turn"] + 1, "hasEffects": row["has_effects"]}
+        status = "stopped" if row["status"] == "stopped" else "interrupted"
+        return {"status": status, "turnNumber": row["through_turn"] + 1, "hasEffects": row["has_effects"]}
 
     def claim(self, identity, through_turn):
         request_id, input_hash = self._identity(identity, through_turn)
@@ -149,7 +155,7 @@ class PostgresAdmission:
             row = self._find(connection, request_id)
             if row is not None:
                 self._check(row, input_hash, through_turn)
-                if row["status"] in {"completed", "interrupted"}:
+                if row["status"] in TERMINAL:
                     return self._terminal(row)
             active = self._active(connection)
             if active is not None and not active["live"]:
@@ -195,6 +201,33 @@ class PostgresAdmission:
                 return self._terminal(self._retire(connection, row, retain_read=True))
             message = "Turn attempt is already running" if row["status"] == "running" else "Another turn attempt is unresolved"
             raise _failure(409, "recover", message)
+
+    def stop(self, identity, through_turn):
+        request_id, input_hash = self._identity(identity, through_turn)
+        with self._transaction() as (connection, _):
+            row = self._find(connection, request_id)
+            if row is not None:
+                self._check(row, input_hash, through_turn)
+                if row["status"] in TERMINAL:
+                    return self._terminal(row)
+            if row is None or row["status"] not in ACTIVE:
+                raise AdmissionError(503, "The turn Stop outcome is unconfirmed.", delivery_uncertain=True)
+            self._discard_checkpoint(connection, request_id)
+            connection.execute("""
+                UPDATE agent_demo.turn_attempts SET status = 'stopped', owner_token = NULL, deadline = NULL
+                WHERE member_id = %s AND request_id = %s
+            """, (self.member, request_id))
+            return self._terminal({**row, "status": "stopped"})
+
+    def receipt(self, request_id, through_turn):
+        self._coordinates(request_id, through_turn)
+        with self._transaction(write=False) as (connection, _):
+            row = self._find(connection, request_id)
+            if row is not None and row["through_turn"] != through_turn:
+                raise AdmissionError(409, "Turn request identity does not match.")
+            if row is None or row["status"] not in TERMINAL:
+                raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
+            return self._terminal(row)
 
     @staticmethod
     def _require_owner(row, owner, statuses):

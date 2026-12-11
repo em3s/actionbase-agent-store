@@ -240,7 +240,7 @@ private fun route(
             }
             if (method != "POST") throw HttpFailure(405, "Method not allowed")
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
-            if (relayFailed && action != "release") throw HttpFailure(503, "Kafka relay stopped")
+            if (relayFailed && action !in setOf("release", "stop", "receipt")) throw HttpFailure(503, "Kafka relay stopped")
             val toolCheckpoint = action == "tool-checkpoint-save" || action == "tool-checkpoint-read"
             val sessionAuthorized = (action == "tail" || toolCheckpoint) &&
                 checkpointEndpoint?.authorized(exchange.requestHeaders["X-Actionbase-Session"]?.singleOrNull()) == true
