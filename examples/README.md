@@ -129,8 +129,9 @@ Open `/tenants/alpha/` and `/tenants/beta/` at the printed local address. Each
 route uses its own conversation, workspace, cursor, and trace. Keep route
 names and member IDs the same when restarting the demo.
 
-Run one demo writer per member. The default demo trusts its local callers.
-A route name selects a member, and member IDs scope the demo's data.
+By default, run one demo writer per member. The demo trusts its local callers
+unless you enable member login. A route name selects a member, and member IDs
+scope the demo's data.
 
 ### Require a login per member
 
@@ -186,6 +187,24 @@ Use the same prerequisites as the
 ```sh
 uv run --no-env-file contracts/hosted_tenant_browser.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
 ```
+
+### Coordinate writers across demo processes
+
+Opt in when independent demo processes need to write for the same member.
+Configure them to use the same Agent Store authority and give that authority
+and every participating demo process the same private token before startup.
+For a disposable local setup, generate the token in the shell launching them.
+
+```sh
+export ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN="$(openssl rand -hex 32)"
+```
+
+The token stays on the hosts. Browser login remains a separate setting.
+Agent Store admits one turn attempt at a time for the member before the demo
+calls the model. Other members can proceed independently. The usual HTTP
+conversation append is disabled while coordination is enabled. See the
+[coordinated writer contract](../contracts/README.md#coordinated-conversation-writers)
+for retry and recovery behavior.
 
 ### Check local state isolation on macOS
 

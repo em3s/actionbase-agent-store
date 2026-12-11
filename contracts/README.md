@@ -162,6 +162,39 @@ To also verify an upgrade from the global event marker, pass
 writers and relay workers before upgrading. Use the current version for all
 writers and workers when resuming writes so every apply checks scoped receipts.
 
+## Coordinated conversation writers
+
+Enable the [coordinated writer mode](../examples/README.md#coordinate-writers-across-demo-processes)
+to let independent demo processes use the same member through one Agent Store
+authority. Agent Store keeps request ownership and recovery state in the private
+`agent_store.turn_attempts` table. Admission precedes the model call. A competing
+attempt for the same member is blocked before it can call the model. Managed
+workspace and ZeroClaw memory writes from the turn require its active claim.
+
+A live owner can release a failed run for retry when it verifies the failure
+was effect-free and Actionbase has recorded no managed mutation. An abandoned
+running attempt retains its claim indefinitely, even with no recorded
+mutation. Once the completed response is durably staged, an exact retry can
+recover it without rerunning the model or managed writes. If completed nanobot
+sessions are enabled too, the staged event includes the native checkpoint.
+
+Publication waits for Kafka acknowledgment, and the relay applies the event
+asynchronously. Recovery after an uncertain Kafka submission may publish the
+same event ID again. The relay deduplicates by member and event ID.
+
+Use the disposable Kafka, Redis, and SlateDB setup from the
+[external worker contract](#external-kafka-worker). The cross-process fixture
+uses two demo processes, a local test model, and a generated admission token.
+It checks contention before the model call, independent progress for another
+member, one native workspace write, rejection of stale workspace and keyed
+memory writes, and release after a model failure before tool execution. It
+also checks exact receipt replay after a lost reply and after a cold restart
+with the scoped Redis streams removed.
+
+```sh
+uv run --no-env-file contracts/cross_process_admission.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
 ## Database lifecycle
 
 `metadata_lifecycle.py check` verifies database comment and active-state

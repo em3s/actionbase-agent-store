@@ -1,0 +1,205 @@
+"""Host-only transport for a member's Actionbase turn admission."""
+
+from hashlib import sha256
+from http.client import HTTPException
+import json
+import os
+import re
+from threading import Lock
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from runtime_workspace import MAX_WORKSPACE_REQUEST
+from nanobot_session import COMPLETED_SESSION_FORMAT
+
+
+TOKEN_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
+MAX_RECEIPT_BYTES = 4096
+EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
+OWNER_TOKEN = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
+
+
+class AdmissionError(RuntimeError):
+    def __init__(self, status, message, *, delivery_uncertain=False, reason=None):
+        super().__init__(message)
+        self.status = status
+        self.delivery_uncertain = delivery_uncertain
+        self.reason = reason
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def request_fingerprint(message, runtime, provider):
+    encoded = json.dumps({"message": message, "runtime": runtime, "provider": provider},
+                         sort_keys=True, separators=(",", ":")).encode("ascii")
+    return sha256(encoded).hexdigest()
+
+
+def _failure(status, path, message):
+    if status == 409:
+        if path == "claim" and message == "Turn attempt is already running":
+            return AdmissionError(503, "This turn is still running. Reload history or retry this request.",
+                                  delivery_uncertain=True)
+        if path == "workspace" and message != "Workspace revision changed":
+            return AdmissionError(412, "This turn no longer authorizes the managed workspace edit.")
+        if path == "release" and message == "Turn attempt cannot be safely released":
+            return AdmissionError(409, "The admitted turn cannot be safely released.", reason="effects")
+        return AdmissionError(409, "Chat changed or another request owns this turn. Reload history and try again.")
+    if status == 413:
+        return AdmissionError(413, "The admitted turn exceeds the allowed size.")
+    if status in {401, 403, 404}:
+        return AdmissionError(503, "The turn admission service could not authorize this host.")
+    if 400 <= status < 500:
+        return AdmissionError(status, "Actionbase declined the turn admission request.")
+    return AdmissionError(503, "Actionbase could not confirm the turn admission operation.", delivery_uncertain=True)
+
+
+class TurnAdmission:
+    def __init__(self, base_url, member_id, token, *, timeout=10):
+        endpoint = urlsplit(base_url)
+        if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
+                or endpoint.username is not None or endpoint.query or endpoint.fragment):
+            raise ValueError("Configure a valid Actionbase server URL for turn admission.")
+        if type(member_id) is not int or not 1 <= member_id < 2**63:
+            raise ValueError("Configure a valid member ID for turn admission.")
+        if not isinstance(token, str) or not token or any(not 33 <= ord(char) <= 126 for char in token):
+            raise ValueError("Configure a valid bearer credential for turn admission.")
+        self._url = f"{base_url.rstrip('/')}/agent-store/internal/v1/admission/{member_id}"
+        self._token = token
+        self._timeout = timeout
+
+    @classmethod
+    def from_environment(cls, base_url, member_id):
+        token = os.getenv(TOKEN_ENV)
+        return cls(base_url, member_id, token) if token is not None else None
+
+    def _request(self, method, path, *, body=None, owner=None, limit=MAX_RECEIPT_BYTES):
+        headers = {"Authorization": f"Bearer {self._token}"}
+        if owner is not None:
+            headers["X-Actionbase-Owner"] = owner
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            try:
+                data = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError, RecursionError):
+                raise AdmissionError(502, "Invalid admitted turn request data.") from None
+        try:
+            request = Request(f"{self._url}/{path}", data=data, headers=headers, method=method)
+            with build_opener(_NoRedirect()).open(request, timeout=self._timeout) as response:
+                status, data = response.status, response.read(limit + 1)
+        except HTTPError as error:
+            with error:
+                try:
+                    value = json.loads(error.read(MAX_RECEIPT_BYTES))
+                except (OSError, HTTPException, ValueError, RecursionError):
+                    value = None
+            message = value.get("message") if isinstance(value, dict) else None
+            raise _failure(error.code, path, message) from None
+        except (OSError, HTTPException, ValueError):
+            raise AdmissionError(503, "Actionbase could not confirm the turn admission operation.",
+                                 delivery_uncertain=True) from None
+        try:
+            if len(data) > limit:
+                raise ValueError
+            value = json.loads(data)
+            if not isinstance(value, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise AdmissionError(502, "Actionbase returned an invalid turn admission response.",
+                                 delivery_uncertain=True) from None
+        return status, value
+
+    def claim(self, identity, through_turn):
+        status, result = self._request("POST", "claim", body={**identity, "throughTurn": through_turn})
+        if status == 200:
+            if result.get("status") == "completed":
+                return self._completed(result, through_turn)
+            if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"}
+                    and result["status"] == "ready" and self._matches_turn(result, through_turn)
+                    and isinstance(result["ownerToken"], str) and OWNER_TOKEN.fullmatch(result["ownerToken"])):
+                return result
+        raise AdmissionError(502, "Actionbase returned an invalid turn admission grant.", delivery_uncertain=True)
+
+    def start(self, identity, owner):
+        status, receipt = self._request("POST", "start", body={**identity, "ownerToken": owner})
+        if status != 200 or receipt != {"status": "running"}:
+            raise AdmissionError(502, "Actionbase did not confirm the turn execution grant.", delivery_uncertain=True)
+
+    def release(self, identity, owner):
+        status, receipt = self._request("POST", "release",
+                                        body={**identity, "ownerToken": owner, "noEffects": True})
+        if status != 200 or receipt != {"status": "released"}:
+            raise AdmissionError(502, "Actionbase did not confirm the turn release.", delivery_uncertain=True)
+
+    def complete(self, identity, owner, through_turn, event, checkpoint, workspace_revision=None):
+        if checkpoint is not None:
+            event = {**event, "checkpoint": {"runtime": "nanobot", "format": COMPLETED_SESSION_FORMAT,
+                                             "state": checkpoint}}
+        body = {**identity, "ownerToken": owner, "event": event}
+        if workspace_revision is not None:
+            body["workspaceRevision"] = workspace_revision
+        status, result = self._request("POST", "complete", body=body)
+        receipt = self._completed(result, through_turn)
+        if (status != 200 or receipt["eventId"] != event["eventId"]
+                or receipt.get("workspaceRevision") != workspace_revision):
+            raise AdmissionError(502, "Actionbase did not confirm the admitted turn.", delivery_uncertain=True)
+        return receipt
+
+    @staticmethod
+    def _matches_turn(result, through_turn):
+        return (isinstance(result.get("eventId"), str) and EVENT_ID.fullmatch(result["eventId"])
+                and type(result.get("turnNumber")) is int and result["turnNumber"] == through_turn + 1)
+
+    def _completed(self, result, through_turn):
+        fields = {"status", "eventId", "turnNumber", "cached"}
+        if (result.keys() - {"workspaceRevision"} != fields or result.get("status") != "completed"
+                or not self._matches_turn(result, through_turn) or type(result["cached"]) is not bool
+                or ("workspaceRevision" in result
+                    and (type(result["workspaceRevision"]) is not int or result["workspaceRevision"] < 0))):
+            raise AdmissionError(502, "Actionbase returned an invalid admitted turn receipt.", delivery_uncertain=True)
+        return result
+
+    def replace_workspace(self, owner, snapshot):
+        status, result = self._request("PUT", "workspace", body=snapshot, owner=owner, limit=MAX_WORKSPACE_REQUEST)
+        if status != 200:
+            raise AdmissionError(502, "Actionbase did not confirm the managed workspace edit.")
+        return result
+
+    def write_memory(self, owner, method, *, fields, query):
+        status, result = self._request(method, f"memory?{urlencode(query)}", body=fields, owner=owner,
+                                       limit=MAX_WORKSPACE_REQUEST)
+        if status != 200:
+            raise AdmissionError(502, "Actionbase did not confirm the managed memory operation.")
+        return result
+
+
+class ManagedTurnWrites:
+    """Close host mutation callbacks before deciding whether release is safe."""
+
+    def __init__(self, admission, owner):
+        self.admission = admission
+        self.owner = owner
+        self.lock = Lock()
+        self.closed = False
+
+    def _begin(self):
+        with self.lock:
+            if self.closed:
+                raise AdmissionError(409, "This turn no longer accepts managed state changes.")
+
+    def workspace(self, snapshot):
+        self._begin()
+        return self.admission.replace_workspace(self.owner, snapshot)
+
+    def memory(self, method, *, fields, query):
+        self._begin()
+        return self.admission.write_memory(self.owner, method, fields=fields, query=query)
+
+    def close(self):
+        with self.lock:
+            self.closed = True

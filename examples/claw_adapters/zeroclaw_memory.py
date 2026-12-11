@@ -97,11 +97,18 @@ def _validate(name, arguments):
 
 
 class ActionbaseMemory:
-    def __init__(self, url):
+    def __init__(self, url, *, write_memory=None):
         self.url = url
+        self.write_memory = write_memory
 
     def _request(self, method, *, fields=None, query=None):
-        url = f"{self.url}?{urlencode({'runtime': 'zeroclaw', **(query or {})})}"
+        parameters = {"runtime": "zeroclaw", **(query or {})}
+        if method != "GET" and self.write_memory is not None:
+            try:
+                return self.write_memory(method, fields=fields, query=parameters)
+            except RuntimeError:
+                raise ZeroClawMemoryError("Actionbase did not confirm the memory operation.") from None
+        url = f"{self.url}?{urlencode(parameters)}"
         request = Request(url, data=json.dumps(fields).encode() if fields is not None else None,
                           headers={"Content-Type": "application/json"}, method=method)
         try:

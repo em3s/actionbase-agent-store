@@ -7,6 +7,7 @@
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 from http.client import HTTPException
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +43,7 @@ from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
+from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, request_fingerprint
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
@@ -287,6 +289,20 @@ class RequestError(Exception):
         self.delivery_uncertain = delivery_uncertain
 
 
+@dataclass(repr=False)
+class LocalAdmission:
+    identity: dict
+    through_turn: int
+    grant: dict
+    phase: str = "ready"
+    failure: Exception | None = None
+    result: tuple | None = None
+
+    @property
+    def owner(self):
+        return self.grant["ownerToken"]
+
+
 def explorer_parameters(query):
     try:
         if len(query) > 6200:
@@ -300,7 +316,7 @@ def explorer_parameters(query):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, external_runtimes=None, provider=None, *, checkpoints=None):
+    def __init__(self, base_url, member_id, external_runtimes=None, provider=None, *, checkpoints=None, admission=None):
         base_url = base_url.rstrip("/")
         api = f"{base_url}/agent-store/v1"
         conversation_url = f"{api}/conversations/{member_id}"
@@ -316,6 +332,8 @@ class Conversation:
         self.external_runtimes = external_runtimes or {}
         self.provider = provider
         self.checkpoints = checkpoints
+        self.admission = admission
+        self.local_admission = None
         self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
     def read_workspace(self):
@@ -458,7 +476,7 @@ class Conversation:
         return updated
 
     def ensure_cursor(self):
-        if self.through_turn is not None:
+        if self.through_turn is not None and self.admission is None:
             return
         _, head = request(self.head_url)
         cursor = head["throughTurn"]
@@ -537,9 +555,12 @@ class Conversation:
 
     def append(self, message, through_turn, runtime="nanobot", provider_mode="demo", request_id=None):
         with self.lock:
-            self.ensure_cursor()
-            if through_turn != self.through_turn:
-                raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
+            if self.admission is None:
+                self.ensure_cursor()
+                if through_turn != self.through_turn:
+                    raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
+            elif request_id is None:
+                request_id = uuid4().hex
             if self.checkpoints is not None and runtime != "nanobot":
                 raise RequestError(HTTPStatus.CONFLICT, "Native checkpoint mode only supports nanobot.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
@@ -554,9 +575,198 @@ class Conversation:
             turn_number = through_turn + 1
             with self.trace.step("Browser → Demo", "POST /api/turns",
                                  runtime=runtime, turnNumber=turn_number) as observed:
-                result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
+                if self.admission is None:
+                    result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
+                else:
+                    result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id)
                 observed["status"] = 202
                 return result
+
+    def prepare_turn(self, turn_number, runtime):
+        native_chain = None
+        if self.checkpoints is not None:
+            if turn_number > MAX_NATIVE_TURNS:
+                raise RequestError(HTTPStatus.CONFLICT, "This native nanobot history is outside the supported window.")
+            try:
+                with self.trace.step("Demo → Actionbase", "Restore native nanobot session", runtime=runtime,
+                                     mode="completed-native", turnNumber=turn_number) as restored:
+                    native_chain = self.checkpoints.load_chain(turn_number - 1)
+                    restored["restoredTurns"] = len(native_chain)
+            except CheckpointError as error:
+                raise RequestError(error.status, str(error)) from None
+        history = self.read_window(turn_number)
+        workspace_state = self.read_workspace()
+        return native_chain, history, workspace_state
+
+    def execute_turn(self, message, turn_number, runtime, provider_mode, provider, request_id,
+                     prepared, write_workspace, *, write_memory=None, admitted_event_id=None):
+        native_chain, history, workspace_state = prepared
+        workspace_receipt = None
+        completed_turn = None
+
+        def model_trace(component, action, detail):
+            if native_chain is not None and component in {"Model", "Tool"}:
+                fields = {"callId", "durationMs", "mode", "model", "name", "requestId", "status"}
+                detail = {key: detail[key] for key in detail.keys() & fields}
+            self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
+
+        try:
+            with (
+                self.trace.step(runtime, "Run turn", provider=provider_mode,
+                                turnNumber=turn_number, contextTurns=len(history)) as observed,
+                runtime_workspace(workspace_state) as workspace,
+            ):
+                model_trace("Runtime", "Restore Actionbase workspace", {
+                    "source": "Actionbase", "revision": workspace.revision,
+                    "files": sorted(workspace.files), "freshScratch": not any(workspace.root.iterdir()),
+                })
+                runtime_trace = workspace.trace_callback(model_trace)
+                if runtime == "nanobot":
+                    event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
+                        message, history, provider, runtime_trace, workspace,
+                        self.read_workspace, write_workspace, native_chain=native_chain,
+                    ))
+                elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt = WORKSPACE_RUNTIME_ADAPTERS[runtime].run_workspace_turn(
+                        message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
+                        read_workspace=self.read_workspace, replace_workspace=write_workspace,
+                    )
+                elif runtime == "zeroclaw" and provider is not None:
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload = zeroclaw.run_memory_turn(
+                        message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
+                        memory_url=self.memories_url, write_memory=write_memory,
+                    )
+                else:
+                    run_turn, executable = self.external_runtimes[runtime]
+                    event_id, payload = run_turn(message, history, executable,
+                                                 provider=provider, trace=runtime_trace, workspace=workspace)
+                messages = payload["messages"]
+                if self.provider and any(self.provider.api_key in row["content"] for row in messages):
+                    raise ModelError("The model API returned a response containing the credential.")
+                event_id = admitted_event_id or event_id
+                observed["eventId"] = event_id
+                if native_chain is None:
+                    observed["messages"] = messages
+        except WorkspaceWriteError as error:
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "The workspace edit did not complete in Actionbase.") from error
+        except (OSError, RuntimeError, SubprocessError, ValueError) as error:
+            label = RUNTIME_NAMES[runtime]
+            raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
+        event_payload = {**payload, "runtime": runtime}
+        if request_id is not None:
+            event_payload["requestId"] = request_id
+        return {
+            "eventId": event_id,
+            "turnNumber": turn_number,
+            "payload": event_payload,
+        }, workspace_receipt, completed_turn
+
+    def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id):
+        identity = {"requestId": request_id, "inputHash": request_fingerprint(message, runtime, provider_mode)}
+        attempt = self.local_admission
+        if attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
+            try:
+                with self.trace.step("Demo → Actionbase", "Claim turn", mode="admitted",
+                                     turnNumber=through_turn + 1) as observed:
+                    grant = self.admission.claim(identity, through_turn)
+                    observed.update(status=grant["status"], eventId=grant["eventId"])
+            except AdmissionError as error:
+                raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
+            if grant["status"] == "completed":
+                return self._admission_result(grant, runtime)
+            attempt = LocalAdmission(identity, through_turn, grant)
+            self.local_admission = attempt
+
+        if attempt.phase == "held":
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                               "A managed write may have happened. The turn remains reserved.",
+                               delivery_uncertain=True)
+        if attempt.phase == "release":
+            self._release_admission(attempt)
+        if attempt.phase == "ready":
+            self.through_turn = through_turn
+            turn_number = attempt.grant["turnNumber"]
+            try:
+                prepared = self.prepare_turn(turn_number, runtime)
+            except Exception as error:
+                self._fail_admission(attempt, error)
+            try:
+                self.admission.start(identity, attempt.owner)
+            except AdmissionError as error:
+                if error.status == 409:
+                    self.local_admission = None
+                raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                                   "Actionbase did not confirm execution permission. Retry this request.",
+                                   delivery_uncertain=True) from None
+
+            writes = ManagedTurnWrites(self.admission, attempt.owner)
+            try:
+                attempt.result = self.execute_turn(
+                    message, turn_number, runtime, provider_mode, provider, request_id, prepared, writes.workspace,
+                    write_memory=writes.memory, admitted_event_id=attempt.grant["eventId"],
+                )
+            except Exception as error:
+                writes.close()
+                self._fail_admission(attempt, error)
+            else:
+                writes.close()
+            attempt.phase = "completed-run"
+        return self._complete_admission(attempt, runtime)
+
+    def _fail_admission(self, attempt, error):
+        attempt.phase = "release"
+        attempt.failure = error
+        self._release_admission(attempt)
+
+    def _release_admission(self, attempt):
+        try:
+            self.admission.release(attempt.identity, attempt.owner)
+        except AdmissionError as error:
+            if error.reason == "effects":
+                attempt.phase = "held"
+                raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                                   "A managed write may have happened. The turn remains reserved.",
+                                   delivery_uncertain=True) from None
+            if error.status != 409:
+                raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                                   "Actionbase did not confirm turn release. Retry this request.",
+                                   delivery_uncertain=True) from None
+        self.local_admission = None
+        raise attempt.failure
+
+    def _complete_admission(self, attempt, runtime):
+        event, workspace_receipt, checkpoint = attempt.result
+        workspace_revision = workspace_receipt["revision"] if workspace_receipt is not None else None
+        try:
+            with self.trace.step("Demo → Actionbase", "POST turn", method="POST", mode="admitted",
+                                 turnNumber=event["turnNumber"], eventId=event["eventId"]) as observed:
+                try:
+                    receipt = self.admission.complete(attempt.identity, attempt.owner, attempt.through_turn,
+                                                      event, checkpoint, workspace_revision)
+                except AdmissionError as error:
+                    if error.status != 409:
+                        raise
+                    receipt = self.admission.claim(attempt.identity, attempt.through_turn)
+                    if receipt["status"] != "completed":
+                        raise error
+                if receipt["eventId"] != event["eventId"] or receipt.get("workspaceRevision") != workspace_revision:
+                    raise AdmissionError(502, "Actionbase returned a receipt for a different admitted turn.")
+                observed.update(status=202, cached=receipt["cached"])
+        except AdmissionError:
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                               "Actionbase did not confirm the admitted turn. Reload history or retry this request.",
+                               delivery_uncertain=True) from None
+        self.local_admission = None
+        return self._admission_result(receipt, runtime)
+
+    @staticmethod
+    def _admission_result(receipt, runtime):
+        result = {"throughTurn": receipt["turnNumber"], "runtime": runtime}
+        if "workspaceRevision" in receipt:
+            result["workspaceRevision"] = receipt["workspaceRevision"]
+        return result
 
     def _append_turn(self, message, turn_number, runtime, provider_mode, provider, request_id):
         turn_request = (turn_number, message, runtime, provider_mode, request_id)
@@ -565,79 +775,10 @@ class Conversation:
                 raise RequestError(HTTPStatus.CONFLICT,
                                    "A previous delivery is unconfirmed. Reload history or retry the original request.")
         else:
-            native_chain = None
-            if self.checkpoints is not None:
-                if turn_number > MAX_NATIVE_TURNS:
-                    raise RequestError(HTTPStatus.CONFLICT, "This native nanobot history is outside the supported window.")
-                try:
-                    with self.trace.step("Demo → Actionbase", "Restore native nanobot session", runtime=runtime,
-                                         mode="completed-native", turnNumber=turn_number) as restored:
-                        native_chain = self.checkpoints.load_chain(turn_number - 1)
-                        restored["restoredTurns"] = len(native_chain)
-                except CheckpointError as error:
-                    raise RequestError(error.status, str(error)) from None
-            history = self.read_window(turn_number)
-            workspace_state = self.read_workspace()
-            workspace_receipt = None
-            completed_turn = None
-
-            def model_trace(component, action, detail):
-                if native_chain is not None and component in {"Model", "Tool"}:
-                    fields = {"callId", "durationMs", "mode", "model", "name", "requestId", "status"}
-                    detail = {key: detail[key] for key in detail.keys() & fields}
-                self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
-
-            try:
-                with (
-                    self.trace.step(runtime, "Run turn", provider=provider_mode,
-                                    turnNumber=turn_number, contextTurns=len(history)) as observed,
-                    runtime_workspace(workspace_state) as workspace,
-                ):
-                    model_trace("Runtime", "Restore Actionbase workspace", {
-                        "source": "Actionbase", "revision": workspace.revision,
-                        "files": sorted(workspace.files), "freshScratch": not any(workspace.root.iterdir()),
-                    })
-                    runtime_trace = workspace.trace_callback(model_trace)
-                    if runtime == "nanobot":
-                        event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
-                            message, history, provider, runtime_trace, workspace,
-                            self.read_workspace, self.replace_workspace, native_chain=native_chain,
-                        ))
-                    elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
-                        _, executable = self.external_runtimes[runtime]
-                        event_id, payload, workspace_receipt = WORKSPACE_RUNTIME_ADAPTERS[runtime].run_workspace_turn(
-                            message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
-                            read_workspace=self.read_workspace, replace_workspace=self.replace_workspace,
-                        )
-                    elif runtime == "zeroclaw" and provider is not None:
-                        _, executable = self.external_runtimes[runtime]
-                        event_id, payload = zeroclaw.run_memory_turn(
-                            message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
-                            memory_url=self.memories_url,
-                        )
-                    else:
-                        run_turn, executable = self.external_runtimes[runtime]
-                        event_id, payload = run_turn(message, history, executable,
-                                                     provider=provider, trace=runtime_trace, workspace=workspace)
-                    messages = payload["messages"]
-                    if self.provider and any(self.provider.api_key in row["content"] for row in messages):
-                        raise ModelError("The model API returned a response containing the credential.")
-                    observed["eventId"] = event_id
-                    if native_chain is None:
-                        observed["messages"] = messages
-            except WorkspaceWriteError as error:
-                raise RequestError(HTTPStatus.BAD_GATEWAY, "The workspace edit did not complete in Actionbase.") from error
-            except (OSError, RuntimeError, SubprocessError, ValueError) as error:
-                label = RUNTIME_NAMES[runtime]
-                raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
-            event_payload = {**payload, "runtime": runtime}
-            if request_id is not None:
-                event_payload["requestId"] = request_id
-            self.pending = (turn_request, {
-                "eventId": event_id,
-                "turnNumber": turn_number,
-                "payload": event_payload,
-            }, workspace_receipt, completed_turn)
+            prepared = self.prepare_turn(turn_number, runtime)
+            result = self.execute_turn(message, turn_number, runtime, provider_mode, provider, request_id,
+                                       prepared, self.replace_workspace)
+            self.pending = (turn_request, *result)
         _, event, workspace_receipt, completed_turn = self.pending
         trace_request = {"request": event} if self.checkpoints is None else {"mode": "completed-native"}
         try:
@@ -936,7 +1077,8 @@ def main():
 
     def scoped_conversation(member):
         checkpoints = NanobotCheckpointTransport.from_environment(args.base_url, member)
-        return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints)
+        admission = TurnAdmission.from_environment(args.base_url, member)
+        return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints, admission=admission)
 
     conversation = None
     try:

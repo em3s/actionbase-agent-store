@@ -47,8 +47,9 @@ def _observe_runtime(path, trace):
         pass
 
 
-def run_memory_turn(message, turns, executable, *, provider=None, trace=None, workspace=None, memory_url):
-    memory = ActionbaseMemory(memory_url) if provider is not None else None
+def run_memory_turn(message, turns, executable, *, provider=None, trace=None, workspace=None, memory_url,
+                    write_memory=None):
+    memory = ActionbaseMemory(memory_url, write_memory=write_memory) if provider is not None else None
     return run_turn(message, turns, executable, provider=provider, trace=trace, workspace=workspace, memory=memory)
 
 
