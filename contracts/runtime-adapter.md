@@ -48,6 +48,12 @@ admission keeps that key recorded after release or expiry. Once a turn
 has completed, its exact receipt remains available through GET by request
 ID and turn number.
 
+Hosts that recover an interrupted dispatch may also inspect admission
+through an opt-in exact receipt GET. An eligible cursor and a confirmed
+absent request key permit a first-only claim. A recorded attempt requires
+waiting for its receipt, and an unavailable or unconfirmed read remains
+unknown. The claim must still check absence atomically with ownership.
+
 ## Adapter requirements
 
 [`MemberRepository`](../examples/repository.py) covers head and bounded

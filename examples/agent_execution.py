@@ -150,21 +150,32 @@ def _terminal_receipt(conversation, request_id, turn, receipt, *, expected_messa
     return _unknown(request_id, turn)
 
 
-def _lookup_receipt(conversation, request_id, turn):
+def _lookup_receipt(conversation, request_id, turn, *, include_admission=False):
     read_receipt = getattr(conversation.admission, "receipt", None)
     if read_receipt is not None:
         try:
-            receipt = read_receipt(request_id, turn - 1)
+            if include_admission:
+                receipt = read_receipt(request_id, turn - 1, include_admission=True)
+            else:
+                receipt = read_receipt(request_id, turn - 1)
         except AdmissionError as error:
             if error.status == 409:
                 return _unknown(request_id, turn)
         except (OSError, HTTPException, RepositoryError, RuntimeError, ValueError, TypeError, KeyError):
             return _unknown(request_id, turn)
         else:
+            if (include_admission and isinstance(receipt, dict) and receipt.keys() == {"status", "turnNumber"}
+                    and type(receipt["turnNumber"]) is int and receipt["turnNumber"] == turn
+                    and receipt["status"] in ("unseen", "recorded")):
+                status = receipt["status"]
+                return (404 if status == "unseen" else 503), {"status": status, **_coordinates(request_id, turn)}
             return _terminal_receipt(conversation, request_id, turn, receipt)
     # An independently verified completed projection remains safe to read if
     # the admission receipt is unavailable, including older authorities.
-    return _projection(conversation, request_id, turn)
+    status, body = _projection(conversation, request_id, turn)
+    if include_admission and status != 200:
+        return _unknown(request_id, turn)
+    return status, body
 
 
 def _stop(conversation, provider, request, *, approval_identity=None):
@@ -501,10 +512,18 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
             if action in ("approval-result", "stop-approval-result"):
                 return self.approval_result(conversation, action, url.query)
             if self.command == "GET" and request_id is not None:
-                match = re.fullmatch(r"turn=([1-9][0-9]{0,18})", url.query)
+                match = re.fullmatch(r"turn=([1-9][0-9]{0,18})(?P<admission>&admission=1)?", url.query)
                 if match is None or int(match[1]) > MAX_CURSOR:
                     return self.respond(400, {"status": "not_sent"})
-                status, body = _lookup_receipt(conversation, request_id, int(match[1]))
+                include_admission = match["admission"] is not None
+                if include_admission:
+                    if (self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                            or self.headers.get_all("Transfer-Encoding", [])):
+                        return self.respond(400, {"status": "not_sent"})
+                    if self.headers.get_all("Accept", []) == ["text/event-stream"]:
+                        return self.respond(406, {"status": "not_sent"})
+                status, body = _lookup_receipt(conversation, request_id, int(match[1]),
+                                               include_admission=include_admission)
                 stop_progress(scope, body)
                 return self.respond(status, body)
             if self.command != "POST" or action not in ("execute", "execute-if-unseen", "stop"):

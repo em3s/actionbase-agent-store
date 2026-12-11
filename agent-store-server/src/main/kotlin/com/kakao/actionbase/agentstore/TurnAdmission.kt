@@ -176,12 +176,25 @@ internal class TurnAdmission(
     }
 
     private fun receipt(scope: Member, body: JsonNode): Map<String, Any> {
-        requireFields(body, setOf("requestId", "throughTurn"))
+        val presence = body.has("includeAdmission")
+        requireFields(body, if (presence) setOf("requestId", "throughTurn", "includeAdmission") else setOf("requestId", "throughTurn"))
+        if (presence) {
+            val flag = body.path("includeAdmission")
+            require(flag.isBoolean && flag.booleanValue()) { "includeAdmission must be true" }
+        }
         val requestId = requestId(body)
         val through = throughTurn(body)
-        val record = scope.requestRecord(requestId) ?: pendingOutcome()
+        val record = if (presence) scope.admissionRecord(requestId) else scope.requestRecord(requestId)
+        if (record == null) {
+            if (!presence) pendingOutcome()
+            val actual = head.read(scope.id.toString()).getValue("throughTurn")
+            if (actual != through) changedIdentity()
+            return mapOf("status" to "unseen", "turnNumber" to through + 1)
+        }
         if (record.throughTurn != through) changedIdentity()
-        return record.terminalReceipt() ?: pendingOutcome()
+        return record.terminalReceipt() ?: if (presence) {
+            mapOf("status" to "recorded", "turnNumber" to record.turnNumber)
+        } else pendingOutcome()
     }
 
     private fun pendingOutcome(): Nothing = throw HttpFailure(503, "Turn outcome is not confirmed")
@@ -503,6 +516,17 @@ internal class TurnAdmission(
 
         fun requestRecord(requestId: String): Attempt? = load(requestTarget(requestId))?.attempt
 
+        fun admissionRecord(requestId: String): Attempt? {
+            val target = requestTarget(requestId)
+            // Current claims write the request row atomically. A legacy current row
+            // without that index must still prevent a false "unseen" result.
+            load(target, validatePresence = true)?.let { return it.attempt }
+            val current = load(CURRENT, validatePresence = true)?.attempt ?: return null
+            if (current.identity.requestId == requestId) return current
+            if (current.status in unresolvedPhases) pendingOutcome()
+            return null
+        }
+
         fun requestRecord(request: ClaimRequest): Attempt? = requestRecord(request.identity.requestId)
             ?.also { checkRequest(it, request) }
 
@@ -525,21 +549,32 @@ internal class TurnAdmission(
         private fun rejectedExecution(phase: Phase): Nothing =
             throw HttpFailure(409, if (phase == Phase.STOPPED) "Turn attempt was stopped" else "Turn attempt was interrupted")
 
-        fun load(target: String): Stored? {
+        fun load(target: String, validatePresence: Boolean = false): Stored? {
             val bytes = storage.get(rowKey(target)) ?: return null
             return try {
                 val edge = conversationEventReader.readTree(bytes)
                 val properties = edge.path("properties")
                 check(edge.path("source").longValue() == id && edge.path("target").textValue() == target)
                 fun optional(name: String): JsonNode? = properties.get(name)?.takeUnless(JsonNode::isNull)
+                val through = properties.path("through_turn")
                 val attempt = Attempt(
                     Identity(properties.text("request_id"), properties.text("input_hash")),
-                    properties.path("through_turn").longValue(), properties.text("event_id"),
+                    through.longValue(), properties.text("event_id"),
                     Phase.valueOf(properties.text("status")), optional("owner_token")?.textValue(),
                     optional("event")?.let { conversationEventReader.readTree(it.textValue()) }, optional("cached")?.booleanValue(),
                     properties.path("has_effects").booleanValue(), optional("workspace_revision")?.longValue(),
                     optional("tool_checkpoint_sha256")?.textValue(),
                 )
+                if (validatePresence) {
+                    val revision = optional("workspace_revision")
+                    check(through.isIntegralNumber && through.canConvertToLong() && attempt.throughTurn in 0 until Long.MAX_VALUE &&
+                        conversationEventIdPattern.matches(attempt.identity.requestId) && hashPattern.matches(attempt.identity.inputHash) &&
+                        conversationEventIdPattern.matches(attempt.eventId) &&
+                        (target == CURRENT || target == requestTarget(attempt.identity.requestId)) &&
+                        (revision == null || revision.isIntegralNumber && revision.canConvertToLong() && revision.longValue() >= 0) &&
+                        (attempt.status != Phase.COMPLETED || optional("cached")?.isBoolean == true) &&
+                        (attempt.status !in setOf(Phase.INTERRUPTED, Phase.STOPPED) || properties.path("has_effects").isBoolean))
+                }
                 Stored(attempt, edge.path("version").longValue(), bytes)
             } catch (_: Exception) {
                 throw HttpFailure(503, "Stored turn admission is unavailable")

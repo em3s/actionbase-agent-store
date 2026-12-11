@@ -124,6 +124,10 @@ class Contract:
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
 
+    def admission_receipt(self, name, request_id, turn, *, token=None):
+        return call(self.args.port, "GET", route(name, f"turns/{request_id}?turn={turn}&admission=1"),
+                    self.tokens[name] if token is None else token)
+
     def execute(self, name, step, *, completion_gate=None):
         request_id = self.identities[step]
         token = self.tokens[name]
@@ -131,6 +135,9 @@ class Contract:
         receipt = route(name, f"turns/{request_id}?turn={step + 1}")
         assert call(self.args.port, "GET", receipt, token) == (
             503, {"status": "unknown", "requestId": request_id, "turn": step + 1},
+        )
+        assert self.admission_receipt(name, request_id, step + 1) == (
+            404, {"status": "unseen", "requestId": request_id, "turn": step + 1},
         )
         payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         execute = route(name, "execute-if-unseen" if step == 0 else "execute")
@@ -147,6 +154,9 @@ class Contract:
                     second = pool.submit(call, self.args.port, "POST", execute, token, payload)
                     busy = second.result(timeout=5)
                     assert busy == (503, {"status": "unknown", "requestId": request_id, "turn": step + 1}), busy
+                    assert self.admission_receipt(name, request_id, step + 1) == (
+                        503, {"status": "recorded", "requestId": request_id, "turn": step + 1},
+                    )
                     assert not first.done(), "The duplicate did not return while the native turn was held"
                 finally:
                     release.set()
@@ -164,6 +174,7 @@ class Contract:
         assert result["messages"] == [{"role": "user", "content": body["message"]},
                                       {"role": "assistant", "content": f"Completed {name} step {step + 1}."}]
         assert call(self.args.port, "GET", receipt, token) == (200, result)
+        assert self.admission_receipt(name, request_id, step + 1) == (200, result)
         return result
 
     def negatives(self, *, shared):
@@ -175,9 +186,12 @@ class Contract:
         for other in (beta, FOREIGN):
             assert call(self.args.port, "POST", execute, self.tokens[other], sample)[0] == 401
             assert call(self.args.port, "GET", route(other, f"turns/{self.identities[0]}?turn=1"), token)[0] == 401
+            assert self.admission_receipt(other, self.identities[0], 1, token=token)[0] == 401
         assert call(self.args.port, "POST", route("studio/no-such-agent", "execute"), token, sample)[0] == 401
         assert call(self.args.port, "POST", "/agent-store/service/v1/scopes/alpha/execute", token, sample)[0] == 404
         assert call(self.args.port, "POST", execute, token, sample | {"conversationId": "other"})[0] == 400
+        for malformed in ("turn=1&admission=0", "turn=1&admission=1&admission=1"):
+            assert call(self.args.port, "GET", route(alpha, f"turns/{self.identities[0]}?{malformed}"), token)[0] == 400
         if shared:
             status, unknown = call(self.args.port, "GET", route(FOREIGN, f"turns/{self.identities[0]}?turn=1"), self.tokens[FOREIGN])
             assert status == 503 and unknown["status"] == "unknown"
@@ -195,8 +209,15 @@ class Contract:
         unknown = (503, {"status": "unknown", "requestId": request_id, "turn": 1})
         assert call(self.args.port, "POST", request_path, token, body) == unknown
         assert call(self.args.port, "GET", route(name, f"turns/{request_id}?turn=1"), token) == unknown
+        recorded = (503, {"status": "recorded", "requestId": request_id, "turn": 1})
+        assert self.admission_receipt(name, request_id, 1) == recorded
+        assert self.admission_receipt(name, request_id, 2) == (
+            503, {"status": "unknown", "requestId": request_id, "turn": 2},
+        )
         # The ready owner must still possess the grant after the first-only attempt.
         admission.release(identity, grant["ownerToken"])
+        assert self.admission_receipt(name, request_id, 1) == recorded
+        assert call(self.args.port, "GET", route(name, f"turns/{request_id}?turn=1"), token) == unknown
         assert call(self.args.port, "POST", request_path, token, body) == unknown
         assert call(self.args.port, "POST", request_path, token, body | {"message": "Changed fixture."})[0] == 409
         assert repo.head() == 0
@@ -275,10 +296,18 @@ class Contract:
                         repo = repos[name]
                         assert repo.replace_workspace({"revision": 1, "files": {}}) == {"revision": 2, "files": {}}
                 with self.service(bindings, origin, provider, suffix + "-after"):
+                    if shared:
+                        assert self.admission_receipt(FOREIGN, self.identities[0], 1) == (
+                            404, {"status": "unseen", "requestId": self.identities[0], "turn": 1},
+                        )
                     for name in selected:
                         first = exact[name][0]
                         receipt = route(name, f"turns/{first['requestId']}?turn=1")
                         assert call(self.args.port, "GET", receipt, self.tokens[name]) == (200, first)
+                        assert self.admission_receipt(name, first["requestId"], 1) == (200, first)
+                        assert self.admission_receipt(name, first["requestId"], 2) == (
+                            503, {"status": "unknown", "requestId": first["requestId"], "turn": 2},
+                        )
                         body = {"requestId": first["requestId"], "throughTurn": 0, "message": FIRST}
                         assert call(self.args.port, "POST", route(name, "execute"), self.tokens[name], body) == (200, first)
                         assert call(self.args.port, "POST", route(name, "execute-if-unseen"), self.tokens[name], body) == (
@@ -297,7 +326,7 @@ class Contract:
             self.check_storage(name, repo, sibling, exact[name][0], exact[sibling][0])
         assert repos[FOREIGN].head() == 0
         assert repos[FOREIGN].recall_memory(MEMORY_SCOPE) == {"memories": []}
-        print(f"{self.backend}/{case}: ordinary and first-only duplicate delivery; exact cold receipts and native history; scoped state")
+        print(f"{self.backend}/{case}: admission-aware receipts; ordinary and first-only duplicate delivery; exact native history")
         return {name: [{key: value for key, value in row.items() if key != "eventId"} for row in receipts]
                 for name, receipts in exact.items()}
 
@@ -320,6 +349,18 @@ class Contract:
             standalone = self.layout(False, origin, reject_duplicate)
             shared = self.layout(True, origin, reject_duplicate)
             assert standalone == shared and not calls
+            if self.backend == "actionbase":
+                def unexpected_model(_):
+                    raise AssertionError("Admission lookup contacted the model.")
+
+                with model_fixture(unexpected_model) as (provider, requests):
+                    with self.service({NAMES[0]: randbits(60) + 1}, poisoned, provider, "unavailable-authority"):
+                        request_id = token_hex(16)
+                        assert self.admission_receipt(NAMES[0], request_id, 1) == (
+                            503, {"status": "unknown", "requestId": request_id, "turn": 1},
+                        )
+                assert calls and not requests
+                print("actionbase/unavailable: authority failure stays unknown.")
             return shared
 
 

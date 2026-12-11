@@ -173,6 +173,15 @@ unresolved admission returns HTTP 503 with `status: unknown` without restarting
 prior work. Use the exact receipt GET above to recover an accepted result.
 HTTP 409 rejects a conflicting request identity or cursor.
 
+For crash recovery, add `&admission=1` to the exact receipt GET above and
+send the same bearer. HTTP 404 with `status: unseen` confirms there is no
+admission record for that request and the cursor is eligible. Only then send
+the saved body to `/execute-if-unseen`. Its atomic claim closes the race
+between lookup and dispatch. HTTP 503 with `status: recorded` confirms a
+durable admission. Wait for the exact receipt. HTTP 503 with
+`status: unknown` leaves delivery uncertain. The GET without
+`admission=1` retains its existing receipt behavior.
+
 Run `uv run --no-env-file contracts/owner_agents.py` against a disposable
 Actionbase authority and PostgreSQL database. Set the Actionbase session and
 admission environment variables and the PostgreSQL DSN described above.

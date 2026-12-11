@@ -12,6 +12,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from runtime_workspace import MAX_WORKSPACE_REQUEST
 from nanobot_checkpoint import CheckpointError, checkpoint_attachment
+from tenant_auth import unique_fields
 
 
 TOKEN_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
@@ -121,7 +122,10 @@ class TurnAdmission:
         try:
             if len(data) > limit:
                 raise ValueError
-            value = json.loads(data)
+            if path == "receipt" and body is not None and body.get("includeAdmission") is True:
+                value = json.loads(data, object_pairs_hook=unique_fields)
+            else:
+                value = json.loads(data)
             if not isinstance(value, dict):
                 raise ValueError
         except (ValueError, RecursionError):
@@ -153,13 +157,21 @@ class TurnAdmission:
     def stop(self, identity, through_turn):
         return self._terminal_request("stop", identity, through_turn)
 
-    def receipt(self, request_id, through_turn):
-        return self._terminal_request("receipt", {"requestId": request_id}, through_turn)
+    def receipt(self, request_id, through_turn, *, include_admission=False):
+        return self._terminal_request("receipt", {"requestId": request_id}, through_turn,
+                                      include_admission=include_admission)
 
-    def _terminal_request(self, action, identity, through_turn):
-        status, result = self._request("POST", action, body={**identity, "throughTurn": through_turn})
+    def _terminal_request(self, action, identity, through_turn, *, include_admission=False):
+        body = {**identity, "throughTurn": through_turn}
+        if include_admission:
+            body["includeAdmission"] = True
+        status, result = self._request("POST", action, body=body)
         if status != 200:
             raise AdmissionError(502, "Actionbase did not confirm the turn outcome.", delivery_uncertain=True)
+        if (include_admission and result.keys() == {"status", "turnNumber"}
+                and result["status"] in ("unseen", "recorded")
+                and type(result["turnNumber"]) is int and result["turnNumber"] == through_turn + 1):
+            return result
         return self._terminal(result, through_turn)
 
     def _terminal(self, result, through_turn):

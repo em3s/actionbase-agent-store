@@ -223,15 +223,45 @@ class PostgresAdmission:
             """, (self.member, request_id))
             return self._terminal({**row, "status": "stopped"})
 
-    def receipt(self, request_id, through_turn):
+    def receipt(self, request_id, through_turn, *, include_admission=False):
         self._coordinates(request_id, through_turn)
         with self._transaction(write=False) as (connection, _):
+            if include_admission:
+                # Share the member row lock with other readers and serialize
+                # against admission writers without creating a missing member.
+                member = connection.execute(
+                    "SELECT head FROM agent_demo.members WHERE member_id = %s FOR SHARE", (self.member,),
+                ).fetchone()
             row = self._find(connection, request_id)
             if row is not None and row["through_turn"] != through_turn:
                 raise AdmissionError(409, "Turn request identity does not match.")
-            if row is None or row["status"] not in TERMINAL:
-                raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
-            return self._terminal(row)
+            if row is not None and row["status"] in TERMINAL:
+                receipt = self._terminal(row)
+                if include_admission and row["status"] == "completed" and (
+                    not isinstance(receipt, dict)
+                    or receipt.keys() - {"workspaceRevision"} != {"status", "eventId", "turnNumber", "cached"}
+                    or receipt["status"] != "completed" or receipt["eventId"] != row["event_id"]
+                    or type(receipt["cached"]) is not bool
+                    or ("workspaceRevision" in receipt and (type(receipt["workspaceRevision"]) is not int
+                                                          or receipt["workspaceRevision"] < 0))
+                ):
+                    raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
+                return receipt
+            if include_admission:
+                if row is not None and (row["status"] in ACTIVE or row["status"] == "released"):
+                    return {"status": "recorded", "turnNumber": through_turn + 1}
+                if row is None:
+                    head = member[0] if member is not None else 0
+                    if head != through_turn:
+                        raise AdmissionError(409, "Conversation head changed.")
+                    if self._active(connection) is None:
+                        # A missing member cannot be locked. Detect any initial
+                        # admission committed between the lookup statements.
+                        if member is not None or connection.execute(
+                            "SELECT 1 FROM agent_demo.members WHERE member_id = %s", (self.member,),
+                        ).fetchone() is None:
+                            return {"status": "unseen", "turnNumber": through_turn + 1}
+            raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
 
     @staticmethod
     def _require_owner(row, owner, statuses):
