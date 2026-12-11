@@ -114,12 +114,14 @@ class PostgresRepository:
     admission = None
 
     def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False, mixed_native=False,
-                 recover_nanobot_read=False, recover_nanobot_write=False, inflight_secrets=()):
+                 recover_nanobot_read=False, recover_nanobot_write=False, recover_nanobot_chain=False,
+                 inflight_secrets=()):
         if mixed_native and (not admission or checkpoints_runtime is not None):
             raise RepositoryError(400, "Mixed native checkpoints require admission and their own restore mode.")
-        if recover_nanobot_read and recover_nanobot_write:
+        recovery_modes = (recover_nanobot_read, recover_nanobot_write, recover_nanobot_chain)
+        if sum(map(bool, recovery_modes)) > 1:
             raise RepositoryError(400, "Choose one Nanobot recovery mode.")
-        recover_tool = recover_nanobot_read or recover_nanobot_write
+        recover_tool = any(recovery_modes)
         if recover_tool and (not admission or mixed_native or checkpoints_runtime != "nanobot"):
             raise RepositoryError(400, "Native tool recovery requires Nanobot checkpoint admission.")
         self.member_id = checked_int(member_id, 1, MAX_BIGINT, "member ID")
@@ -156,7 +158,8 @@ class PostgresRepository:
                 raise RepositoryError(400, "Configure a valid PostgreSQL DSN.") from None
             passwords = tuple(value for value in (password, os.getenv("PGPASSWORD")) if value)
             self.inflight_checkpoint = PostgresInflightCheckpoint(
-                self.admission, recover_write=recover_nanobot_write, reject_secrets=(*inflight_secrets, *passwords),
+                self.admission, recover_write=recover_nanobot_write, recover_chain=recover_nanobot_chain,
+                reject_secrets=(*inflight_secrets, *passwords),
             )
         self.initialize()
 

@@ -206,7 +206,7 @@ internal class TurnAdmission(
         if (!authorized) throw HttpFailure(401, "Session authentication required")
         requireFields(body, identityFields + setOf("throughTurn", "format"))
         val format = body.text("format")
-        require(format == TURN_TOOL_CHECKPOINT_FORMAT || format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT)
+        require(format in turnToolCheckpointFormats)
         val request = ClaimRequest(identity(body), throughTurn(body), ifUnseen = false)
         val stored = scope.storedRequest(request, validatePresence = true) ?: pendingOutcome()
         val recorded = stored.attempt
@@ -384,14 +384,17 @@ internal class TurnAdmission(
 
     private fun toolCheckpoint(scope: Member, body: JsonNode, authorized: Boolean, save: Boolean): Map<String, Any> {
         if (!authorized) throw HttpFailure(401, "Session authentication required")
-        val write = save && body.has("format")
+        val explicit = save && body.has("format")
+        val format = if (explicit) body.text("format") else TURN_TOOL_CHECKPOINT_FORMAT
+        if (explicit) require(format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT || format == TURN_TOOL_CHAIN_CHECKPOINT_FORMAT)
+        val write = format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT || (explicit && body.has("workspaceRevision"))
         requireFields(body, when {
             write -> ownerFields + setOf("state", "format", "workspaceRevision")
+            explicit -> ownerFields + setOf("state", "format")
             save -> ownerFields + "state"
             else -> ownerFields
         })
         val expected = if (write) {
-            require(body.text("format") == TURN_TOOL_WRITE_CHECKPOINT_FORMAT)
             val revision = body.path("workspaceRevision")
             require(revision.isIntegralNumber && revision.canConvertToLong() && revision.longValue() >= 0)
             revision.longValue()
@@ -402,7 +405,7 @@ internal class TurnAdmission(
         }
         val lease = scope.lease(active)
         requireLiveLease(lease)
-        return if (save) scope.saveToolCheckpoint(active, checkNotNull(lease), body.path("state"), expected)
+        return if (save) scope.saveToolCheckpoint(active, checkNotNull(lease), body.path("state"), format, expected)
         else scope.readToolCheckpoint(active, checkNotNull(lease))
     }
 
@@ -694,32 +697,58 @@ internal class TurnAdmission(
             return AdmissionEffect(StorageGuard(currentKey, active.bytes), row)
         }
 
-        fun saveToolCheckpoint(active: Stored, lease: Lease, value: JsonNode, expectedRevision: Long?): Map<String, Any> {
+        fun saveToolCheckpoint(
+            active: Stored, lease: Lease, value: JsonNode, format: String, expectedRevision: Long?,
+        ): Map<String, Any> {
             val attempt = active.attempt
-            val format = if (expectedRevision == null) TURN_TOOL_CHECKPOINT_FORMAT else TURN_TOOL_WRITE_CHECKPOINT_FORMAT
             val validated = toolCheckpointState(value, attempt.eventId, format)
             val state = validated.state
+            require((validated.write != null) == (expectedRevision != null))
+            val chain = format == TURN_TOOL_CHAIN_CHECKPOINT_FORMAT
+            val priorBytes = if (attempt.toolCheckpointDigest == null) null else storage.get(toolKey)
             if (attempt.toolCheckpointDigest != null) {
-                val prior = readToolCheckpoint(active, lease)
-                if (prior["format"] != format || prior["state"] != state ||
-                    attempt.workspaceRevision?.minus(1) != expectedRevision) changedIdentity()
-                return savedToolReceipt(attempt.workspaceRevision)
+                val prior = decodeToolCheckpoint(attempt, priorBytes)
+                if (prior["format"] != format) changedIdentity()
+                if (prior["state"] == state && attempt.workspaceRevision?.minus(1) == expectedRevision) {
+                    verifyToolLease(active, lease)
+                    return savedToolReceipt(attempt.workspaceRevision)
+                }
+                if (!chain || attempt.workspaceRevision != null || validated.write == null ||
+                    !continuesToolCheckpoint(prior.getValue("state") as JsonNode, state)) changedIdentity()
+            } else if (chain && validated.write != null) {
+                changedIdentity()
             }
             val write = validated.write
             val plan = write?.let { workspaces.planSingleWrite(id, checkNotNull(expectedRevision), it.filename, it.content) }
             val revision = plan?.revision
             val encoded = json.writeValueAsString(state)
-            val digest = toolCheckpointHash(encoded, revision)
+            val digest = toolCheckpointHash(encoded, revision, format)
             val properties = json.createObjectNode().put("event_id", attempt.eventId)
                 .put("request_id", attempt.identity.requestId).put("input_hash", attempt.identity.inputHash)
                 .put("through_turn", attempt.throughTurn).put("format", format).put("state", encoded)
             val row = mutableEdgeState(attempt.turnNumber, source, toolTarget, properties)
-            val next = encode(CURRENT, active.version + 1, attempt.copy(
+            val nextAttempt = attempt.copy(
                 toolCheckpointDigest = digest, hasEffects = plan != null, workspaceRevision = revision,
-            ))
+            )
+            val version = active.version + 1
+            val next = encode(CURRENT, version, nextAttempt)
+            val request = if (chain) {
+                val recorded = storedRequest(ClaimRequest(attempt.identity, attempt.throughTurn, ifUnseen = false),
+                    validatePresence = true) ?: pendingOutcome()
+                val previous = recorded.attempt
+                if (previous.eventId != attempt.eventId || previous.status !in renewablePhases ||
+                    previous.toolCheckpointDigest != attempt.toolCheckpointDigest ||
+                    previous.workspaceRevision != attempt.workspaceRevision || previous.hasEffects != attempt.hasEffects) {
+                    pendingOutcome()
+                }
+                recorded
+            } else null
             val guards = listOf(StorageGuard(currentKey, active.bytes), StorageGuard(leaseKey, lease.bytes),
-                StorageGuard(toolKey, null)) + listOfNotNull(plan?.guard)
-            val rows = listOf(next, StorageRow(toolKey, json.writeValueAsBytes(row))) + listOfNotNull(plan?.row)
+                StorageGuard(toolKey, priorBytes)) + listOfNotNull(plan?.guard, request?.let { requestGuard(attempt.identity, it) })
+            val requestRow = request?.let {
+                encode(requestTarget(attempt.identity.requestId), version, nextAttempt.copy(ownerToken = null))
+            }
+            val rows = listOf(next, StorageRow(toolKey, json.writeValueAsBytes(row))) + listOfNotNull(plan?.row, requestRow)
             requireLiveLease(lease)
             if (!storage.compareAndWrite(guards, rows)) {
                 if (plan != null && !storage.get(plan.guard.key).contentEquals(plan.guard.expected)) {
@@ -735,25 +764,30 @@ internal class TurnAdmission(
             revision?.let { put("workspaceRevision", it) }
         }
 
-        private fun toolCheckpointHash(encoded: String, revision: Long?): String {
+        private fun toolCheckpointHash(encoded: String, revision: Long?, format: String): String {
             val value = if (revision == null) encoded else "$revision:$encoded"
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)))
+            val material = if (format == TURN_TOOL_CHAIN_CHECKPOINT_FORMAT) "$format:${revision ?: 0}:$encoded" else value
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8)))
         }
 
         fun readToolCheckpoint(active: Stored, lease: Lease): Map<String, Any> {
             val result = decodeToolCheckpoint(active.attempt, storage.get(toolKey))
+            verifyToolLease(active, lease)
+            return result
+        }
+
+        private fun verifyToolLease(active: Stored, lease: Lease) {
             requireLiveLease(lease)
             if (!storage.get(currentKey).contentEquals(active.bytes) || !storage.get(leaseKey).contentEquals(lease.bytes)) {
                 throw HttpFailure(409, "Turn admission changed concurrently")
             }
-            return result
         }
 
         fun resumeToolGuard(attempt: Attempt, format: String): StorageGuard {
             val bytes = storage.get(toolKey) ?: pendingOutcome()
             val state = decodeToolCheckpoint(attempt, bytes)
             if (state["format"] != format) changedIdentity()
-            if (format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT) {
+            if (attempt.hasRecoverableWrite) {
                 val revision = attempt.workspaceRevision ?: pendingOutcome()
                 if (revision <= 0 || workspaces.read(id.toString()).revision < revision) pendingOutcome()
             } else if (attempt.hasEffects || attempt.workspaceRevision != null) pendingOutcome()
@@ -771,17 +805,21 @@ internal class TurnAdmission(
                     val props = row.path("properties")
                     val state = props.text("state")
                     val revision = attempt.workspaceRevision
-                    val format = if (attempt.hasRecoverableWrite) TURN_TOOL_WRITE_CHECKPOINT_FORMAT else TURN_TOOL_CHECKPOINT_FORMAT
+                    val format = props.text("format")
+                    val legacy = if (attempt.hasRecoverableWrite) TURN_TOOL_WRITE_CHECKPOINT_FORMAT else TURN_TOOL_CHECKPOINT_FORMAT
+                    check(format == legacy || format == TURN_TOOL_CHAIN_CHECKPOINT_FORMAT)
                     val through = props.path("through_turn")
                     check(row.path("source").longValue() == id && row.path("target") == toolTarget &&
                         row.path("version").longValue() == attempt.turnNumber &&
                         props.text("event_id") == attempt.eventId && props.text("request_id") == attempt.identity.requestId &&
                         props.text("input_hash") == attempt.identity.inputHash && through.isIntegralNumber &&
                         through.canConvertToLong() && through.longValue() == attempt.throughTurn &&
-                        props.text("format") == format && toolCheckpointHash(state, revision) == digest)
+                        toolCheckpointHash(state, revision, format) == digest)
+                    val validated = toolCheckpointState(conversationEventReader.readTree(state), attempt.eventId, format)
+                    check((validated.write != null) == attempt.hasRecoverableWrite)
                     buildMap {
                         put("format", format)
-                        put("state", toolCheckpointState(conversationEventReader.readTree(state), attempt.eventId, format).state)
+                        put("state", validated.state)
                         revision?.let { put("workspaceRevision", it) }
                     }
                 }

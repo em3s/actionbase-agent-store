@@ -41,6 +41,10 @@ def request_fingerprint(message, runtime, provider):
     return sha256(encoded).hexdigest()
 
 
+def recovery_fingerprint_mode(provider, recovery_mode):
+    return f"live:recover-{recovery_mode}" if recovery_mode in ("write", "chain") else provider
+
+
 def _failure(status, path, message):
     if status == 409:
         if path in {"claim", "recover"} and message == "Turn attempt is already running":

@@ -13,8 +13,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from repository import RepositoryError
-from nanobot_inflight import FORMAT as READ_FORMAT, WRITE_FORMAT
-from turn_admission import AdmissionError, EVENT_ID, _failure
+from nanobot_inflight import CHAIN_FORMAT, FORMAT as READ_FORMAT, WRITE_FORMAT, ReadBoundaryError, decode_checkpoint_state
+from postgres_inflight import checkpoint_digest
+from turn_admission import AdmissionError, EVENT_ID, _failure, recovery_fingerprint_mode, request_fingerprint
 
 
 LEASE_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS"
@@ -216,7 +217,7 @@ class PostgresAdmission:
 
     def resume_checkpoint(self, identity, through_turn, format_name):
         request_id, input_hash = self._identity(identity, through_turn)
-        if format_name not in (READ_FORMAT, WRITE_FORMAT):
+        if format_name not in (READ_FORMAT, WRITE_FORMAT, CHAIN_FORMAT):
             raise AdmissionError(400, "Invalid native checkpoint format.")
         uncertain = AdmissionError(503, "The native checkpoint is unconfirmed.", delivery_uncertain=True)
         with self._transaction(existing_member=True) as (connection, head):
@@ -241,10 +242,24 @@ class PostgresAdmission:
             digest = row["tool_checkpoint_digest"]
             if (stored is None or not isinstance(digest, bytes)
                     or stored[:4] != (request_id, input_hash, through_turn, row["event_id"])
-                    or stored[4] not in (READ_FORMAT, WRITE_FORMAT)
-                    or not compare_digest(sha256(stored[5]).digest(), digest)):
+                    or stored[4] not in (READ_FORMAT, WRITE_FORMAT, CHAIN_FORMAT)
+                    or not compare_digest(checkpoint_digest(stored[5], stored[4], revision), digest)):
                 raise uncertain
             writes = stored[4] == WRITE_FORMAT
+            if stored[4] == CHAIN_FORMAT:
+                try:
+                    state = json.loads(stored[5])
+                    original_text = state["pendingUser"]["content"]
+                    model = state["runtimeCheckpoint"]["model"]
+                    if request_fingerprint(original_text, "nanobot", recovery_fingerprint_mode("live", "chain")) != input_hash:
+                        raise uncertain
+                    state = decode_checkpoint_state(stored[5], event_id=row["event_id"], original_text=original_text,
+                                                    model=model, format_name=CHAIN_FORMAT)
+                    writes = state["runtimeCheckpoint"]["iteration"] == 1
+                except (ReadBoundaryError, KeyError, TypeError, ValueError, RecursionError):
+                    raise uncertain from None
+                if writes and released:
+                    raise uncertain
             if row["has_effects"] != writes or (revision is not None) != writes or (writes and revision < 1):
                 raise uncertain
             if writes:

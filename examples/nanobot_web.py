@@ -42,8 +42,8 @@ from hermes_checkpoint import HermesCheckpointTransport
 from mixed_checkpoint import FORMATS as MIXED_NATIVE_FORMATS, MixedCheckpointTransport
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
 from nanobot_inflight import (
-    FORMAT as READ_FORMAT, SAFE_PATHS, WRITE_FORMAT, NanobotInflightTransport, ReadBoundaryError,
-    capture_read, capture_write, continue_saved_read, hydrate_read, managed_write_fields, resume_projection,
+    CHAIN_FORMAT, RECOVERY_FORMATS, SAFE_PATHS, NanobotInflightTransport, ReadBoundaryError,
+    capture_chain, capture_read, capture_write, continue_saved_read, hydrate_read, managed_write_fields, resume_projection,
     run_admitted_read_input,
 )
 from nanobot_turn import DemoModel
@@ -55,7 +55,8 @@ from repository import ActionbaseRepository, MemberRepository, RepositoryError, 
 from runtime_adapter import RuntimeTurn, StorageProfile, WorkspaceAccess, bind_completed_adapter, require_storage
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
-from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat, request_fingerprint
+from turn_admission import (AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat,
+                            recovery_fingerprint_mode, request_fingerprint)
 from turn_admission import TOKEN_ENV as ADMISSION_TOKEN_ENV
 from workspace_file_tools import StagedWorkspaceWrite, WorkspaceFileTools, WorkspaceWriteError
 from zeroclaw_checkpoint import ZeroClawCheckpointTransport
@@ -129,8 +130,11 @@ RECOVERY_POLICIES = {
              "Use the result to answer. This turn cannot change workspace files."),
     "write": ("You may call write_file once, with only path and content. Choose USER.md or memory/MEMORY.md. "
               "Content replaces the entire file. Confirm a change only when the tool reports success."),
+    "chain": ("You may read one managed file and then replace one managed file in the same turn. "
+              "Use read_file before write_file. Allowed paths are USER.md and memory/MEMORY.md. "
+              "write_file replaces the entire file. Confirm a change only when the tool reports success."),
 }
-RECOVERY_TOOL_INDEX = {"read": 0, "write": 2}
+RECOVERY_TOOL_INDEX = {"read": (0,), "write": (2,), "chain": (0, 2)}
 
 
 def chat_messages(messages, current):
@@ -169,7 +173,8 @@ def model_tool_calls(calls):
 
 
 class WebDemoModel(DemoModel):
-    def __init__(self, message, provider, trace, workspace, *, recovery_mode=None, resuming=False):
+    def __init__(self, message, provider, trace, workspace, *, recovery_mode=None, resuming=False,
+                 saved_tool=None):
         super().__init__(provider_name="demo")
         self.message = message
         self.provider = provider
@@ -180,6 +185,11 @@ class WebDemoModel(DemoModel):
         self.tool_ids = set()
         self.recovery_mode = recovery_mode
         self.resuming = resuming
+        if recovery_mode == "chain" and saved_tool is not None:
+            checkpoint = saved_tool["state"]["runtimeCheckpoint"]
+            self.tool_rounds = checkpoint["iteration"] + 1
+            pairs = [*checkpoint["preceding_messages"], checkpoint["assistant_message"]]
+            self.tool_ids = {call["id"] for row in pairs for call in row.get("tool_calls", ())}
 
     async def chat(self, messages, **kwargs):
         try:
@@ -190,8 +200,12 @@ class WebDemoModel(DemoModel):
             if self.provider:
                 policy = RECOVERY_POLICIES.get(self.recovery_mode, FILE_TOOL_POLICY)
                 conversation = [{"role": "system", "content": policy}, *conversation]
-                round_limit = 1 if self.recovery_mode else MAX_TOOL_ROUNDS
-                tools = kwargs.get("tools", []) if not self.resuming and self.tool_rounds < round_limit else []
+                if self.recovery_mode == "chain":
+                    allowed = ("read_file", "write_file")[self.tool_rounds] if self.tool_rounds < 2 else None
+                    tools = [tool for tool in kwargs.get("tools", []) if tool["function"]["name"] == allowed]
+                else:
+                    round_limit = 1 if self.recovery_mode else MAX_TOOL_ROUNDS
+                    tools = kwargs.get("tools", []) if not self.resuming and self.tool_rounds < round_limit else []
                 response = await asyncio.to_thread(self.provider.chat, conversation, tools=tools, trace=self.trace)
                 calls = model_tool_calls(response["toolCalls"])
                 if calls:
@@ -200,7 +214,7 @@ class WebDemoModel(DemoModel):
                         raise ModelError("The model requested an unavailable tool.")
                     if self.recovery_mode:
                         arguments = calls[0].arguments
-                        fields = {"path", "content"} if self.recovery_mode == "write" else {"path"}
+                        fields = {"path", "content"} if calls[0].name == "write_file" else {"path"}
                         if (len(calls) != 1 or arguments.keys() != fields
                                 or not all(isinstance(arguments[field], str) for field in fields)
                                 or arguments["path"] not in SAFE_PATHS):
@@ -282,8 +296,8 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
             if escaped_key in json.dumps(state, ensure_ascii=False):
                 raise ModelError("A native tool checkpoint cannot include the server API key.")
 
-        if recovery_mode == "read" and any(provider.api_key in runtime_workspace.files.get(name, "")
-                                           for name in ("USER.md", "MEMORY.md")):
+        if recovery_mode in ("read", "chain") and any(provider.api_key in runtime_workspace.files.get(name, "")
+                                                      for name in SAFE_PATHS):
             raise ModelError("A managed read cannot include the server API key.")
         transport, attempt = inflight
         event_id = attempt.grant["eventId"]
@@ -292,7 +306,7 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
                                             message, provider.model)
         if saved_tool is not None:
             check_checkpoint_credential(saved_tool["state"])
-            if recovery_mode == "write":
+            if "workspaceRevision" in saved_tool:
                 path = managed_write_fields(saved_tool["state"])["path"]
                 workspace_receipt = {"revision": saved_tool["workspaceRevision"], "files": [path]}
         if trace:
@@ -300,7 +314,7 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
     if require_checkpoint and saved_tool is None:
         raise ReadBoundaryError("The saved native checkpoint is unavailable.", status=503, preserve_attempt=True)
     model = WebDemoModel(message, provider, trace, runtime_workspace, recovery_mode=recovery_mode,
-                         resuming=saved_tool is not None)
+                         resuming=saved_tool is not None, saved_tool=saved_tool)
     tools = ToolRegistry()
     completed_turn = None
     with memory_sessions(workspace) as sessions:
@@ -310,7 +324,7 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
             except ValueError:
                 raise RequestError(HTTPStatus.CONFLICT, "The native nanobot checkpoint chain is invalid.") from None
         if saved_tool is not None:
-            format_name = WRITE_FORMAT if recovery_mode == "write" else READ_FORMAT
+            format_name = RECOVERY_FORMATS[recovery_mode]
             hydrate_read(sessions, session_key, saved_tool, event_id=event_id, original_text=message,
                          model=provider.model, format_name=format_name)
         loop = AgentLoop.from_config(
@@ -327,7 +341,12 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
         # Replace native filesystem tools with the same schemas on Actionbase.
         for name in list(tools.tool_names):
             tools.unregister(name)
-        if recovery_mode == "write":
+        if recovery_mode == "chain":
+            if saved_tool is None:
+                tools.register(file_tools.tools[0])
+            if saved_tool is None or "workspaceRevision" not in saved_tool:
+                tools.register(StagedWorkspaceWrite(snapshot, root=workspace))
+        elif recovery_mode == "write":
             if saved_tool is None:
                 tools.register(StagedWorkspaceWrite(snapshot, root=workspace))
         elif recovery_mode == "read":
@@ -346,6 +365,31 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
                 await sessions.state.import_messages(SESSION_KEY, native_gap)
             if inflight is None:
                 result = await bot.run(message, session_key=session_key, ephemeral=native_chain is None)
+            elif recovery_mode == "chain" and (saved_tool is None or "workspaceRevision" not in saved_tool):
+                async def save_chain(format_name, state, *, workspace_revision=None):
+                    nonlocal workspace_receipt
+                    check_checkpoint_credential(state)
+                    revision = await transport.save(attempt.identity, attempt.owner, event_id, message, provider.model,
+                                                    format_name, state, workspace_revision=workspace_revision)
+                    stage = "read"
+                    if workspace_revision is not None:
+                        stage = "write"
+                        workspace_receipt = {"revision": revision, "files": [managed_write_fields(state)["path"]]}
+                    if trace:
+                        trace("Runtime", f"Save native chain {stage} checkpoint", {
+                            "status": "saved", **({"revision": revision} if revision is not None else {}),
+                        })
+                    return revision
+
+                saved_read = saved_tool["state"] if saved_tool is not None else None
+                with capture_chain(sessions, session_key, tools, event_id=event_id, original_text=message,
+                                   model=provider.model, save=save_chain, saved_read=saved_read,
+                                   reject_secrets=(provider.api_key,)):
+                    if saved_read is None:
+                        result = await run_admitted_read_input(loop, RECOVERY_CHAT_ID, event_id, message)
+                    else:
+                        result = await continue_saved_read(loop, sessions, tools, RECOVERY_CHAT_ID,
+                                                           remaining_tools=("write_file",))
             elif saved_tool is not None:
                 result = await continue_saved_read(loop, sessions, tools, RECOVERY_CHAT_ID)
             elif recovery_mode == "write":
@@ -387,7 +431,7 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
                     raise RequestError(HTTPStatus.BAD_GATEWAY,
                                        "The completed nanobot turn could not be checkpointed.") from None
 
-    receipt = file_tools.receipt if file_tools else workspace_receipt
+    receipt = workspace_receipt if workspace_receipt is not None else (file_tools.receipt if file_tools else None)
     if receipt and trace:
         trace("Runtime", "Commit Actionbase workspace", receipt)
     return f"nanobot:{uuid4()}", {"messages": [
@@ -705,7 +749,7 @@ class Conversation:
         }] if providers else []
         if live_enabled:
             if name == "nanobot":
-                tools = ([FILE_TOOL_INVENTORY[RECOVERY_TOOL_INDEX[self.recovery_mode]]]
+                tools = ([FILE_TOOL_INVENTORY[index] for index in RECOVERY_TOOL_INDEX[self.recovery_mode]]
                          if self.recovery_mode else tools + FILE_TOOL_INVENTORY)
             elif name == "hermes" and self.checkpoint_runtime != "hermes":
                 tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
@@ -735,7 +779,7 @@ class Conversation:
         if runtime is None:
             runtime = self.checkpoint_runtime or "nanobot"
         if resume_checkpoint and (if_unseen or self.admission is None or request_id is None
-                                  or self.inflight_checkpoint is None or self.recovery_mode not in ("read", "write")
+                                  or self.inflight_checkpoint is None or self.recovery_mode not in RECOVERY_FORMATS
                                   or runtime != "nanobot" or provider_mode != "live"):
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "The native checkpoint is unconfirmed.",
                                delivery_uncertain=True)
@@ -958,7 +1002,7 @@ class Conversation:
     def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *,
                          progress=None, approval_identity=None, if_unseen=False, resume_checkpoint=False):
         # Keep existing fingerprints for ordinary and read recovery requests.
-        mode = "live:recover-write" if self.recovery_mode == "write" else provider_mode
+        mode = recovery_fingerprint_mode(provider_mode, self.recovery_mode)
         if approval_identity is not None:
             mode = "live:approval-result-v1"
         identity = {"requestId": request_id, "inputHash": request_fingerprint(
@@ -978,7 +1022,7 @@ class Conversation:
                 with self.trace.step(self.storage_component, action, mode="admitted",
                                      turnNumber=through_turn + 1) as observed:
                     if resume_checkpoint:
-                        format_name = WRITE_FORMAT if self.recovery_mode == "write" else READ_FORMAT
+                        format_name = RECOVERY_FORMATS[self.recovery_mode]
                         grant = self.admission.resume_checkpoint(identity, through_turn, format_name)
                     elif if_unseen:
                         grant = self.admission.claim(identity, through_turn, if_unseen=True)
@@ -1038,8 +1082,8 @@ class Conversation:
                     if not heartbeat.fenced.is_set():
                         attempt.result = self.execute_turn(
                             message, turn_number, runtime, provider_mode, provider, request_id, prepared,
-                            writes.workspace if self.recovery_mode != "write" else None,
-                            write_memory=writes.memory if self.recovery_mode != "write" else None,
+                            writes.workspace if self.recovery_mode not in ("write", "chain") else None,
+                            write_memory=writes.memory if self.recovery_mode not in ("write", "chain") else None,
                             admitted_attempt=attempt, progress=authorized_progress if progress is not None else None,
                             approval_result=approval_identity is not None, require_checkpoint=resume_checkpoint,
                         )
@@ -1495,7 +1539,7 @@ def main():
                         help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
     parser.add_argument("--service-agent", action="append", default=[], metavar="OWNER/AGENT=MEMBER_ID:RUNTIME",
                         help="Bind one explicitly provisioned member and runtime to an owner and agent service route.")
-    parser.add_argument("--service-recover-nanobot", action="append", default=[], metavar="OWNER/AGENT=read|write",
+    parser.add_argument("--service-recover-nanobot", action="append", default=[], metavar="OWNER/AGENT=read|write|chain",
                         help="Allow one recoverable managed nanobot tool on a fixed live service scope.")
     parser.add_argument("--service-keyed-memory", action="store_true",
                         help="Allow one exact keyed memory read in fixed ZeroClaw owner and agent service turns.")
@@ -1546,8 +1590,8 @@ def main():
     for setting in args.service_recover_nanobot:
         scope, _, mode = setting.partition("=")
         if (not args.service_agent or bindings.get(scope) != "nanobot" or scope in service_recovery
-                or mode not in ("read", "write") or args.service_provider != "live"):
-            parser.error("use --service-recover-nanobot OWNER/AGENT=read|write once per fixed live nanobot service agent")
+                or mode not in RECOVERY_FORMATS or args.service_provider != "live"):
+            parser.error("use --service-recover-nanobot OWNER/AGENT=read|write|chain once per fixed live nanobot service agent")
         service_recovery[scope] = mode
     if service_recovery:
         if provider is None or len(provider.model) > 128:
@@ -1630,7 +1674,8 @@ def main():
             checkpoints_runtime = native_runtime if native_requested or recovery_mode else None
             return PostgresRepository(dsn, member, checkpoints_runtime=checkpoints_runtime, admission=True,
                                       mixed_native=args.mixed_native, recover_nanobot_read=recovery_mode == "read",
-                                      recover_nanobot_write=recovery_mode == "write")
+                                      recover_nanobot_write=recovery_mode == "write",
+                                      recover_nanobot_chain=recovery_mode == "chain")
     else:
         def scoped_repository(member, native_runtime, recovery_mode):
             admission = TurnAdmission.from_environment(args.base_url, member)
@@ -1677,7 +1722,7 @@ def main():
             if args.backend == "postgres":
                 inflight = repository.inflight_checkpoint
             else:
-                format_name = WRITE_FORMAT if recovery_mode == "write" else READ_FORMAT
+                format_name = RECOVERY_FORMATS[recovery_mode]
                 inflight = NanobotInflightTransport(args.base_url, member, os.environ[TOKEN_ENV],
                                                     os.environ[ADMISSION_TOKEN_ENV], format_name=format_name)
         return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight,

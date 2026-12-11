@@ -20,7 +20,7 @@ from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace
 import service_approval
 import service_memory
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
-from turn_admission import AdmissionError, request_fingerprint
+from turn_admission import AdmissionError, recovery_fingerprint_mode, request_fingerprint
 from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
 
 
@@ -182,7 +182,7 @@ def _stop(conversation, provider, request, *, approval_identity=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     fingerprint_input = message if approval_identity is None else approval_identity
-    fingerprint_mode = "live:recover-write" if conversation.recovery_mode == "write" else provider
+    fingerprint_mode = recovery_fingerprint_mode(provider, conversation.recovery_mode)
     if approval_identity is not None:
         fingerprint_mode = f"{provider}:{service_approval.DOMAIN}"
     identity = {"requestId": request_id,
@@ -204,7 +204,7 @@ def _reconcile(conversation, provider, request):
     settle = getattr(conversation.admission, "settle", None)
     if settle is None:
         return _unknown(request_id, turn)
-    mode = "live:recover-write" if conversation.recovery_mode == "write" else provider
+    mode = recovery_fingerprint_mode(provider, conversation.recovery_mode)
     identity = {"requestId": request_id,
                 "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, mode)}
     try:

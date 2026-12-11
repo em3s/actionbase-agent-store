@@ -65,9 +65,16 @@ checkpoint-specific recovery semantics.
 For a configured in-flight recovery profile, an authority may regrant the
 exact expired request only after verifying its private tool checkpoint. The
 host validates the saved frame again under the new owner before continuing
-with tools disabled. A missing or invalid checkpoint leaves the outcome
-unconfirmed without replaying the original tool. The authority remains the
-source of recovery state across host restarts.
+with only the tools allowed at that boundary. A missing or invalid
+checkpoint leaves the outcome unconfirmed without replaying the original
+tool. The authority remains the source of recovery state across host
+restarts.
+
+Nanobot's optional read-then-write profile records two boundaries under the
+same request. A saved read preserves its exact result and permits only the
+uncommitted full-file write. The write, its effect receipt, and the second
+checkpoint commit together. From that boundary, continuation receives both
+saved results and runs with tools disabled.
 
 ## Adapter requirements
 

@@ -18,6 +18,7 @@ from nanobot.bus.events import INBOUND_META_TURN_ID, InboundMessage
 from nanobot.sdk.types import result_from_response
 from nanobot.session import turn_continuation
 from nanobot.session.manager import Session
+from nanobot.session.message_metadata import persisted_message
 from nanobot.session.recovery import PENDING_USER_TURN_KEY, RUNTIME_CHECKPOINT_KEY, runtime_checkpoint_is_well_formed
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.webui.recovery import RecoveryCoordinator
@@ -29,6 +30,8 @@ from workspace_file_tools import (
 
 FORMAT = "nanobot-0.5.0-read-checkpoint-v1"
 WRITE_FORMAT = "nanobot-0.5.0-write-checkpoint-v1"
+CHAIN_FORMAT = "nanobot-0.5.0-read-write-checkpoint-v1"
+RECOVERY_FORMATS = {"read": FORMAT, "write": WRITE_FORMAT, "chain": CHAIN_FORMAT}
 TOOL_NAMES = {FORMAT: "read_file", WRITE_FORMAT: "write_file"}
 MAX_STATE_BYTES = 64 * 1024
 MAX_HTTP_BYTES = 128 * 1024
@@ -111,7 +114,7 @@ def managed_write_fields(state):
         raise _refuse() from None
 
 
-def _reject_known_secrets(state, reject_secrets, arguments):
+def _reject_known_secrets(state, reject_secrets, assistant, result, arguments):
     if (not isinstance(reject_secrets, (tuple, list))
             or not all(isinstance(secret, str) and secret for secret in reject_secrets)):
         raise ReadBoundaryError("Invalid native checkpoint credential policy.")
@@ -119,9 +122,7 @@ def _reject_known_secrets(state, reject_secrets, arguments):
         return
     pending = state["pendingUser"]
     checkpoint = state["runtimeCheckpoint"]
-    assistant = checkpoint["assistant_message"]
     call = assistant["tool_calls"][0]
-    result = checkpoint["completed_tool_results"][0]
     fields = (state["generation"], pending["content"], pending["timestamp"], pending["input_id"], checkpoint["model"],
               assistant["content"] or "", call["id"], call["function"]["arguments"], result["content"],
               arguments.get("content", ""))
@@ -131,9 +132,38 @@ def _reject_known_secrets(state, reject_secrets, arguments):
             raise ReadBoundaryError("The saved native checkpoint includes a host credential.")
 
 
+def _validate_tool_pair(state, assistant, result, format_name, reject_secrets):
+    input_id = state["pendingUser"]["input_id"]
+    if (assistant.keys() != {"role", "content", "tool_calls", "_meta"}
+            or assistant["role"] != "assistant"
+            or assistant["content"] is not None and not isinstance(assistant["content"], str)
+            or assistant["_meta"] != {"response_input_ids": [input_id]}
+            or len(assistant["tool_calls"]) != 1):
+        raise _refuse()
+    call_id, arguments = _tool_call(assistant["tool_calls"][0], format_name)
+    if (result.keys() != {"role", "name", "tool_call_id", "content"}
+            or result["role"] != "tool" or result["name"] != TOOL_NAMES[format_name]
+            or result["tool_call_id"] != call_id or not isinstance(result["content"], str)
+            or format_name == WRITE_FORMAT and result["content"] != managed_write_result(arguments)):
+        raise _refuse()
+    _reject_known_secrets(state, reject_secrets, assistant, result, arguments)
+    return call_id
+
+
+def validate_chain_advance(previous, following):
+    """Require the committed read pair and original user to survive the next save unchanged."""
+    before = previous["runtimeCheckpoint"]
+    after = following["runtimeCheckpoint"]
+    if (before["iteration"] != 0 or after["iteration"] != 1
+            or previous["generation"] != following["generation"]
+            or previous["pendingUser"] != following["pendingUser"] or before["model"] != after["model"]
+            or after["preceding_messages"] != [before["assistant_message"], *before["completed_tool_results"]]):
+        raise _refuse()
+
+
 def validate_state(state, *, event_id, original_text, model, reject_secrets=(), format_name=FORMAT):
     """Return a detached, JSON-bounded state for the selected managed operation."""
-    if (not isinstance(format_name, str) or format_name not in TOOL_NAMES
+    if (not isinstance(format_name, str) or format_name not in RECOVERY_FORMATS.values()
             or not isinstance(event_id, str) or not re.fullmatch(REQUEST, event_id)
             or not isinstance(original_text, str) or not original_text or not isinstance(model, str)
             or not 1 <= len(model) <= 128
@@ -158,29 +188,24 @@ def validate_state(state, *, event_id, original_text, model, reject_secrets=(), 
                 "phase", "iteration", "model", "assistant_message", "completed_tool_results", "pending_tool_calls",
                 "preceding_messages", "consumed_followup_ids", "provider_state_checkpoint_version",
             } or checkpoint["phase"] != "tools_completed" or checkpoint["model"] != model
-                or type(checkpoint["iteration"]) is not int or checkpoint["iteration"] != 0
-                or checkpoint["pending_tool_calls"] != [] or checkpoint["preceding_messages"] != []
+                or type(checkpoint["iteration"]) is not int
+                or checkpoint["iteration"] not in ((0, 1) if format_name == CHAIN_FORMAT else (0,))
+                or checkpoint["pending_tool_calls"] != []
                 or checkpoint["consumed_followup_ids"] != [] or checkpoint["provider_state_checkpoint_version"] != "v1"
                 or not runtime_checkpoint_is_well_formed(checkpoint)):
             raise _refuse()
-        assistant = checkpoint["assistant_message"]
-        if (assistant.keys() != {"role", "content", "tool_calls", "_meta"}
-                or assistant["role"] != "assistant"
-                or assistant["content"] is not None and not isinstance(assistant["content"], str)
-                or assistant["_meta"] != {"response_input_ids": [pending["input_id"]]}
-                or len(assistant["tool_calls"]) != 1 or len(checkpoint["completed_tool_results"]) != 1):
+        chain_write = format_name == CHAIN_FORMAT and checkpoint["iteration"] == 1
+        prior = checkpoint["preceding_messages"]
+        if (not isinstance(prior, list) or len(prior) != (2 if chain_write else 0)
+                or len(checkpoint["completed_tool_results"]) != 1):
             raise _refuse()
-        call = assistant["tool_calls"][0]
-        result = checkpoint["completed_tool_results"][0]
-        call_id, arguments = _tool_call(call, format_name)
-        if (result.keys() != {"role", "name", "tool_call_id", "content"}
-                or result["role"] != "tool" or result["name"] != TOOL_NAMES[format_name]
-                or result["tool_call_id"] != call_id or not isinstance(result["content"], str)
-                or format_name == WRITE_FORMAT and result["content"] != managed_write_result(arguments)):
+        operation = (WRITE_FORMAT if chain_write else FORMAT) if format_name == CHAIN_FORMAT else format_name
+        call_id = _validate_tool_pair(state, checkpoint["assistant_message"], checkpoint["completed_tool_results"][0],
+                                      operation, reject_secrets)
+        if chain_write and _validate_tool_pair(state, *prior, FORMAT, reject_secrets) == call_id:
             raise _refuse()
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         raise _refuse() from None
-    _reject_known_secrets(state, reject_secrets, arguments)
     return state
 
 
@@ -215,9 +240,7 @@ def validate_checkpoint_envelope(reply, *, event_id, original_text, model, rejec
     """Validate a private reply, where only the explicit absent status means no checkpoint."""
     if reply == {"status": "absent"}:
         return None
-    keys = {"format", "state", "workspaceRevision"} if format_name == WRITE_FORMAT else {"format", "state"}
-    if (not isinstance(reply, dict) or reply.keys() != keys or reply["format"] != format_name
-            or format_name == WRITE_FORMAT and not _valid_revision(reply["workspaceRevision"], allow_zero=False)):
+    if not isinstance(reply, dict) or reply.keys() - {"workspaceRevision"} != {"format", "state"} or reply["format"] != format_name:
         raise ReadBoundaryError("Actionbase returned an invalid native checkpoint.", status=503,
                                 preserve_attempt=True)
     try:
@@ -225,6 +248,10 @@ def validate_checkpoint_envelope(reply, *, event_id, original_text, model, rejec
                                reject_secrets=reject_secrets, format_name=format_name)
     except ReadBoundaryError as error:
         raise ReadBoundaryError(str(error), status=error.status, preserve_attempt=True) from None
+    written = format_name == WRITE_FORMAT or (format_name == CHAIN_FORMAT and state["runtimeCheckpoint"]["iteration"] == 1)
+    if (("workspaceRevision" in reply) != written
+            or written and not _valid_revision(reply["workspaceRevision"], allow_zero=False)):
+        raise ReadBoundaryError("Actionbase returned an invalid native checkpoint.", status=503, preserve_attempt=True)
     return {**reply, "state": state}
 
 
@@ -265,6 +292,92 @@ def capture_read(manager, key, registry, *, event_id, original_text, model, save
 def capture_write(manager, key, registry, *, event_id, original_text, model, save, reject_secrets=()):
     return _capture_tool(manager, key, registry, event_id=event_id, original_text=original_text, model=model,
                          save=save, format_name=WRITE_FORMAT, reject_secrets=reject_secrets)
+
+
+@contextmanager
+def capture_chain(manager, key, registry, *, event_id, original_text, model, save, saved_read=None,
+                  reject_secrets=()):
+    """Commit each successful native boundary before the model sees the next tool."""
+    _require_pinned()
+    read = registry.get("read_file")
+    write = registry.get("write_file")
+    if not isinstance(write, StagedWorkspaceWrite) or (saved_read is None and not isinstance(read, _ReadFile)):
+        raise _refuse()
+    if saved_read is not None:
+        prior = validate_state(saved_read, event_id=event_id, original_text=original_text, model=model,
+                               reject_secrets=reject_secrets, format_name=CHAIN_FORMAT)
+        if prior["runtimeCheckpoint"]["iteration"] != 0:
+            raise _refuse()
+    else:
+        prior = None
+    completed_write = False
+    owner = manager.state
+    native = owner.checkpoint_view
+
+    async def capture(draft, payload):
+        nonlocal prior, completed_write
+        phase = payload.get("phase")
+        boundary = draft.key == key and phase in ("awaiting_tools", "tools_completed")
+        if boundary:
+            if completed_write or payload.get("iteration") != (1 if prior is not None and saved_read is None else 0):
+                raise _refuse()
+            operation = FORMAT if prior is None else WRITE_FORMAT
+            if phase == "awaiting_tools":
+                calls = payload.get("pending_tool_calls")
+                if not isinstance(calls, list) or len(calls) != 1:
+                    raise _refuse()
+                _tool_call(calls[0], operation)
+        await native(draft, payload)
+        if not boundary or phase != "tools_completed":
+            return
+        saved = await owner.read(key)
+        if saved is None or saved.provider_state is not None or not saved.messages:
+            raise _refuse()
+        checkpoint = saved.metadata[RUNTIME_CHECKPOINT_KEY]
+        if prior is None:
+            if saved.metadata.get(PENDING_USER_TURN_KEY) is not True:
+                raise _refuse()
+            pending = saved.messages[-1]
+        else:
+            before = prior["runtimeCheckpoint"]
+            read_pair = [before["assistant_message"], *before["completed_tool_results"]]
+            pending = prior["pendingUser"]
+            if saved.generation != prior["generation"] or pending not in saved.messages:
+                raise _refuse()
+            preceding = checkpoint["preceding_messages"]
+            if saved_read is None:
+                if not isinstance(preceding, list) or len(preceding) != len(read_pair):
+                    raise _refuse()
+                for actual, expected in zip(preceding, read_pair):
+                    if not isinstance(actual, dict) or not isinstance(actual.get("timestamp"), str):
+                        raise _refuse()
+                    if {name: value for name, value in actual.items() if name != "timestamp"} != persisted_message(expected):
+                        raise _refuse()
+            elif preceding != []:
+                raise _refuse()
+            checkpoint = {**checkpoint, "iteration": 1, "preceding_messages": read_pair}
+        state = validate_state({"generation": saved.generation, "pendingUser": pending,
+                                "runtimeCheckpoint": checkpoint},
+                               event_id=event_id, original_text=original_text, model=model,
+                               format_name=CHAIN_FORMAT, reject_secrets=reject_secrets)
+        if prior is None:
+            await save(CHAIN_FORMAT, state)
+            prior = state
+            return
+        validate_chain_advance(prior, state)
+        revision = write.expected_revision(managed_write_fields(state))
+        if not _valid_revision(revision, allow_zero=True) or revision == 2**63 - 1:
+            raise _refuse()
+        committed = await save(CHAIN_FORMAT, state, workspace_revision=revision)
+        if not _valid_revision(committed, allow_zero=False) or committed != revision + 1:
+            raise _refuse()
+        completed_write = True
+
+    owner.checkpoint_view = capture
+    try:
+        yield
+    finally:
+        owner.checkpoint_view = native
 
 
 @contextmanager
@@ -368,7 +481,7 @@ def resume_projection(messages, project_chat):
     return project_chat(messages, current)
 
 
-async def continue_saved_read(loop, manager, registry, chat_id):
+async def continue_saved_read(loop, manager, registry, chat_id, *, remaining_tools=()):
     """Use scoped stock recovery and consume a single trusted continuation."""
     _require_pinned()
     key = webui_session_key(chat_id)
@@ -376,7 +489,8 @@ async def continue_saved_read(loop, manager, registry, chat_id):
     if not bus.inbound.empty():
         raise _refuse()
     for name in list(registry.tool_names):
-        registry.unregister(name)
+        if name not in remaining_tools:
+            registry.unregister(name)
     recovery = RecoveryCoordinator(manager, bus)
     session = await manager.state.read(key)
     if session is None or session.metadata.get(RUNTIME_CHECKPOINT_KEY, {}).get("phase") != "tools_completed":
@@ -413,14 +527,14 @@ class NanobotInflightTransport:
         for token in (session_token, admission_token):
             if not isinstance(token, str) or not token or any(not 33 <= ord(char) <= 126 for char in token):
                 raise ValueError("Configure valid host credentials for native checkpoints.")
-        if not isinstance(format_name, str) or format_name not in TOOL_NAMES:
+        if not isinstance(format_name, str) or format_name not in RECOVERY_FORMATS.values():
             raise ValueError("Configure a supported native checkpoint format.")
         self._url = f"{base_url.rstrip('/')}/agent-store/internal/v1/admission/{member_id}"
         self._headers = {"Authorization": f"Bearer {admission_token}",
                          "X-Actionbase-Session": f"Bearer {session_token}", "Content-Type": "application/json"}
         self._timeout = timeout
         self._format_name = format_name
-        self._reject_secrets = (session_token, admission_token) if format_name == WRITE_FORMAT else ()
+        self._reject_secrets = (session_token, admission_token) if format_name in (WRITE_FORMAT, CHAIN_FORMAT) else ()
 
     @property
     def format_name(self):
@@ -452,14 +566,17 @@ class NanobotInflightTransport:
         state = validate_state(state, event_id=event_id, original_text=original_text, model=model,
                                reject_secrets=self._reject_secrets, format_name=format_name)
         payload = {**checkpoint_owner_fields(identity, owner), "state": state}
-        if format_name == WRITE_FORMAT:
+        written = format_name == WRITE_FORMAT or (format_name == CHAIN_FORMAT and state["runtimeCheckpoint"]["iteration"] == 1)
+        if format_name == CHAIN_FORMAT:
+            payload["format"] = format_name
+        if written:
             if not _valid_revision(workspace_revision, allow_zero=True) or workspace_revision == 2**63 - 1:
                 raise _refuse()
-            payload.update(format=WRITE_FORMAT, workspaceRevision=workspace_revision)
+            payload.update(format=format_name, workspaceRevision=workspace_revision)
         elif workspace_revision is not None:
             raise _refuse()
         reply = await shield_and_drain(to_thread(self._request, "save", payload))
-        if format_name == WRITE_FORMAT:
+        if written:
             if (isinstance(reply, dict) and reply.keys() == {"status", "workspaceRevision"}
                     and reply["status"] == "saved" and _valid_revision(reply["workspaceRevision"], allow_zero=False)
                     and reply["workspaceRevision"] == workspace_revision + 1):

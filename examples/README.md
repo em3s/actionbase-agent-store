@@ -225,6 +225,18 @@ keep the original request and retry the exact recovery route. Use
 Run `uv run --no-env-file contracts/service_resume_checkpoint.py --backend both --mode both --layout both`
 against disposable authorities configured with a short admission lease.
 
+Choose `--service-recover-nanobot OWNER/AGENT=chain` for one managed read
+followed by one full-file write to the supported workspace documents.
+The authority saves the read result at the first boundary and commits the
+write with its result at the second. The same expired request can resume
+from either boundary using `/resume-checkpoint`. After a saved read,
+nanobot receives the original result and may call only the write that has
+yet to commit. After a saved write, nanobot receives both results and
+continues with tools disabled. The saved write keeps its original revision.
+
+Run `uv run --no-env-file contracts/service_resume_chain.py --backend both --layout both --scenario all`
+against disposable authorities configured with a short admission lease.
+
 ##### Read and replace an agent workspace
 
 With owner/agent bindings, use `GET` or `PUT` on
