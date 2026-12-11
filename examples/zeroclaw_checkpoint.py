@@ -73,7 +73,7 @@ class ZeroClawCheckpointTransport(SessionCheckpointTransport):
         return state
 
 
-def _completed(path, prior, message, *, format_name=FORMAT):
+def _completed(path, prior, message, *, format_name=FORMAT, approval_result=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags), "rb") as snapshot:
         if not S_ISREG(os.fstat(snapshot.fileno()).st_mode):
@@ -95,6 +95,8 @@ def _completed(path, prior, message, *, format_name=FORMAT):
     if (not current or [row["content"] for row in current if row["role"] == "user"] != [message]
             or current[0] != {"role": "user", "content": message} or current[-1]["role"] != "assistant"):
         raise ValueError("ZeroClaw did not complete the requested turn.")
+    if approval_result and len(current) != 2:
+        raise ValueError("A calendar approval result requires a text-only native turn.")
     return current[-1]["content"], state
 
 
@@ -201,7 +203,7 @@ def _run_with_progress(argv, *, cwd, env, path, progress, protected):
 
 
 def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None,
-                      progress=None, recall_memory=None, read_calendar=None, propose_calendar=None):
+                      progress=None, recall_memory=None, read_calendar=None, propose_calendar=None, approval_result=False):
     """Run a completed turn, optionally observing provisional native progress."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("ZeroClaw requires a nonempty user message.")
@@ -213,9 +215,12 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         raise ValueError("ZeroClaw calendar requires a scoped read callback.")
     if propose_calendar is not None and not callable(propose_calendar):
         raise ValueError("ZeroClaw calendar approval requires a scoped proposal callback.")
+    if approval_result and (provider is None or prior is None or prior.get("format") != CALENDAR_APPROVAL_FORMAT
+                            or any(callback is not None for callback in (recall_memory, read_calendar, propose_calendar))):
+        raise ValueError("Approval results require prior native approval history and tool-free live execution.")
     if prior is not None:
         validate_snapshot(prior)
-        if prior["format"] == CALENDAR_APPROVAL_FORMAT and propose_calendar is None:
+        if prior["format"] == CALENDAR_APPROVAL_FORMAT and propose_calendar is None and not approval_result:
             raise ValueError("A calendar approval checkpoint requires its scoped proposal profile.")
         if prior["format"] == CALENDAR_FORMAT and read_calendar is None and propose_calendar is None:
             raise ValueError("A calendar checkpoint requires its scoped read profile.")
@@ -253,7 +258,7 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         ]
         if calendar_tools:
             groups["app"] = [(tool.mcp_tools[0], tool) for tool in calendar_tools]
-        if propose_calendar is not None:
+        if propose_calendar is not None or approval_result:
             format_name = CALENDAR_APPROVAL_FORMAT
         elif read_calendar is not None:
             format_name = CALENDAR_FORMAT
@@ -266,12 +271,21 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         try:
             with ExitStack() as stack:
                 model_url = stack.enter_context(openai_stub(
-                    message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
+                    message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=not approval_result,
                     native_zeroclaw=True, native_snapshot=prior, **live_options,
-                    tool_bridge=bridge,
+                    tool_bridge=bridge, native_approval_result=approval_result,
                 ))
-                tool_url = stack.enter_context(demo_tool_server(turns, trace, native_name=TOOL_NAME))
-                tools, servers, app_config = [TOOL_NAME], ["demo"], ""
+                tools, servers, app_config = [], [], ""
+                if not approval_result:
+                    tool_url = stack.enter_context(demo_tool_server(turns, trace, native_name=TOOL_NAME))
+                    tools.append(TOOL_NAME)
+                    servers.append("demo")
+                    app_config = f'''
+[[mcp.servers]]
+name = "demo"
+transport = "http"
+url = "{tool_url}"
+'''
                 for namespace, group in groups.items():
                     by_name = {spec["name"]: tool for spec, tool in group}
 
@@ -292,6 +306,8 @@ name = "{namespace}"
 transport = "http"
 url = "{url}"
 '''
+                bundle_config = f"[mcp_bundles.demo]\nservers = {json.dumps(servers)}\n" if servers else ""
+                bundle_names = ["demo"] if servers else []
                 (config / "config.toml").write_text(f'''schema_version = 4
 
 [channels]
@@ -309,22 +325,17 @@ agentic = true
 max_tool_iterations = 3
 
 [risk_profiles.demo]
+deny_all_tools = {json.dumps(approval_result)}
 allowed_tools = {json.dumps(tools)}
 auto_approve = {json.dumps(tools)}
 
-[[mcp.servers]]
-name = "demo"
-transport = "http"
-url = "{tool_url}"
-{app_config}
-[mcp_bundles.demo]
-servers = {json.dumps(servers)}
+{app_config}{bundle_config}
 
 [agents.demo]
 model_provider = "custom.demo"
 runtime_profile = "demo"
 risk_profile = "demo"
-mcp_bundles = ["demo"]
+mcp_bundles = {json.dumps(bundle_names)}
 
 [agents.demo.memory]
 backend = "none"
@@ -341,7 +352,7 @@ backend = "none"
                         argv, cwd=scratch, env=env, path=path.with_suffix(".events.jsonl"),
                         progress=progress, protected=protected,
                     )
-                reply, state = _completed(path, prior, message, format_name=format_name)
+                reply, state = _completed(path, prior, message, format_name=format_name, approval_result=approval_result)
                 exported = _encode(state)
                 if str(root).encode() in exported or (
                         provider is not None and provider.api_key and provider.api_key.encode() in exported):

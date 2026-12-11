@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from nanobot_checkpoint import MAX_CHAIN_SECONDS, _event_id, checkpoint_attachment
 from repository import RepositoryError
 from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace
+import service_approval
 import service_memory
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
 from turn_admission import AdmissionError, request_fingerprint
@@ -36,7 +37,7 @@ MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 ACTIONS = r"execute|stop|turns/(?P<request_id>[0-9a-f]{32})"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
-OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories)")
+OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories|approval-result|stop-approval-result)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
 DUMMY_DIGEST = bytes(sha256().digest_size)
 
@@ -91,7 +92,7 @@ def _unknown(request_id, turn):
     return 503, {"status": "unknown", **_coordinates(request_id, turn)}
 
 
-def _projection(conversation, request_id, turn, *, expected_message=None, expected_event=None):
+def _projection(conversation, request_id, turn, *, expected_message=None, expected_event=None, verify_state=None):
     """Read only the accepted projection for this exact request and turn."""
     try:
         status, response = conversation.repository.read_window(turn, 1)
@@ -123,8 +124,11 @@ def _projection(conversation, request_id, turn, *, expected_message=None, expect
         if read_state is None:
             read_state = checkpoints._read_state
         state = read_state(turn, event_id, monotonic() + MAX_CHAIN_SECONDS)
-        checkpoint_attachment(runtime, state)
-    except (OSError, HTTPException, RuntimeError, ValueError, TypeError, KeyError, RepositoryError):
+        if verify_state is None:
+            checkpoint_attachment(runtime, state)
+        elif not verify_state(state, messages):
+            return 409, {"status": "rejected", **_coordinates(request_id, turn)}
+    except (OSError, HTTPException, RuntimeError, ValueError, TypeError, KeyError, RepositoryError, OverflowError):
         return _unknown(request_id, turn)
     return 200, {"status": "accepted", **_coordinates(request_id, turn), "eventId": event_id,
                  "runtime": runtime, "messages": messages}
@@ -163,11 +167,13 @@ def _lookup_receipt(conversation, request_id, turn):
     return _projection(conversation, request_id, turn)
 
 
-def _stop(conversation, provider, request):
+def _stop(conversation, provider, request, *, approval_identity=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
+    fingerprint_input = message if approval_identity is None else approval_identity
+    fingerprint_mode = provider if approval_identity is None else f"{provider}:{service_approval.DOMAIN}"
     identity = {"requestId": request_id,
-                "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, provider)}
+                "inputHash": request_fingerprint(fingerprint_input, conversation.checkpoint_runtime, fingerprint_mode)}
     try:
         receipt = conversation.admission.stop(identity, through)
     except AdmissionError as error:
@@ -179,12 +185,15 @@ def _stop(conversation, provider, request):
     return _terminal_receipt(conversation, request_id, turn, receipt, expected_message=message)
 
 
-def _execute(conversation, provider, request, *, progress=None):
+def _execute(conversation, provider, request, *, progress=None, approval_identity=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     try:
-        options = {"progress": progress} if progress is not None else {}
-        receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id, **options)
+        if approval_identity is not None:
+            receipt = conversation.append_approval_result(message, through, request_id, identity_message=approval_identity)
+        else:
+            options = {"progress": progress} if progress is not None else {}
+            receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id, **options)
     except RepositoryError as error:
         if error.delivery_uncertain:
             return _unknown(request_id, turn)
@@ -434,6 +443,38 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 return self.respond(status, {"status": "not_sent"})
             return self.respond(503, {"status": "unknown"})
 
+        def approval_result(self, conversation, action, query):
+            if (provider != "live" or conversation.checkpoint_runtime != "zeroclaw"
+                    or getattr(conversation, "calendar_proposal_callback", None) is None):
+                return self.respond(404, {"status": "not_found"})
+            if self.command != "POST":
+                return self.respond(405, {"status": "not_sent"})
+            if query or len(self.headers.get_all("Content-Type", [])) > 1:
+                return self.respond(400, {"status": "not_sent"})
+            try:
+                outcome = self.read_json(MAX_REQUEST_BYTES)
+                identity = service_approval.approval_request(outcome)
+            except OverflowError:
+                return self.respond(413, {"status": "not_sent"})
+            except (OSError, ValueError, RecursionError):
+                return self.respond(400, {"status": "not_sent"})
+            request_id, through = outcome["requestId"], outcome["throughTurn"]
+            source, _ = _projection(
+                conversation, outcome["originRequestId"], outcome["originTurn"],
+                verify_state=lambda state, messages: service_approval.matches_proposal(
+                    state, messages, outcome["approvalId"],
+                ),
+            )
+            if source in (404, 409):
+                return self.respond(409, {"status": "rejected", **_coordinates(request_id, through + 1)})
+            if source != 200:
+                return self.respond(*_unknown(request_id, through + 1))
+            request = {"requestId": request_id, "throughTurn": through,
+                       "message": (f"Calendar approval outcome for the proposal at turn {outcome['originTurn']}: "
+                                   f"{outcome['outcome']}.")}
+            operation = _stop if action == "stop-approval-result" else _execute
+            return self.respond(*operation(conversation, provider, request, approval_identity=identity))
+
         def dispatch(self):
             try:
                 url = urlsplit(self.path)
@@ -455,6 +496,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 return self.workspace(conversation.repository, url.query)
             if action == "memories":
                 return self.memories(conversation, url.query)
+            if action in ("approval-result", "stop-approval-result"):
+                return self.approval_result(conversation, action, url.query)
             if self.command == "GET" and request_id is not None:
                 match = re.fullmatch(r"turn=([1-9][0-9]{0,18})", url.query)
                 if match is None or int(match[1]) > MAX_CURSOR:

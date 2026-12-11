@@ -299,6 +299,39 @@ disposable Actionbase authority, tokens, and PostgreSQL DSN described above.
 uv run --no-env-file contracts/calendar_proposal.py --backend both --runner "$zeroclaw_native"
 ```
 
+##### Deliver a Calendar approval result
+
+The app delivers the result on the agent's fixed live ZeroClaw service
+scope with Calendar proposals enabled. Use the same owner/agent bearer
+and `POST /agent-store/service/v1/owners/{owner}/agents/{agent}/approval-result`.
+Send exactly `{requestId, throughTurn, originRequestId, originTurn,
+approvalId, outcome}`. Set `throughTurn` to the last accepted turn and
+retain the request body for exact retries.
+
+Derive `requestId` as the first 32 lowercase hexadecimal characters of
+SHA-256 over the ASCII string
+`approval-result-v1:<originRequestId>:<approvalId>`. Use the original
+proposal's request ID, turn, and approval ID. The service checks those
+coordinates against the accepted turn and its private native checkpoint
+before execution. The typed outcome is `succeeded`, `denied`, `failed`, or
+`unknown`. The next native turn uses the supplied outcome with tools disabled.
+
+Use the existing exact receipt `GET` for the result request ID and
+`turn = throughTurn + 1`. Retry delivery with the original body and ID.
+A completed retry returns the accepted receipt. An invalid body returns
+HTTP 400. A valid request with a mismatched proposal or changed outcome
+returns HTTP 409. An unresolved result returns HTTP 503 with `status: unknown`.
+To stop an admitted continuation, send the same body to
+`POST /agent-store/service/v1/owners/{owner}/agents/{agent}/stop-approval-result`
+using the same bearer. [Stop semantics](#stop-an-admitted-turn)
+
+Use the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions) and
+disposable Actionbase and PostgreSQL services described above.
+
+```sh
+uv run --no-env-file contracts/approval_result.py --backend both --runner "$zeroclaw_native"
+```
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set

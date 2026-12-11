@@ -28,7 +28,8 @@ CHANGED = PROPOSAL | {"title": "Changed synthetic proposal"}
 
 
 class Callback:
-    def __init__(self, scopes):
+    def __init__(self, scopes, *, proposals=(PROPOSAL,)):
+        self.allowed_proposals = proposals
         self.tokens = {name: token_urlsafe(40) for name in scopes}
         self.reads, self.attempts = {}, []
         self.lock = Lock()
@@ -56,7 +57,7 @@ class Callback:
                 key = (scope, payload["requestId"], payload["throughTurn"], payload["toolCallId"])
                 with callback.lock:
                     callback.attempts.append((key, payload))
-                    if payload["arguments"] != PROPOSAL:
+                    if payload["arguments"] not in callback.allowed_proposals:
                         self.send_error(409)
                         return
                     existing = callback.reads.get(key)

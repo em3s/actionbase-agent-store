@@ -255,10 +255,40 @@ def _pico_summary(body):
             and body.get("temperature") == 0.3)
 
 
+def _approval_result_context(frames):
+    proposal_calls = {
+        call["id"] for frame in frames for call in frame.get("tool_calls", [])
+        if call["function"]["name"] == ZEROCLAW_PROPOSAL_TOOL
+    }
+    ids = {
+        json.loads(frame["content"])["approvalId"] for frame in frames
+        if frame["role"] == "tool" and frame["tool_call_id"] in proposal_calls
+    }
+    outbound = [{
+        "role": "system",
+        "content": ("Report the supplied Calendar approval outcome. The user has already acted on the card. "
+                    "Do not request tools or imply that this reply performs a new action."),
+    }]
+    for frame in frames:
+        if frame.get("tool_call_id") in proposal_calls:
+            frame = {**frame, "content": '{"status":"approval_required"}'}
+        elif ids:
+            # A previous assistant or tool argument may have repeated an opaque
+            # approval ID. Keep the canonical checkpoint intact and scrub only
+            # the upstream request generated for this continuation.
+            wire = json.dumps(frame)
+            for approval_id in ids:
+                wire = wire.replace(approval_id, "[approval ID omitted]")
+            frame = json.loads(wire)
+        outbound.append(frame)
+    return outbound
+
+
 @contextmanager
 def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False,
                 native_memory_context=None, tool_bridge=None, native_picoclaw=False, native_snapshot=None,
-                native_openclaw=False, native_hermes=False, native_zeroclaw=False, native_live_progress=False):
+                native_openclaw=False, native_hermes=False, native_zeroclaw=False, native_live_progress=False,
+                native_approval_result=False):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     The standard path accepts role-labelled or packed demo history.
@@ -266,6 +296,9 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     """
     if native_live_progress and not native_zeroclaw:
         raise ValueError("Live progress is available only for the native ZeroClaw runner.")
+    if native_approval_result and (not native_zeroclaw or tools_enabled or tool_bridge is not None
+                                   or provider is None or native_live_progress):
+        raise ValueError("Native approval results require a tool-free ZeroClaw model.")
     history = _history(turns)
     if not isinstance(message, str) or not message.strip():
         raise ValueError("The current demo message must be nonempty text")
@@ -631,7 +664,8 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 elif native_hermes:
                     outbound = hermes_outbound
                 elif native_zeroclaw:
-                    outbound = zeroclaw_outbound
+                    outbound = (_approval_result_context(zeroclaw_outbound)
+                                if native_approval_result else zeroclaw_outbound)
                 elif native_picoclaw:
                     outbound = messages
                 if native_session and workspace is not None:
@@ -657,7 +691,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 if native_live_progress and provider is not None and body.get("stream") is True:
                     self._relay_completion(body, outbound, tools if returned is None else [])
                     return
-                if provider is not None and not tools and returned is None:
+                if provider is not None and not tools and returned is None and not native_approval_result:
                     options = body.get("stream_options")
                     content_type, data, _ = provider.request(
                         outbound, stream=body.get("stream") is True,
@@ -673,6 +707,8 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     answer = completion["content"]
                     requested = completion.get("toolCalls", [])
                     if requested:
+                        if native_approval_result:
+                            raise _RejectedToolRequest("An approval result cannot call tools.")
                         if len(requested) != 1 or returned is not None:
                             raise _RejectedToolRequest(repeat_error)
                         tool_call = checked_call(requested[0], tools)

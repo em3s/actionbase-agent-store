@@ -773,6 +773,16 @@ class Conversation:
                 observed["status"] = 202
                 return result
 
+    def append_approval_result(self, message, through_turn, request_id, *, identity_message):
+        if (self.checkpoint_runtime != "zeroclaw" or self.calendar_proposal_callback is None
+                or self.admission is None or self.provider is None):
+            raise RequestError(HTTPStatus.CONFLICT, "Approval results require admitted live ZeroClaw execution.")
+        with self.lock:
+            return self._append_admitted(
+                message, through_turn, "zeroclaw", "live", self.provider, request_id,
+                approval_identity=identity_message,
+            )
+
     def prepare_turn(self, turn_number, runtime, attempt=None):
         native_state = None
         native_gap = ()
@@ -814,7 +824,8 @@ class Conversation:
         return native_state, history, workspace_state, native_gap
 
     def execute_turn(self, message, turn_number, runtime, provider_mode, provider, request_id,
-                     prepared, write_workspace, *, write_memory=None, admitted_attempt=None, progress=None):
+                     prepared, write_workspace, *, write_memory=None, admitted_attempt=None, progress=None,
+                     approval_result=False):
         native_state, history, workspace_state, native_gap = prepared
         workspace_receipt = None
         completed_turn = None
@@ -839,9 +850,9 @@ class Conversation:
             return run
 
         read_calendar = (admitted_calendar_tool(self.calendar_callback.read)
-                         if self.calendar_callback is not None else None)
+                         if self.calendar_callback is not None and not approval_result else None)
         propose_calendar = (admitted_calendar_tool(self.calendar_proposal_callback.propose)
-                            if self.calendar_proposal_callback is not None else None)
+                            if self.calendar_proposal_callback is not None and not approval_result else None)
 
         def model_trace(component, action, detail):
             if self.backend != "actionbase" and component == "Runtime" and action == "Commit Actionbase workspace":
@@ -880,8 +891,9 @@ class Conversation:
                     result = adapter.run(RuntimeTurn(
                         message, history, native_state, provider, runtime_trace, workspace,
                         workspace_access=access, progress=progress,
-                        recall_memory=self.repository.recall_memory if self.service_keyed_memory else None,
-                        read_calendar=read_calendar, propose_calendar=propose_calendar,
+                        recall_memory=(self.repository.recall_memory if self.service_keyed_memory and not approval_result
+                                       else None),
+                        read_calendar=read_calendar, propose_calendar=propose_calendar, approval_result=approval_result,
                     ))
                     event_id, payload = result.event_id, result.payload
                     workspace_receipt, completed_turn = result.workspace_receipt, result.checkpoint
@@ -923,10 +935,15 @@ class Conversation:
             "payload": event_payload,
         }, workspace_receipt, completed_turn
 
-    def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *, progress=None):
+    def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *,
+                         progress=None, approval_identity=None):
         # Keep existing fingerprints for ordinary and read recovery requests.
         mode = "live:recover-write" if self.recovery_mode == "write" else provider_mode
-        identity = {"requestId": request_id, "inputHash": request_fingerprint(message, runtime, mode)}
+        if approval_identity is not None:
+            mode = "live:approval-result-v1"
+        identity = {"requestId": request_id, "inputHash": request_fingerprint(
+            message if approval_identity is None else approval_identity, runtime, mode,
+        )}
         attempt = self.local_admission
         if attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
             try:
@@ -977,6 +994,7 @@ class Conversation:
                             writes.workspace if self.recovery_mode != "write" else None,
                             write_memory=writes.memory if self.recovery_mode != "write" else None,
                             admitted_attempt=attempt, progress=authorized_progress if progress is not None else None,
+                            approval_result=approval_identity is not None,
                         )
                 except Exception as error:
                     failure = error
