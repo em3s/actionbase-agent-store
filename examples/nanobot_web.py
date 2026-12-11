@@ -30,14 +30,16 @@ from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.apply_patch import ApplyPatchTool
 from nanobot.agent.tools.filesystem import ReadFileTool, WriteFileTool
 from nanobot.agent.tools.registry import ToolRegistry
+from nanobot.agent.tools.runtime_control import AgentRuntimeControl
 from nanobot.config.schema import Config
 from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
 
 from demo_markdown import format_history
+from nanobot_checkpoint import CheckpointError, MAX_NATIVE_TURNS, NanobotCheckpointTransport
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
-from nanobot_session import memory_sessions
+from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
@@ -207,7 +209,8 @@ class WorkspaceContextBuilder(ContextBuilder):
         return self.profile["content"] if self.profile else ""
 
 
-async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_workspace, replace_workspace):
+async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_workspace, replace_workspace,
+                      *, native_chain=None):
     root = runtime_workspace.root
     workspace = root / "workspace"
     workspace.mkdir()
@@ -223,11 +226,24 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
         trace = workspace_tool_trace(trace)
     model = WebDemoModel(message, provider, trace, runtime_workspace)
     tools = ToolRegistry()
+    completed_turn = None
     with memory_sessions(workspace) as sessions:
+        if native_chain is not None:
+            try:
+                previous = restore_completed_session(sessions, SESSION_KEY, native_chain)
+            except ValueError:
+                raise RequestError(HTTPStatus.CONFLICT, "The native nanobot checkpoint chain is invalid.") from None
         loop = AgentLoop.from_config(
             config, context_builder=WorkspaceContextBuilder(workspace, runtime_workspace), provider=model, tool_registry=tools,
             session_manager=sessions, hooks=[ToolTrace(trace, file_tools)] if trace or file_tools else None,
         )
+        if native_chain is not None:
+            # Native file tools address the virtual workspace. Do not persist
+            # the stock local workspace annotation in cross-process history.
+            loop._runtime_context_providers[:] = [
+                context for context in loop._runtime_context_providers
+                if getattr(context, "__func__", None) is not AgentRuntimeControl.workspace_context
+            ]
         # Replace native filesystem tools with the same schemas on Actionbase.
         for name in list(tools.tool_names):
             tools.unregister(name)
@@ -236,24 +252,31 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
             for tool in file_tools.tools:
                 tools.register(tool)
         async with Nanobot(loop) as bot:
-            await sessions.state.register_transient(SESSION_KEY)
-            history = [item for turn in turns for item in turn["payload"]["messages"]]
-            if history:
-                await sessions.state.import_messages(SESSION_KEY, history, require_empty=True)
-            result = await bot.run(message, session_key=SESSION_KEY, ephemeral=True)
+            if native_chain is None:
+                await sessions.state.register_transient(SESSION_KEY)
+                history = [item for turn in turns for item in turn["payload"]["messages"]]
+                if history:
+                    await sessions.state.import_messages(SESSION_KEY, history, require_empty=True)
+            result = await bot.run(message, session_key=SESSION_KEY, ephemeral=native_chain is None)
+            if file_tools and file_tools.failure:
+                raise WorkspaceWriteError(file_tools.failure)
+            if model.failure is not None:
+                raise model.failure from None
+            if result.error or not isinstance(result.content, str) or not result.content.strip():
+                raise RuntimeError("nanobot did not produce a complete reply")
+            if native_chain is not None:
+                try:
+                    completed_turn = await export_completed_turn(sessions, SESSION_KEY, previous_messages=previous)
+                except ValueError:
+                    raise RequestError(HTTPStatus.BAD_GATEWAY,
+                                       "The completed nanobot turn could not be checkpointed.") from None
 
-    if file_tools and file_tools.failure:
-        raise WorkspaceWriteError(file_tools.failure)
-    if model.failure is not None:
-        raise model.failure from None
-    if result.error or not isinstance(result.content, str) or not result.content.strip():
-        raise RuntimeError("nanobot did not produce a complete reply")
     receipt = file_tools.receipt if file_tools else None
     if receipt and trace:
         trace("Runtime", "Commit Actionbase workspace", receipt)
     return f"nanobot:{uuid4()}", {"messages": [
         {"role": "user", "content": message}, {"role": "assistant", "content": result.content},
-    ]}, receipt
+    ]}, receipt, completed_turn
 
 
 class RequestError(Exception):
@@ -276,7 +299,7 @@ def explorer_parameters(query):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, external_runtimes=None, provider=None):
+    def __init__(self, base_url, member_id, external_runtimes=None, provider=None, *, checkpoints=None):
         base_url = base_url.rstrip("/")
         api = f"{base_url}/agent-store/v1"
         conversation_url = f"{api}/conversations/{member_id}"
@@ -291,6 +314,7 @@ class Conversation:
         self.lock = Lock()
         self.external_runtimes = external_runtimes or {}
         self.provider = provider
+        self.checkpoints = checkpoints
         self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
     def read_workspace(self):
@@ -452,7 +476,11 @@ class Conversation:
         with self.trace.step("Demo → Actionbase", "GET turn window", method="GET", path=path,
                              turnNumber=turn_number) as observed:
             status, body = request(f"{self.turns_url}?{query}", headers=headers)
-            observed.update(status=status, response=body)
+            observed["status"] = status
+            if self.checkpoints is None:
+                observed["response"] = body
+            else:
+                observed["turns"] = len(body["turns"])
         return body["turns"]
 
     def state(self):
@@ -472,7 +500,7 @@ class Conversation:
             }
 
     def runtime_option(self, name, label):
-        enabled = name == "nanobot" or name in self.external_runtimes
+        enabled = name == "nanobot" or (self.checkpoints is None and name in self.external_runtimes)
         live_enabled = enabled and self.provider is not None
         native_name, modes = RUNTIME_TOOL_CAPABILITIES[name]
         providers = [mode for mode in modes if enabled and (mode == "demo" or live_enabled)]
@@ -511,6 +539,8 @@ class Conversation:
             self.ensure_cursor()
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
+            if self.checkpoints is not None and runtime != "nanobot":
+                raise RequestError(HTTPStatus.CONFLICT, "Native checkpoint mode only supports nanobot.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
             if provider_mode not in {"demo", "live"}:
@@ -534,11 +564,26 @@ class Conversation:
                 raise RequestError(HTTPStatus.CONFLICT,
                                    "A previous delivery is unconfirmed. Reload history or retry the original request.")
         else:
+            native_chain = None
+            if self.checkpoints is not None:
+                if turn_number > MAX_NATIVE_TURNS:
+                    raise RequestError(HTTPStatus.CONFLICT, "This native nanobot history is outside the supported window.")
+                try:
+                    with self.trace.step("Demo → Actionbase", "Restore native nanobot session", runtime=runtime,
+                                         mode="completed-native", turnNumber=turn_number) as restored:
+                        native_chain = self.checkpoints.load_chain(turn_number - 1)
+                        restored["restoredTurns"] = len(native_chain)
+                except CheckpointError as error:
+                    raise RequestError(error.status, str(error)) from None
             history = self.read_window(turn_number)
             workspace_state = self.read_workspace()
             workspace_receipt = None
+            completed_turn = None
 
             def model_trace(component, action, detail):
+                if native_chain is not None and component in {"Model", "Tool"}:
+                    fields = {"callId", "durationMs", "mode", "model", "name", "requestId", "status"}
+                    detail = {key: detail[key] for key in detail.keys() & fields}
                 self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
 
             try:
@@ -553,9 +598,9 @@ class Conversation:
                     })
                     runtime_trace = workspace.trace_callback(model_trace)
                     if runtime == "nanobot":
-                        event_id, payload, workspace_receipt = asyncio.run(run_nanobot(
+                        event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
                             message, history, provider, runtime_trace, workspace,
-                            self.read_workspace, self.replace_workspace,
+                            self.read_workspace, self.replace_workspace, native_chain=native_chain,
                         ))
                     elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                         _, executable = self.external_runtimes[runtime]
@@ -576,7 +621,9 @@ class Conversation:
                     messages = payload["messages"]
                     if self.provider and any(self.provider.api_key in row["content"] for row in messages):
                         raise ModelError("The model API returned a response containing the credential.")
-                    observed.update(eventId=event_id, messages=messages)
+                    observed["eventId"] = event_id
+                    if native_chain is None:
+                        observed["messages"] = messages
             except WorkspaceWriteError as error:
                 raise RequestError(HTTPStatus.BAD_GATEWAY, "The workspace edit did not complete in Actionbase.") from error
             except (OSError, RuntimeError, SubprocessError, ValueError) as error:
@@ -589,14 +636,17 @@ class Conversation:
                 "eventId": event_id,
                 "turnNumber": turn_number,
                 "payload": event_payload,
-            }, workspace_receipt)
-        event = self.pending[1]
-        workspace_receipt = self.pending[2]
+            }, workspace_receipt, completed_turn)
+        _, event, workspace_receipt, completed_turn = self.pending
+        trace_request = {"request": event} if self.checkpoints is None else {"mode": "completed-native"}
         try:
             with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
-                                 turnNumber=turn_number, eventId=event["eventId"], request=event) as observed:
+                                 turnNumber=turn_number, eventId=event["eventId"], **trace_request) as observed:
                 try:
-                    status, ack = request(self.turns_url, body=event)
+                    if self.checkpoints is None:
+                        status, ack = request(self.turns_url, body=event)
+                    else:
+                        status, ack = self.checkpoints.append(event, completed_turn)
                 except ValueError:
                     raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.",
                                        delivery_uncertain=True) from None
@@ -604,6 +654,12 @@ class Conversation:
                     raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.",
                                        delivery_uncertain=True)
                 observed.update(status=status, response=ack)
+        except CheckpointError as error:
+            if error.delivery_uncertain:
+                self.through_turn = None
+            else:
+                self.pending = None
+            raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
         except (OSError, HTTPException, RequestError) as error:
             # The Kafka append may have succeeded before the response failed.
             self.through_turn = None
@@ -854,11 +910,19 @@ def main():
         parser.error(str(error))
     runtimes = configure_runtimes(parser, args.runtime)
     tenant_ids = configure_tenants(parser, args.tenant)
-    tenants = {name: Conversation(args.base_url, member, runtimes, provider) for name, member in tenant_ids.items()}
+
+    def scoped_conversation(member):
+        checkpoints = NanobotCheckpointTransport.from_environment(args.base_url, member)
+        return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints)
+
     conversation = None
-    if not tenants:
-        member = args.member_id if args.member_id is not None else (uuid4().int % (2**63 - 1)) + 1
-        conversation = Conversation(args.base_url, member, runtimes, provider)
+    try:
+        tenants = {name: scoped_conversation(member) for name, member in tenant_ids.items()}
+        if not tenants:
+            member = args.member_id if args.member_id is not None else (uuid4().int % (2**63 - 1)) + 1
+            conversation = scoped_conversation(member)
+    except ValueError as error:
+        parser.error(str(error))
     with ThreadingHTTPServer(("127.0.0.1", args.port), create_handler(conversation, tenants=tenants)) as server:
         url = f"http://127.0.0.1:{server.server_port}"
         if conversation is not None:

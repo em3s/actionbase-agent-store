@@ -100,6 +100,11 @@ second runtime with `--runtime NAME=EXECUTABLE`. Select that runtime in the
 chat and ask about the previous turn. The [demo guide](examples/README.md)
 covers runtime setup, live models, and turn traces.
 
+The default multi-runtime demo restores chat history for display and uses recent
+messages as context. An experimental [completed nanobot session mode](contracts/README.md#completed-nanobot-sessions)
+resumes native tool context from Actionbase after a cold restart. It requires a
+fresh member, a nanobot-only demo, and a private token on both hosts.
+
 ## Example: save a nanobot turn
 
 With the same server running, `uv run examples/nanobot_turn.py` saves one

@@ -331,6 +331,50 @@ the server with the worker stopped. Each member's head reflects its own
 pending turns. Once the worker applies the records, the exact conversation
 windows, heads, workspace files, and committed offset survive restart.
 
+## Completed nanobot sessions
+
+This experimental mode restores completed nanobot messages, tool calls, and tool
+results after a cold restart. It supports one standalone demo process or a
+shared demo process with multiple member routes. Each member must start with an
+empty conversation and use nanobot for every turn. Native resume requires a
+contiguous chain. Missing checkpoints, legacy history, and mixed runtimes stop
+resume. In-flight tool recovery and repeating tool actions are outside this
+contract.
+
+Use the SlateDB, Redis, and Kafka setup from the [chat demo](../README.md#try-the-chat-demo).
+Generate a disposable token and pass it to the Agent Store server and every demo
+process before starting them. Keep the token on the hosts. The browser does not
+need it.
+
+```sh
+export ACTIONBASE_AGENT_STORE_SESSION_TOKEN="$(openssl rand -hex 32)"
+```
+
+Start the demo without `--runtime`. Use `--member-id` with a fresh member for a
+standalone process, or repeat `--tenant NAME=MEMBER_ID` with distinct fresh
+members for a shared process. Reuse those IDs after restart. Leave the token
+unset for the default display-history behavior.
+
+The private `agent_store.session_checkpoints` table stores native checkpoint
+rows. The authorized host looks up an exact checkpoint by member, runtime,
+format, turn, and event ID. Public conversation reads and generic graph row
+reads do not expose checkpoint data. Recovery is bounded to 100 turns, 2,048
+native messages, and 4 MiB of restored session data. A completed turn has a
+128 KiB limit and the session header has a 64 KiB limit.
+
+With the [browser contract prerequisites](#optional-browser-contract), run the
+storage and browser checks. Each fixture manages its own token and uses a
+local test model where needed.
+
+```sh
+python3 -B contracts/session_checkpoint.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+uv run --no-env-file contracts/native_nanobot_browser.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+The storage contract checks authorization, public projections, replay, and cold
+recovery. The browser contract compares native tool context across standalone
+and shared processes and checks recovery with Redis conversation entries cleared.
+
 ## External worker batch apply
 
 `external_worker_batch.py` uses the same external worker services, with
