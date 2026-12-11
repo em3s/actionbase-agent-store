@@ -270,6 +270,9 @@ private fun route(
             if (method == "GET" && path[5] == "checkpoint") {
                 return endpoint.read(path[4], exchange.queryParameters(rejectDuplicates = true))
             }
+            if (method == "GET" && path[5] == "nanobot-chain") {
+                return endpoint.readNanobotChain(path[4], exchange.queryParameters(rejectDuplicates = true))
+            }
             if (method == "POST" && path[5] == "turns") {
                 if (admission != null) throw HttpFailure(403, "Turn admission is required")
                 require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }

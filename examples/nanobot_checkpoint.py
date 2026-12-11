@@ -19,11 +19,14 @@ from nanobot_session import (
     MAX_COMPLETED_TURN_BYTES,
     MAX_RESTORED_MESSAGES,
     MAX_RESTORED_SESSION_BYTES,
+    _decode_turn,
 )
 
 
 TOKEN_ENV = "ACTIONBASE_AGENT_STORE_SESSION_TOKEN"
-MAX_NATIVE_TURNS = 100
+MAX_NATIVE_TURNS = 100  # Mixed-runtime v1 restore still has this bound.
+MAX_NATIVE_PAGE_TURNS = 16
+MAX_NATIVE_PAGE_BYTES = 1024 * 1024
 MAX_CHAIN_SECONDS = 15
 MAX_EVENT_BYTES = 512 * 1024
 MAX_DISPLAY_BYTES = 4 * 1024 * 1024
@@ -256,33 +259,80 @@ class NanobotCheckpointTransport(SessionCheckpointTransport):
     runtime = "nanobot"
     format = COMPLETED_SESSION_FORMAT
     state_bytes = MAX_COMPLETED_TURN_BYTES
-    max_turns = MAX_NATIVE_TURNS
+
+    def _read_chain_page(self, through_turn, before, deadline):
+        query = {"throughTurn": through_turn}
+        if before is not None:
+            query["beforeTurn"] = before
+        status, page = self._request(f"{self._session_url}/nanobot-chain?{urlencode(query)}",
+                                     response_limit=MAX_NATIVE_PAGE_BYTES, read_checkpoint=True, deadline=deadline)
+        if status != 200:
+            raise CheckpointError(502, "invalid", "Actionbase returned an invalid native checkpoint page.")
+        return page
 
     def load_chain(self, through_turn, *, history=None):
-        """Load an entire completed nanobot chain from turn 1, or refuse the restore."""
-        if type(through_turn) is not int or not 0 <= through_turn <= MAX_NATIVE_TURNS:
+        """Restore every exact v1 checkpoint using bounded private pages."""
+        if type(through_turn) is not int or not 0 <= through_turn <= self.max_turns:
             raise CheckpointError(409, "unsupported", "This native nanobot history is outside the supported window.")
+        if through_turn > MAX_RESTORED_MESSAGES:
+            raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
+        identities = None
+        if history is not None:
+            if not isinstance(history, (tuple, list)) or len(history) != through_turn:
+                raise CheckpointError(409, "stale", "Native checkpoints require the full ordered conversation window.")
+            identities = [self._display_event(display, ordinal) for ordinal, display in enumerate(history, 1)]
+        if through_turn == 0:
+            return ()
+
+        def stale():
+            return CheckpointError(409, "stale", "The native checkpoint chain is not contiguous.")
+
         deadline = monotonic() + MAX_CHAIN_SECONDS
-        if history is None and through_turn:
-            history = self._public_window(through_turn, through_turn, deadline)
-        elif history is None:
-            history = ()
-        if not isinstance(history, (tuple, list)) or len(history) != through_turn:
-            raise CheckpointError(409, "stale", "Native checkpoints require the full ordered conversation window.")
-
-        identities = [self._display_event(display, ordinal) for ordinal, display in enumerate(history, 1)]
-
-        chain, total_bytes, message_count = [], 0, 0
-        for ordinal, event_id in enumerate(identities, 1):
-            state = self._read_state(ordinal, event_id, deadline)
-            total_bytes += _native_turn(state)
-            if state["start"] != message_count:
-                raise CheckpointError(409, "stale", "The native checkpoint chain is not contiguous.")
-            message_count += len(state["messages"])
-            if total_bytes > MAX_RESTORED_SESSION_BYTES or message_count > MAX_RESTORED_MESSAGES:
-                raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
-            chain.append(state)
-        return tuple(chain)
+        newest, seen_ids = [], set()
+        bytes_used, message_count, next_start, generation = 0, 0, None, None
+        upper, before = through_turn, None
+        while upper:
+            page = self._read_chain_page(through_turn, before, deadline)
+            if monotonic() >= deadline:
+                raise CheckpointError(503, "unavailable", "The native checkpoint read timed out.")
+            if (not isinstance(page, dict) or page.keys() != {"throughTurn", "beforeTurn", "checkpoints"}
+                    or type(page["throughTurn"]) is not int or page["throughTurn"] != through_turn
+                    or not isinstance(page["checkpoints"], list)
+                    or not 1 <= len(page["checkpoints"]) <= min(upper, MAX_NATIVE_PAGE_TURNS)):
+                raise stale()
+            records = page["checkpoints"]
+            first = upper - len(records) + 1
+            before = page["beforeTurn"]
+            if (before is not None and type(before) is not int) or before != (first if first > 1 else None):
+                raise stale()
+            for ordinal, record in zip(range(upper, first - 1, -1), reversed(records), strict=True):
+                if (not isinstance(record, dict) or record.keys() != {"runtime", "format", "turnNumber", "eventId", "state"}
+                        or record["runtime"] != self.runtime or record["format"] != self.format
+                        or type(record["turnNumber"]) is not int or record["turnNumber"] != ordinal
+                        or not _event_id(record["eventId"]) or record["eventId"] in seen_ids
+                        or (identities is not None and record["eventId"] != identities[ordinal - 1])):
+                    raise stale()
+                seen_ids.add(record["eventId"])
+                state = record["state"]
+                start = state.get("start") if isinstance(state, dict) else None
+                if type(start) is not int or start < 0:
+                    raise stale()
+                try:
+                    size, messages, header = _decode_turn(state, start, generation)
+                except ValueError:
+                    raise stale() from None
+                bytes_used += size
+                if next_start is not None and start + len(messages) != next_start:
+                    raise stale()
+                generation, next_start = header["generation"], start
+                message_count += len(messages)
+                if bytes_used > MAX_RESTORED_SESSION_BYTES or message_count > MAX_RESTORED_MESSAGES:
+                    raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
+                newest.append(state)
+            upper = first - 1
+        if next_start != 0:
+            raise stale()
+        return tuple(reversed(newest))
 
 
 class PicoClawCheckpointTransport(SessionCheckpointTransport):

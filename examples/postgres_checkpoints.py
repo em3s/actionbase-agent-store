@@ -14,6 +14,8 @@ from mixed_checkpoint import FORMATS, MAX_PAGE_BYTES, MAX_PAGE_TURNS, restore_mi
 from nanobot_checkpoint import (
     MAX_DISPLAY_BYTES,
     MAX_EVENT_BYTES,
+    MAX_NATIVE_PAGE_BYTES,
+    MAX_NATIVE_PAGE_TURNS,
     CheckpointError,
     NanobotCheckpointTransport,
     PicoClawCheckpointTransport,
@@ -238,7 +240,54 @@ class PostgresMixedCheckpoints:
 
 
 class _PostgresNanobotCheckpoints(_PostgresCheckpointReads, NanobotCheckpointTransport):
-    pass
+    def _read_chain_page(self, through_turn, before, deadline):
+        last = through_turn if before is None else before - 1
+        first = max(1, last - MAX_NATIVE_PAGE_TURNS + 1)
+        try:
+            with self._repository.connection() as connection:
+                remaining = _time_remaining(deadline)
+                connection.execute("SELECT set_config('statement_timeout', %s, true)",
+                                   (str(max(1, min(5000, int(remaining * 1000)))),))
+                rows = connection.execute("""
+                    SELECT member.head, turn.turn, turn.event_id, turn.payload,
+                           checkpoint.runtime, checkpoint.format, checkpoint.state, checkpoint.digest
+                    FROM agent_demo.members AS member
+                    LEFT JOIN agent_demo.turns AS turn
+                      ON turn.member_id = member.member_id AND member.head >= %s AND turn.turn BETWEEN %s AND %s
+                    LEFT JOIN agent_demo.checkpoints AS checkpoint
+                      ON checkpoint.member_id = turn.member_id AND checkpoint.event_id = turn.event_id
+                    WHERE member.member_id = %s
+                    ORDER BY turn.turn DESC
+                """, (through_turn, first, last, self._repository.member_id)).fetchall()
+        except RepositoryError:
+            raise CheckpointError(503, "unavailable", "PostgreSQL could not read the native checkpoint page.") from None
+        _time_remaining(deadline)
+        if not rows or rows[0][0] < through_turn:
+            raise CheckpointError(503, "pending", "The native checkpoint has not been durably applied yet.")
+        if [row[1] for row in rows] != list(range(last, first - 1, -1)):
+            raise CheckpointError(503, "pending", "The durable nanobot checkpoint chain is incomplete.")
+
+        checkpoints = []
+        remaining = MAX_NATIVE_PAGE_BYTES - 1024
+        for _, turn, event_id, payload, runtime, stored_format, state, digest in rows:
+            if not _event_id(event_id) or _stored_payload(payload).get("runtime") != self.runtime:
+                raise CheckpointError(503, "invalid", "The stored nanobot turn does not match its checkpoint.")
+            try:
+                decoded = _checkpoint_state(runtime, stored_format, state, digest,
+                                            self.runtime, self.format, self.state_bytes)
+            except CheckpointError:
+                raise CheckpointError(503, "invalid", "The stored nanobot checkpoint is unavailable.") from None
+            record = {"runtime": self.runtime, "format": self.format, "turnNumber": turn,
+                      "eventId": event_id, "state": decoded}
+            remaining -= len(_encode(record)) + 1
+            if remaining < 0:
+                if not checkpoints:
+                    raise CheckpointError(413, "limit", "The durable nanobot checkpoint exceeds its page limit.")
+                break
+            checkpoints.append(record)
+        oldest = checkpoints[-1]["turnNumber"]
+        return {"throughTurn": through_turn, "beforeTurn": oldest if oldest > 1 else None,
+                "checkpoints": checkpoints[::-1]}
 
 
 class _PostgresPicoClawCheckpoints(_PostgresCheckpointReads, PicoClawCheckpointTransport):

@@ -127,6 +127,41 @@ def admission_and_checkpoint(dsn):
         assert row == (0,)
 
 
+
+def fixed_nanobot_checkpoint_pages(dsn):
+    repo = PostgresRepository(dsn, member(), checkpoints_runtime="nanobot")
+    state = {"generation": uuid4().hex, "createdAt": "2026-01-01T00:00:00+00:00",
+             "updatedAt": "2026-01-01T00:00:00+00:00", "lastArchived": 0, "metadata": {}, "providerState": None}
+    expected = []
+    with repo.connection(write=True) as connection:
+        for number in range(1, 102):
+            request = identity(f"Native page fixture turn {number}.", "nanobot")
+            grant = {"eventId": f"nanobot:page-{number}", "turnNumber": number}
+            turn = event(grant, request, f"Native page fixture turn {number}.", "nanobot")
+            checkpoint = {"format": COMPLETED_SESSION_FORMAT, "start": 2 * (number - 1),
+                          "state": state, "messages": turn["payload"]["messages"]}
+            repo.append_in_transaction(connection, turn, checkpoint)
+            expected.append(checkpoint)
+    reopened = PostgresRepository(dsn, repo.member_id, checkpoints_runtime="nanobot")
+    assert reopened.checkpoints.load_chain(101) == tuple(expected)
+    peer = PostgresRepository(dsn, member(), checkpoints_runtime="nanobot")
+    rejects(CheckpointError, 503, peer.checkpoints.load_chain, 101)
+    # A failure far behind the newest page must still block an exact restore.
+    try:
+        with repo.connection(write=True) as connection:
+            # Commit only the corruption while testing, so the regular loader
+            # reads the changed row through a separate scope-bound connection.
+            connection.execute("UPDATE agent_demo.checkpoints SET digest = %s WHERE member_id = %s AND event_id = %s",
+                               (bytes(32), repo.member_id, "nanobot:page-3"))
+        error = rejects(CheckpointError, 503, reopened.checkpoints.load_chain, 101)
+        assert error.reason == "invalid"
+    finally:
+        with repo.connection(write=True) as connection:
+            connection.execute("DELETE FROM agent_demo.checkpoints WHERE member_id = %s", (repo.member_id,))
+            connection.execute("DELETE FROM agent_demo.turns WHERE member_id = %s", (repo.member_id,))
+            connection.execute("DELETE FROM agent_demo.members WHERE member_id = %s", (repo.member_id,))
+
+
 def mixed_checkpoint(dsn):
     member_id = member()
     repo = PostgresRepository(dsn, member_id, admission=True, mixed_native=True)
@@ -243,8 +278,9 @@ def main():
         raise SystemExit("Set ACTIONBASE_DEMO_POSTGRES_DSN to an isolated PostgreSQL fixture.")
     admission_and_checkpoint(dsn)
     mixed_checkpoint(dsn)
+    fixed_nanobot_checkpoint_pages(dsn)
     compare_and_write(dsn)
-    print("PostgreSQL direct contract passed admission recovery and fencing, mixed native restore, atomicity, and scoped storage.")
+    print("PostgreSQL direct contract passed admission recovery and fencing, mixed and fixed native restore, atomicity, and scoped storage.")
 
 
 if __name__ == "__main__":

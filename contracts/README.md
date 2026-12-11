@@ -466,10 +466,25 @@ unset for the default display-history behavior.
 
 The private `agent_store.session_checkpoints` table stores native checkpoint
 rows. The authorized host looks up an exact checkpoint by member, runtime,
-format, turn, and event ID. Public conversation reads and generic graph row
-reads do not expose checkpoint data. Recovery is bounded to 100 turns, 2,048
-native messages, and 4 MiB of restored session data. A completed turn has a
-128 KiB limit and the session header has a 64 KiB limit.
+format, turn, and event ID. Fixed nanobot hosts can page completed-v1 records
+with `GET /agent-store/internal/v1/sessions/{member}/nanobot-chain?throughTurn=T`
+and the trusted session bearer. Each page returns `throughTurn`, the next
+`beforeTurn` cursor, and chronological `checkpoints`. Keep the same anchor
+and pass the cursor as an exclusive bound until it is null. Pages contain
+at most 16 records and 1 MiB. An unapplied anchor, missing record, or mismatched
+checkpoint fails the page. Public conversation and generic graph reads expose
+display state only. Recovery is bounded to 2,048 native messages and 4 MiB of
+restored session data. A completed turn has a 128 KiB limit and the session
+header has a 64 KiB limit.
+
+The private-page contract seeds each disposable store directly and checks
+authorization, size limits, exact records after a cold restart, and traversal
+beyond 100 turns with an anchor that stays fixed across a later append.
+
+```sh
+python3 -B contracts/nanobot_chain.py --storage redis
+python3 -B contracts/nanobot_chain.py --storage slatedb
+```
 
 With the [browser contract prerequisites](#optional-browser-contract), run the
 storage and browser checks. Each fixture manages its own token and uses a

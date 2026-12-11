@@ -95,6 +95,16 @@ a supported runtime for each route. PostgreSQL uses the database connection
 for admission and checkpoints. Native PicoClaw requires the
 [pinned session runner](#resume-completed-picoclaw-sessions).
 
+### Restore a completed nanobot session
+
+Fixed nanobot scopes replay the exact private v1 checkpoint chain, including
+completed tool calls and results. The host reads bounded pages of up to 16
+checkpoints and 1 MiB, then restores the session in memory. Restoration can
+cross turn 100 within a total of 4 MiB of checkpoint data, 2,048 native
+messages, and a 15-second chain read deadline. The chat history view has its
+own paging. Mixed native sessions use a separate restore path. Stock
+nanobot compaction behavior is outside this scope.
+
 ### Serve completed turns to another service
 
 Start a dedicated loopback listener with `--service-auth-file FILE`, a fixed

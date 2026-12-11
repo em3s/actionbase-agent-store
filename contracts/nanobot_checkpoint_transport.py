@@ -20,7 +20,7 @@ from nanobot_checkpoint import COMPLETED_SESSION_FORMAT, CheckpointError, Nanobo
 TOKEN = "fixture-session-auth-only"
 PRIVATE = "fixture-private-tool-result-only"
 SESSION = "/agent-store/internal/v1/sessions/42"
-HISTORY = "/agent-store/v1/conversations/42/turns"
+CHAIN = SESSION + "/nanobot-chain"
 DISPLAY = [{"turn": index, "eventId": f"nanobot:event-{index}", "payload": {"runtime": "nanobot"}}
            for index in (1, 2)]
 
@@ -28,7 +28,9 @@ DISPLAY = [{"turn": index, "eventId": f"nanobot:event-{index}", "payload": {"run
 def checkpoint(start):
     return {"format": COMPLETED_SESSION_FORMAT, "start": start,
             "messages": [{"role": "tool", "content": PRIVATE}],
-            "state": {"metadata": {}}}
+            "state": {"generation": "a" * 32, "createdAt": "2026-12-01T12:00:00",
+                      "updatedAt": "2026-12-01T12:00:00", "lastArchived": 0,
+                      "metadata": {}, "providerState": None}}
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -37,6 +39,7 @@ class Fixture(BaseHTTPRequestHandler):
     post_reply = None
     redirect_target = None
     mismatch = False
+    mutation = None
 
     def log_message(self, *_args):
         pass
@@ -67,26 +70,27 @@ class Fixture(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         query = parse_qs(path.query)
         self.requests.append((self.command, path.path, self.headers.get("Authorization"), query))
-        if path.path == HISTORY:
-            assert query == {"limit": ["2"], "throughTurn": ["2"]}
-            self.reply(200, {"turns": DISPLAY})
-            return
         if path.path == "/redirected":
             raise AssertionError("Private native request followed a redirect.")
-        assert path.path == SESSION + "/checkpoint"
+        assert path.path == CHAIN and self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        assert query.keys() <= {"throughTurn", "beforeTurn"}
         if self.failure is not None:
             status, message = self.failure
             self.reply(status, {"message": message, "secret": PRIVATE})
             return
-        assert query["runtime"] == ["nanobot"] and query["format"] == [COMPLETED_SESSION_FORMAT]
-        turn = int(query["throughTurn"][0])
-        event_id = DISPLAY[turn - 1]["eventId"]
-        assert query["eventId"] == [event_id]
-        self.reply(200, {
-            "runtime": "nanobot", "format": COMPLETED_SESSION_FORMAT, "turnNumber": turn,
-            "eventId": event_id if not self.mismatch else "nanobot:other",
-            "state": checkpoint(turn - 1),
-        })
+        through = int(query["throughTurn"][0])
+        last = int(query["beforeTurn"][0]) - 1 if "beforeTurn" in query else through
+        first = max(1, last - 15)
+        records = [
+            {"runtime": "nanobot", "format": COMPLETED_SESSION_FORMAT, "turnNumber": turn,
+             "eventId": f"nanobot:event-{turn}" if not self.mismatch else "nanobot:other",
+             "state": checkpoint(turn - 1)}
+            for turn in range(first, last + 1)
+        ]
+        page = {"throughTurn": through, "beforeTurn": first if first > 1 else None, "checkpoints": records}
+        if self.mutation is not None:
+            type(self).mutation(page)
+        self.reply(200, page)
 
 
 def expect_failure(reason, operation, *, uncertain=False):
@@ -112,14 +116,18 @@ def verify(base):
     assert "checkpoint" not in original
     assert transport.load_chain(0) == ()
     assert transport.load_chain(2) == (checkpoint(0), checkpoint(1))
-    assert Fixture.requests[-3][0:3] == ("GET", HISTORY, None)
-    assert all(item[2] == f"Bearer {TOKEN}" for item in Fixture.requests[-2:])
+    assert Fixture.requests[-1] == ("GET", CHAIN, f"Bearer {TOKEN}", {"throughTurn": ["2"]})
+    start = len(Fixture.requests)
+    assert transport.load_chain(101) == tuple(checkpoint(index) for index in range(101))
+    calls = Fixture.requests[start:]
+    assert len(calls) == 7 and all(call[:3] == ("GET", CHAIN, f"Bearer {TOKEN}") for call in calls)
+    assert [call[3].get("beforeTurn") for call in calls] == [None, ["86"], ["70"], ["54"], ["38"], ["22"], ["6"]]
 
     before = len(Fixture.requests)
     mixed = [DISPLAY[0], DISPLAY[1] | {"payload": {"runtime": "zeroclaw"}}]
     expect_failure("unsupported", lambda: transport.load_chain(2, history=mixed))
     expect_failure("stale", lambda: transport.load_chain(2, history=DISPLAY[1:]))
-    expect_failure("unsupported", lambda: transport.load_chain(101))
+    expect_failure("limit", lambda: transport.load_chain(2049))
     oversized = checkpoint(0)
     oversized["messages"] *= 10_000
     expect_failure("limit", lambda: transport.append(original, oversized))
@@ -138,6 +146,25 @@ def verify(base):
     Fixture.mismatch = True
     expect_failure("stale", lambda: transport.load_chain(1, history=DISPLAY[:1]))
     Fixture.mismatch = False
+    for mutation in (
+        lambda page: page.update(beforeTurn=True),
+        lambda page: page["checkpoints"].pop(1),
+        lambda page: page["checkpoints"][1]["state"].update(start=4),
+        lambda page: page["checkpoints"][1]["state"]["state"].update(generation="b" * 32),
+        lambda page: page["checkpoints"][1].update(eventId=page["checkpoints"][0]["eventId"]),
+        lambda page: page["checkpoints"][1]["state"]["state"].update(metadata={"runtime_checkpoint": {}}),
+    ):
+        Fixture.mutation = mutation
+        expect_failure("stale", lambda: transport.load_chain(2))
+    Fixture.mutation = None
+
+    def expand(page):
+        for record in page["checkpoints"]:
+            record["state"]["messages"][0]["content"] = "x" * (44 * 1024)
+
+    Fixture.mutation = expand
+    expect_failure("limit", lambda: transport.load_chain(101))
+    Fixture.mutation = None
 
     for status, reply, reason, uncertain in (
         (403, {"message": PRIVATE}, "authorization", False),

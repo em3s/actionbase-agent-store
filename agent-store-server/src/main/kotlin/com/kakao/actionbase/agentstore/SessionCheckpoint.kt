@@ -9,6 +9,8 @@ internal const val SESSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_SESSION_TOKEN
 internal const val MAX_CHECKPOINT_EVENT_BYTES = 512 * 1024
 private const val MAX_CHECKPOINT_STATE_BYTES = 128 * 1024
 private const val NANOBOT_CHECKPOINT_FORMAT = "nanobot-0.5.0-completed-v1"
+private const val NANOBOT_CHAIN_PAGE_TURNS = 16
+private const val NANOBOT_CHAIN_PAGE_BYTES = 1024 * 1024
 private const val PICOCLAW_CHECKPOINT_FORMAT = "picoclaw-0.3.1-snapshot-v1"
 private const val BROWSER_USE_CHECKPOINT_FORMAT = "browser-use-1.0.12-completed-v1"
 private val BROWSER_USE_ITEM = Regex("[0-9a-f]{16}")
@@ -152,6 +154,65 @@ internal class SessionCheckpointEndpoint(
             throw HttpFailure(409, "Native checkpoint provenance does not match a durable turn")
         }
         return checkpoints.read(id, turn, eventId, runtime, format)
+    }
+
+    fun readNanobotChain(member: String, params: Map<String, String>): Map<String, Any?> {
+        val id = positiveMemberId(member)
+        require(params.keys.all { it == "throughTurn" || it == "beforeTurn" }) { "Unknown native chain parameter" }
+        val through = chainNumber(params, "throughTurn") ?: throw IllegalArgumentException("Missing native chain anchor")
+        val before = chainNumber(params, "beforeTurn")
+        require(before == null || before in 2..through) { "Invalid native chain cursor" }
+        if (through == 0L) {
+            return mapOf("throughTurn" to through, "beforeTurn" to null, "checkpoints" to emptyList<Any>())
+        }
+
+        if (readChainStorage { turns.head(id) } < through) {
+            throw HttpFailure(503, "Native checkpoint turn is awaiting durable apply")
+        }
+        val last = before?.minus(1) ?: through
+        val first = maxOf(1L, last - NANOBOT_CHAIN_PAGE_TURNS + 1)
+        val rows = readChainStorage { turns.read(id, first, last) }
+        if (rows.size.toLong() != last - first + 1 || rows.withIndex().any { (offset, row) -> row.turn != first + offset }) {
+            throw HttpFailure(503, "Native checkpoint chain is incomplete")
+        }
+
+        val newest = mutableListOf<Map<String, Any>>()
+        // Reserve space for the response envelope and array punctuation.
+        var remaining = NANOBOT_CHAIN_PAGE_BYTES - 1024
+        for (row in rows.asReversed()) {
+            if (!conversationEventIdPattern.matches(row.eventId) || row.payload.path("runtime").textValue() != "nanobot") {
+                throw HttpFailure(503, "Native checkpoint chain provenance does not match")
+            }
+            val checkpoint = readChainStorage {
+                checkpoints.read(id, row.turn, row.eventId, "nanobot", NANOBOT_CHECKPOINT_FORMAT)
+            }
+            val size = json.writeValueAsBytes(checkpoint).size + 1
+            if (size > remaining) {
+                if (newest.isEmpty()) throw HttpFailure(413, "Native checkpoint exceeds the chain page limit")
+                break
+            }
+            newest += checkpoint
+            remaining -= size
+        }
+        val oldest = last - newest.size + 1
+        return mapOf(
+            "throughTurn" to through,
+            "beforeTurn" to oldest.takeIf { it > 1 },
+            "checkpoints" to newest.asReversed(),
+        )
+    }
+
+    private fun chainNumber(params: Map<String, String>, field: String): Long? {
+        val value = params[field] ?: return null
+        val number = value.toLongOrNull()
+        require(value.all { it in '0'..'9' } && number != null) { "Invalid native chain $field" }
+        return number
+    }
+
+    private fun <T> readChainStorage(read: () -> T): T = try {
+        read()
+    } catch (_: Exception) {
+        throw HttpFailure(503, "Native checkpoint chain is unavailable")
     }
 }
 

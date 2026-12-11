@@ -88,4 +88,6 @@ if [[ "$mode" == --all ]]; then
     ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
         python3 -B contracts/session_checkpoint.py --server "$server" \
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
+    python3 -B contracts/nanobot_chain.py --server "$server" --storage redis
+    python3 -B contracts/nanobot_chain.py --server "$server" --storage slatedb
 fi
