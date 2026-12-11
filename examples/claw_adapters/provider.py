@@ -1,9 +1,11 @@
 """Send demo model requests to an OpenAI-compatible chat completions endpoint."""
 
 from dataclasses import dataclass, field
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
+from socket import SHUT_RDWR
+from threading import Timer
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -12,6 +14,9 @@ from uuid import uuid4
 
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_EVENT_BYTES = 64 * 1024
+STREAM_SECONDS = 30
+STREAM_IDLE_SECONDS = 15
 DEFAULT_API_BASE = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-5.4-mini"
 COMPLETIONS_PATH = "/chat/completions"
@@ -83,6 +88,165 @@ def _redact(value, secret):
     return value
 
 
+def _invalid_stream():
+    return ModelError("The model API returned an invalid stream.")
+
+
+def _unique_fields(fields):
+    result = dict(fields)
+    if len(result) != len(fields):
+        raise _invalid_stream()
+    return result
+
+
+def _invalid_constant(_value):
+    raise _invalid_stream()
+
+
+def _sse_events(response):
+    size = 0
+    event = bytearray()
+    while True:
+        line = response.readline(MAX_EVENT_BYTES + 1)
+        size += len(line)
+        if size > MAX_RESPONSE_BYTES or len(line) > MAX_EVENT_BYTES:
+            raise ModelError("The model API response exceeded the demo limit.")
+        if not line.endswith(b"\n"):
+            raise _invalid_stream()
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            value = line[5:].removeprefix(b" ")
+            if len(event) + len(value) + 1 > MAX_EVENT_BYTES:
+                raise _invalid_stream()
+            event.extend(value + b"\n")
+        elif not line and event:
+            if bytes(event).strip() == b"[DONE]":
+                return
+            try:
+                frame = json.loads(event, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+            except (UnicodeError, ValueError, RecursionError):
+                raise _invalid_stream() from None
+            if not isinstance(frame, dict):
+                raise _invalid_stream()
+            event.clear()
+            yield frame
+        elif line.startswith(b"event:") and line[6:].strip() != b"message":
+            raise _invalid_stream()
+
+
+class _SecretHoldback:
+    def __init__(self, secret):
+        self.secret = secret
+        self.pending = ""
+
+    def push(self, text):
+        combined = self.pending + text
+        if self.secret in combined:
+            raise ModelError("The model API returned a response containing the credential.")
+        # Hold any suffix that could still become the credential in a later delta.
+        longest = min(len(combined), len(self.secret) - 1)
+        length = next((size for size in range(longest, 0, -1)
+                       if self.secret.startswith(combined[-size:])), 0)
+        if length:
+            self.pending = combined[-length:]
+            return combined[:-length]
+        self.pending = ""
+        return combined
+
+
+def _collect_tool(delta, tool):
+    calls = delta.get("tool_calls")
+    if not isinstance(calls, list) or len(calls) != 1:
+        raise _invalid_stream()
+    call = calls[0]
+    if (not isinstance(call, dict) or call.keys() - {"index", "id", "type", "function"}
+            or type(call.get("index")) is not int or call["index"] != 0
+            or call.get("type", "function") != "function"):
+        raise _invalid_stream()
+    function = call.get("function", {})
+    if not isinstance(function, dict) or function.keys() - {"name", "arguments"}:
+        raise _invalid_stream()
+    for field, source in (("id", call), ("name", function), ("arguments", function)):
+        fragment = source.get(field)
+        if fragment is None:
+            continue
+        if not isinstance(fragment, str):
+            raise _invalid_stream()
+        tool[field] += fragment
+        if len(tool[field]) > (512 if field == "arguments" else 128):
+            raise _invalid_stream()
+
+
+def _stream_frames(response, secret, allow_tool):
+    holdback = _SecretHoldback(secret)
+    tool = None
+    usage = None
+    reason = None
+    has_text = False
+    for frame in _sse_events(response):
+        choices = frame.get("choices")
+        if choices == []:
+            counts = frame.get("usage")
+            fields = ("prompt_tokens", "completion_tokens", "total_tokens")
+            if (reason is None or usage is not None or not isinstance(counts, dict)
+                    or any(type(counts.get(field)) is not int or not 0 <= counts[field] <= 2**53 - 1 for field in fields)):
+                raise _invalid_stream()
+            usage = {field: counts[field] for field in fields}
+            continue
+        if not isinstance(choices, list) or len(choices) != 1 or reason is not None:
+            raise _invalid_stream()
+        choice = choices[0]
+        if not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0:
+            raise _invalid_stream()
+        delta = choice.get("delta")
+        if (not isinstance(delta, dict) or delta.keys() - {"role", "content", "tool_calls", "refusal"}
+                or delta.get("role", "assistant") != "assistant" or delta.get("refusal") is not None):
+            raise _invalid_stream()
+        text = delta.get("content")
+        if text is not None:
+            if not isinstance(text, str) or (text and tool is not None):
+                raise _invalid_stream()
+            has_text |= bool(text.strip())
+            safe = holdback.push(text)
+            if safe:
+                yield {"text": safe}
+        if "tool_calls" in delta:
+            if not allow_tool:
+                raise ModelError("The model API returned an unrequested tool call.")
+            if tool is None:
+                tool = {"id": "", "name": "", "arguments": ""}
+            _collect_tool(delta, tool)
+        reason = choice.get("finish_reason")
+        if reason is not None and reason not in ("stop", "tool_calls", "length", "content_filter"):
+            raise _invalid_stream()
+    if reason is None or (reason == "tool_calls") != (tool is not None):
+        raise _invalid_stream()
+    if tool is not None:
+        if not all(tool.values()) or any(secret in value for value in tool.values()):
+            raise _invalid_stream()
+        try:
+            arguments = json.loads(tool["arguments"], object_pairs_hook=_unique_fields,
+                                   parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
+            raise _invalid_stream() from None
+        if not isinstance(arguments, dict) or secret in json.dumps(arguments, ensure_ascii=False):
+            raise _invalid_stream()
+        tool = {"id": tool["id"], "type": "function",
+                "function": {"name": tool["name"], "arguments": tool["arguments"]}}
+    elif not has_text:
+        raise ModelError("The model API did not return a text completion.")
+    if holdback.pending:
+        yield {"text": holdback.pending}
+    yield {"finishReason": reason, "toolCall": tool, "usage": usage}
+
+
+def _stop_socket(sock):
+    try:
+        sock.shutdown(SHUT_RDWR)
+    except OSError:
+        pass
+
+
 @dataclass(frozen=True)
 class LiveProvider:
     api_key: str = field(repr=False)
@@ -134,6 +298,67 @@ class LiveProvider:
             messages, stream=stream, include_usage=include_usage, trace=trace,
         )
         return content_type, data, completion["content"]
+
+    def stream_completion(self, messages, *, tools, include_usage=False, trace=None):
+        """Yield checked provider frames for the opt-in native progress path."""
+        url = self.api_base if self.api_base.endswith(COMPLETIONS_PATH) else self.api_base + COMPLETIONS_PATH
+        endpoint = urlsplit(url)
+        if not endpoint.hostname or endpoint.username is not None or endpoint.query or endpoint.fragment:
+            raise ModelError("The model API URL is invalid.")
+        if endpoint.scheme == "https":
+            connect = HTTPSConnection
+        elif endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}:
+            connect = HTTPConnection
+        else:
+            raise ModelError("The model API URL is invalid.")
+
+        started = monotonic()
+        request_id = uuid4().hex
+
+        def observe(action, **detail):
+            trace_event(trace, "live", action, model=self.model, requestId=request_id, **detail)
+
+        body = {"model": self.model, "messages": messages, "stream": True}
+        if tools:
+            body["tools"] = tools
+        if include_usage:
+            body["stream_options"] = {"include_usage": True}
+        try:
+            data = json.dumps(body, allow_nan=False).encode()
+        except (TypeError, ValueError, RecursionError):
+            raise ModelError("The model API request is invalid.") from None
+        if len(data) > MAX_RESPONSE_BYTES:
+            raise ModelError("The model API request exceeded the demo limit.")
+        observe("Request completion")
+        connection = connect(endpoint.hostname, endpoint.port, timeout=STREAM_IDLE_SECONDS)
+        timer = None
+        try:
+            connection.connect()
+            timer = Timer(max(0, STREAM_SECONDS - (monotonic() - started)), _stop_socket, (connection.sock,))
+            timer.daemon = True
+            timer.start()
+            connection.request("POST", endpoint.path, body=data, headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            })
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ModelError(f"The model API returned HTTP {response.status}.")
+                if response.headers.get_content_type() != "text/event-stream":
+                    raise _invalid_stream()
+                yield from _stream_frames(response, self.api_key, bool(tools))
+        except (HTTPException, OSError, ValueError):
+            observe("Completion failed", durationMs=round((monotonic() - started) * 1000))
+            raise ModelError("Could not stream the model API response.") from None
+        except ModelError:
+            observe("Completion failed", durationMs=round((monotonic() - started) * 1000))
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            connection.close()
+        observe("Completion received", status=200, durationMs=round((monotonic() - started) * 1000))
 
     def _request(self, messages, *, stream, include_usage=False, tools=None, trace=None):
         body = {"model": self.model, "messages": messages, "stream": stream}

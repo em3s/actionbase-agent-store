@@ -49,6 +49,8 @@ cd "$build/zeroclaw-$revision"
 export GIT_CEILING_DIRECTORIES="$build"
 git apply --check "$adapter/session.patch"
 git apply "$adapter/session.patch"
+git apply --check "$adapter/progress.patch"
+git apply "$adapter/progress.patch"
 CARGO_TARGET_DIR="$build/target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
     cargo +1.96.0 build --locked --no-default-features --features agent-runtime --bin zeroclaw
 artifact="$build/target/debug/zeroclaw"

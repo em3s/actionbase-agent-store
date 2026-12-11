@@ -159,7 +159,9 @@ A member could own multiple independent agents, each with durable state that
 survives worker replacement. Sessions would scope each agent's conversations.
 The current demo exposes member-scoped state and chat routes. An opt-in
 service-only API executes turns and reads exact receipts for completed turns.
-Live progress streaming and cancellation remain future work.
+A pinned ZeroClaw mode also streams live text and a read-only statistics
+tool result notification. The calling app owns reconnect replay. Remote
+cancellation remains outside this service profile.
 [Service API setup](examples/README.md#serve-completed-turns-to-another-service)
 
 Agent Store targets overall request throughput comparable to Actionbase's

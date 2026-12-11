@@ -1,6 +1,6 @@
 """Loopback model for demo runtimes, with optional live provider forwarding."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -256,12 +256,14 @@ def _pico_summary(body):
 @contextmanager
 def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False,
                 native_memory_context=None, tool_bridge=None, native_picoclaw=False, native_snapshot=None,
-                native_openclaw=False, native_hermes=False, native_zeroclaw=False):
+                native_openclaw=False, native_hermes=False, native_zeroclaw=False, native_live_progress=False):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     The standard path accepts role-labelled or packed demo history.
     Native snapshot adapters forward verified checkpoint messages.
     """
+    if native_live_progress and not native_zeroclaw:
+        raise ValueError("Live progress is available only for the native ZeroClaw runner.")
     history = _history(turns)
     if not isinstance(message, str) or not message.strip():
         raise ValueError("The current demo message must be nonempty text")
@@ -487,8 +489,59 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 return
             self._send(200, content_type, data)
 
+        def _relay_completion(self, body, outbound, tools):
+            options = body.get("stream_options")
+            include_usage = isinstance(options, dict) and options.get("include_usage") is True
+            model_id = body.get("model")
+            if not isinstance(model_id, str) or not model_id:
+                model_id = model
+            metadata = {"id": "chatcmpl-local-demo", "created": 0, "model": model_id,
+                        "object": "chat.completion.chunk"}
+
+            def write(data):
+                if not self._progress_started:
+                    self._progress_started = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+
+            def frame(chunk):
+                encoded = json.dumps({**metadata, **chunk}, allow_nan=False)
+                if provider.api_key in encoded or json.dumps(provider.api_key)[1:-1] in encoded:
+                    raise ModelError("The model API returned a response containing the credential.")
+                write(b"data: " + encoded.encode() + b"\n\n")
+
+            def choice(delta, reason=None):
+                frame({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
+
+            # HTTP/1.0 closes the local response on completion or failure. Do
+            # not send a terminal frame if upstream validation fails.
+            self.close_connection = True
+            with closing(provider.stream_completion(outbound, tools=tools, include_usage=include_usage,
+                                                    trace=model_trace)) as stream:
+                for event in stream:
+                    if "text" in event:
+                        if not self._progress_started:
+                            choice({"role": "assistant"})
+                        choice({"content": event["text"]})
+                        continue
+                    call = checked_call(event["toolCall"], tools) if event["toolCall"] is not None else None
+                    if not self._progress_started:
+                        choice({"role": "assistant"})
+                    if call is not None:
+                        choice({"tool_calls": [{"index": 0, **call}]})
+                    choice({}, event["finishReason"])
+                    if event["usage"] is not None and include_usage:
+                        frame({"choices": [], "usage": event["usage"]})
+                    write(b"data: [DONE]\n\n")
+
         def do_POST(self):
             nonlocal verified, rejection, provider_failure, pico_answered
+            self._progress_started = False
             if urlsplit(self.path).path != COMPLETIONS:
                 self._json(404, {"error": {"message": "Unknown demo endpoint"}})
                 return
@@ -588,6 +641,9 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                                     {"role": "tool", "tool_call_id": call["id"], "content": tool_content}]
                 tool_call = None
                 answer = reply
+                if native_live_progress and provider is not None and body.get("stream") is True:
+                    self._relay_completion(body, outbound, tools if returned is None else [])
+                    return
                 if provider is not None and not tools and returned is None:
                     options = body.get("stream_options")
                     content_type, data, _ = provider.request(
@@ -633,7 +689,14 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 # Local policy failures are deterministic. A 400 stops native SDK
                 # retries while the re-raised ModelError keeps the browser's 502.
                 status = 400 if isinstance(error, _RejectedToolRequest) else 502
-                self._json(status, {"error": {"message": str(error), "type": "model_error"}})
+                if not self._progress_started:
+                    self._json(status, {"error": {"message": str(error), "type": "model_error"}})
+                return
+            except (ConnectionError, TimeoutError):
+                if not self._progress_started:
+                    raise
+                with proof_lock:
+                    provider_failure = ModelError("The local model stream was interrupted.")
                 return
 
             requested_model = body.get("model")

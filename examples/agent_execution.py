@@ -6,20 +6,26 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+from queue import Empty, Queue
 import re
 import stat
+from threading import BoundedSemaphore, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
 from nanobot_checkpoint import MAX_CHAIN_SECONDS, _event_id, checkpoint_attachment
 from repository import RepositoryError
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
+from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
 
 
 PREFIX = "/agent-store/service/v1/scopes/"
 MAX_REQUEST_BYTES = 25 * 1024
 MAX_MESSAGE = 2000
 MAX_CURSOR = 2**63 - 1
+MAX_PROGRESS_EVENTS = 64
+MAX_PROGRESS_CHARACTERS = 16_384
+MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 ROUTE = re.compile(PREFIX + r"([a-z][a-z0-9-]{0,31})/(execute|turns/([0-9a-f]{32}))")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
@@ -107,11 +113,12 @@ def _projection(conversation, request_id, turn, *, expected_message=None):
                  "runtime": runtime, "messages": messages}
 
 
-def _execute(conversation, provider, request):
+def _execute(conversation, provider, request, *, progress=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     try:
-        receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id)
+        options = {"progress": progress} if progress is not None else {}
+        receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id, **options)
     except RepositoryError as error:
         if error.delivery_uncertain:
             return _unknown(request_id, turn)
@@ -129,15 +136,21 @@ def _execute(conversation, provider, request):
     return _projection(conversation, request_id, turn, expected_message=message)
 
 
-def create_service_handler(scopes, access, provider):
+def create_service_handler(scopes, access, provider, *, live_progress=False):
     if not scopes or provider not in {"demo", "live"}:
         raise ValueError("Service execution requires configured scopes and a model mode.")
+    if live_progress and provider != "live":
+        raise ValueError("Live progress requires a configured live model provider.")
     for conversation in scopes.values():
         if (conversation.checkpoint_runtime is None or conversation.admission is None
                 or conversation.mixed_checkpoints is not None or conversation.recovery_mode is not None):
             raise ValueError("Service execution requires admission and one fixed completed-native runtime per scope.")
         if provider == "live" and (conversation.provider is None or conversation.checkpoint_runtime == "browser-use"):
             raise ValueError("Each service scope must support the configured model mode.")
+
+    if live_progress and any(conversation.checkpoint_runtime != "zeroclaw" for conversation in scopes.values()):
+        raise ValueError("Live progress requires fixed ZeroClaw execution for every scope.")
+    streams = BoundedSemaphore(MAX_PROGRESS_STREAMS)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -159,6 +172,78 @@ def create_service_handler(scopes, access, provider):
                 self.wfile.write(encoded)
             except (ConnectionError, TimeoutError):
                 pass
+
+        def send_stream(self, events):
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    try:
+                        event, body = events.get(timeout=10)
+                    except Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        continue
+                    data = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
+                    self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("ascii"))
+                    if event == "result":
+                        return
+            except OSError:
+                # Execution and commit stay on the request thread.
+                return
+
+        def stream_execution(self, conversation, request):
+            if not streams.acquire(blocking=False):
+                return self.respond(503, {"status": "not_sent"})
+            self.close_connection = True
+            events = Queue(maxsize=MAX_PROGRESS_EVENTS + 1)
+            event_count = 0
+            remaining = MAX_PROGRESS_CHARACTERS
+            preview_closed = False
+
+            def progress(event):
+                nonlocal event_count, remaining, preview_closed
+                if preview_closed:
+                    return
+                kind = event.get("type")
+                size = 0
+                if kind == "text.delta":
+                    text = event.get("text")
+                    if not isinstance(text, str) or not text:
+                        return
+                    frame = ("text_delta", {"text": text})
+                    size = len(text)
+                elif kind == "tool.finished":
+                    name, call_id, success = (event.get(field) for field in ("name", "id", "success"))
+                    if (name != TOOL_NAME or not isinstance(call_id, str)
+                            or not _CALL_ID.fullmatch(call_id) or type(success) is not bool):
+                        return
+                    frame = ("tool_finished", {"name": name, "id": call_id, "success": success})
+                else:
+                    return
+                if event_count == MAX_PROGRESS_EVENTS or size > remaining:
+                    preview_closed = True
+                    return
+                event_count += 1
+                remaining -= size
+                events.put_nowait(frame)
+
+            writer = Thread(target=self.send_stream, args=(events,))
+            request_id, turn = request["requestId"], request["throughTurn"] + 1
+            try:
+                writer.start()
+                status, body = _unknown(request_id, turn)
+                try:
+                    status, body = _execute(conversation, provider, request, progress=progress)
+                finally:
+                    events.put_nowait(("result", {**body, "httpStatus": status}))
+                    writer.join()
+            finally:
+                streams.release()
 
         def dispatch(self):
             try:
@@ -214,6 +299,10 @@ def create_service_handler(scopes, access, provider):
                 request["message"] = message
             except (OSError, ValueError, RecursionError):
                 return self.respond(400, {"status": "not_sent"})
+            if self.headers.get_all("Accept", []) == ["text/event-stream"]:
+                if not live_progress:
+                    return self.respond(406, {"status": "not_sent"})
+                return self.stream_execution(conversation, request)
             return self.respond(*_execute(conversation, provider, request))
 
         do_GET = dispatch

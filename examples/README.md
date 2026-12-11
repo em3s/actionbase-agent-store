@@ -126,10 +126,35 @@ Configure the pinned native launcher for the selected runtime as usual.
   execution. HTTP 409 identifies a rejected or interrupted attempt.
   An interrupted response reports whether managed changes were preserved.
 
-The current profile returns final results. Live progress, cancellation, and
-product callbacks are outside this profile. Run the
+JSON execution returns a final result. Run the
 [scoped execution contract](../contracts/agent_execution.py) with
 `uv run --no-env-file contracts/agent_execution.py`.
+
+#### Preview live ZeroClaw text
+
+With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set
+`--service-live-progress --service-provider live` and configure fixed ZeroClaw
+execution for every scope. Use a live model endpoint that streams actual model
+output. Send the same authenticated POST with the exact
+`Accept: text/event-stream` header. The server still returns JSON for auth
+or input failures before execution. Without the flag, the SSE offer
+returns HTTP 406 with `status: not_sent`. An open stream uses HTTP 200 with
+`text/event-stream` and named frames with one JSON `data:` line each.
+
+| Event | JSON data |
+| --- | --- |
+| `text_delta` | `{"text":"..."}`, emitted from actual runtime text events. |
+| `tool_finished` | `{"name":"demo__conversation_stats","id":"...","success":true}`, emitted when the allowlisted native tool finishes. |
+| `result` | The existing JSON result with `httpStatus`. An accepted result follows durable verification of the turn and its private checkpoint. |
+
+Comment keepalives may occur. A stream delivers up to 64 progress frames
+and 16,384 text characters as a contiguous prefix. After either bound
+would be exceeded, the service sends only the terminal result. A broken
+connection does not cancel execution. Use the exact receipt GET to recover
+the final result after disconnect. Progress replay, remote cancellation,
+and product callbacks are outside this profile. Run the
+[progress contract](../contracts/agent_progress.py) with
+`uv run --no-env-file contracts/agent_progress.py`.
 
 ## Workspace and restart recovery
 

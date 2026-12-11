@@ -1,5 +1,6 @@
 """Run and restore a completed native ZeroClaw turn with the pinned launcher."""
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ from shutil import which
 from stat import S_ISREG
 import subprocess
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from claw_adapters.demo_tool import demo_tool_server
@@ -15,10 +16,12 @@ from claw_adapters.stub_model import openai_stub
 from nanobot_checkpoint import (
     CheckpointError, MAX_CHAIN_SECONDS, SessionCheckpointTransport, _encode, checkpoint_attachment,
 )
-from zeroclaw_snapshot import FORMAT, MAX_STATE_BYTES, TOOL_NAME, unique_fields, validate_snapshot
+from zeroclaw_snapshot import FORMAT, MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot
 
 
 MAX_NATIVE_FILE_BYTES = 256 * 1024
+MAX_PROGRESS_BYTES = 256 * 1024
+NATIVE_TIMEOUT = 30
 
 
 class ZeroClawCheckpointTransport(SessionCheckpointTransport):
@@ -66,9 +69,115 @@ def _completed(path, prior, message):
     return current[-1]["content"], state
 
 
-def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None):
+class _NativeProgress:
+    def __init__(self, callback, protected):
+        self.callback = callback
+        self.protected = tuple(dict.fromkeys(value for value in protected if value))
+        self.records = b""
+        self.text_tail = ""
+        self.calls = set()
+        self.pending = set()
+
+    def read(self, data):
+        self.records += data
+        lines = self.records.split(b"\n")
+        self.records = lines.pop()
+        for line in lines:
+            self.emit(json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields))
+
+    def emit(self, event):
+        if not isinstance(event, dict):
+            raise ValueError("Invalid ZeroClaw progress event.")
+        kind = event.get("type")
+        if kind == "text.delta":
+            self.text(event)
+            return
+        name, identity = event.get("name"), event.get("id")
+        if name != TOOL_NAME or not isinstance(identity, str) or _CALL_ID.fullmatch(identity) is None:
+            raise ValueError("Invalid ZeroClaw progress tool.")
+        if any(value in identity for value in self.protected):
+            raise ValueError("Invalid ZeroClaw progress tool.")
+        if kind == "tool.started" and event.keys() == {"type", "name", "id"} and identity not in self.calls:
+            self.calls.add(identity)
+            self.pending.add(identity)
+        elif (kind == "tool.finished" and event.keys() == {"type", "name", "id", "success"}
+              and type(event["success"]) is bool and identity in self.pending):
+            self.pending.remove(identity)
+        else:
+            raise ValueError("Invalid ZeroClaw progress tool sequence.")
+        self.callback(event)
+
+    def text(self, event):
+        text = event.get("text")
+        if event.keys() != {"type", "text"} or not isinstance(text, str) or not text:
+            raise ValueError("Invalid ZeroClaw progress text.")
+        text.encode("utf-8")
+        visible = self.text_tail + text
+        hold = 0
+        for value in self.protected:
+            if value in visible:
+                raise ValueError("Invalid ZeroClaw progress text.")
+            for count in range(min(len(value) - 1, len(visible)), hold, -1):
+                if visible.endswith(value[:count]):
+                    hold = count
+                    break
+        self.text_tail = visible[-hold:] if hold else ""
+        if len(visible) > hold:
+            self.callback({"type": "text.delta", "text": visible[:-hold] if hold else visible})
+
+
+def _run_with_progress(argv, *, cwd, env, path, progress, protected):
+    events = _NativeProgress(progress, protected)
+    deadline = monotonic() + NATIVE_TIMEOUT
+    with ExitStack() as resources:
+        child = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=cwd, env={**env, "ZEROCLAW_NATIVE_PROGRESS": "1"},
+        )
+        stream, consumed = None, 0
+        try:
+            while True:
+                if monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(argv, NATIVE_TIMEOUT)
+                status = child.poll()
+                if stream is None:
+                    try:
+                        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        resources.callback(os.close, descriptor)
+                        if not S_ISREG(os.fstat(descriptor).st_mode):
+                            raise ValueError("Invalid ZeroClaw progress file.")
+                        stream = descriptor
+                if stream is not None:
+                    data = os.read(stream, min(65536, MAX_PROGRESS_BYTES - consumed + 1))
+                    if data:
+                        consumed += len(data)
+                        if consumed > MAX_PROGRESS_BYTES:
+                            raise ValueError("ZeroClaw progress exceeds its size limit.")
+                        events.read(data)
+                        continue
+                if status is not None:
+                    if status:
+                        raise subprocess.CalledProcessError(status, argv)
+                    if stream is None or events.records or events.pending:
+                        raise ValueError("Invalid ZeroClaw progress file.")
+                    return
+                sleep(0.02)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
+def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None,
+                      progress=None):
+    """Run a completed turn, optionally observing provisional native progress."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("ZeroClaw requires a nonempty user message.")
+    if progress is not None and not callable(progress):
+        raise ValueError("ZeroClaw progress requires a callback.")
     if prior is not None:
         validate_snapshot(prior)
     command = which(executable)
@@ -90,10 +199,11 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
             "XDG_DATA_HOME": str(home / ".local" / "share"),
             "XDG_CACHE_HOME": str(home / ".cache"),
         }
+        live_options = {"native_live_progress": True} if progress is not None else {}
         try:
             with (
                 openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
-                            native_zeroclaw=True, native_snapshot=prior) as model_url,
+                            native_zeroclaw=True, native_snapshot=prior, **live_options) as model_url,
                 demo_tool_server(turns, trace, native_name=TOOL_NAME) as tool_url,
             ):
                 (config / "config.toml").write_text(f'''schema_version = 4
@@ -133,12 +243,19 @@ mcp_bundles = ["demo"]
 [agents.demo.memory]
 backend = "none"
 ''', encoding="utf-8")
-                subprocess.run(
-                    [str(Path(command).resolve()), "--config-dir", str(config), "agent", "--agent", "demo",
-                     "--session-state-file", str(path), "--message=" + message],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    cwd=scratch, env=env, timeout=30, check=True,
-                )
+                argv = [str(Path(command).resolve()), "--config-dir", str(config), "agent", "--agent", "demo",
+                        "--session-state-file", str(path), "--message=" + message]
+                if progress is None:
+                    subprocess.run(
+                        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        cwd=scratch, env=env, timeout=NATIVE_TIMEOUT, check=True,
+                    )
+                else:
+                    protected = (str(root), str(root.resolve()), provider.api_key if provider is not None else "")
+                    _run_with_progress(
+                        argv, cwd=scratch, env=env, path=path.with_suffix(".events.jsonl"),
+                        progress=progress, protected=protected,
+                    )
                 reply, state = _completed(path, prior, message)
                 exported = _encode(state)
                 if str(root).encode() in exported or (

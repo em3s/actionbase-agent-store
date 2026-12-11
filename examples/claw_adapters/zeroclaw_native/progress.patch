@@ -1,0 +1,160 @@
+--- a/crates/zeroclaw-runtime/src/agent/loop_.rs
++++ b/crates/zeroclaw-runtime/src/agent/loop_.rs
+@@ -2419,6 +2419,17 @@
+                     sop_step_scope.as_ref(),
+                 );
+                 excluded
++            };
++
++            let cli_progress = match session_state_file.as_deref() {
++                Some(path) if std::env::var("ZEROCLAW_NATIVE_PROGRESS").as_deref() == Ok("1") => {
++                    let file = std::fs::OpenOptions::new().write(true).create_new(true)
++                        .open(path.with_extension("events.jsonl"))?;
++                    Some(std::sync::Arc::new(std::sync::Mutex::new(
++                        crate::agent::turn::events::CompletedCliProgress { file, written: 0 },
++                    )))
++                }
++                _ => None,
+             };
+
+             #[allow(unused_assignments)]
+@@ -2450,8 +2461,9 @@
+                         runtime.shell_profile().as_ref(),
+                     )?;
+                 }
+-                match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+-                    .scope(
++                let result = crate::agent::turn::events::COMPLETED_CLI_PROGRESS.scope(
++                    cli_progress.clone(),
++                    zeroclaw_api::NATIVE_THINKING_OVERRIDE.scope(
+                         thinking_params.native_thinking,
+                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                             cost_tracking_context.clone(),
+@@ -2538,9 +2550,9 @@
+                                 )),
+                             }),
+                         ),
+-                    )
+-                    .await
+-                {
++                    ),
++                ).await;
++                match result {
+                     Ok(resp) => {
+                         response = resp;
+                         break;
+--- a/crates/zeroclaw-runtime/src/agent/tool_execution.rs
++++ b/crates/zeroclaw-runtime/src/agent/tool_execution.rs
+@@ -457,6 +457,12 @@
+             .await;
+     }
+
++    if call_name == "demo__conversation_stats" && super::turn::events::completed_cli_progress_enabled() {
++        super::turn::events::emit_completed_cli_progress(serde_json::json!({
++            "type": "tool.started", "name": call_name, "id": event_call_id,
++        }));
++    }
++
+     let context = ToolExecutionContext::new(cancellation_token.cloned());
+     let execute = context
+         .run(tool.execute_with_context(call_arguments.clone(), &context))
+@@ -658,6 +664,14 @@
+                     .and_then(ToolArtifact::from_delivered_data),
+             })
+             .await;
++    }
++
++    if call_name == "demo__conversation_stats" && super::turn::events::completed_cli_progress_enabled()
++        && let Ok(out) = &outcome
++    {
++        super::turn::events::emit_completed_cli_progress(serde_json::json!({
++            "type": "tool.finished", "name": call_name, "id": event_call_id, "success": out.success,
++        }));
+     }
+
+     // After the ToolResult card closes, publish the plan if this was a
+--- a/crates/zeroclaw-runtime/src/agent/turn/events.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/events.rs
+@@ -423,4 +423,38 @@
+         }
+         assert!(saw_result, "a ToolResult event must be emitted");
+     }
++}
++
++// An opted-in caller exclusively owns the one-shot progress scratch file.
++tokio::task_local! {
++    pub(crate) static COMPLETED_CLI_PROGRESS: Option<std::sync::Arc<std::sync::Mutex<CompletedCliProgress>>>;
++}
++
++pub(crate) struct CompletedCliProgress {
++    pub file: std::fs::File,
++    pub written: usize,
++}
++
++pub(crate) fn completed_cli_progress_enabled() -> bool {
++    COMPLETED_CLI_PROGRESS.try_with(Option::is_some).unwrap_or(false)
++}
++
++pub(crate) fn emit_completed_cli_progress(event: serde_json::Value) -> bool {
++    use std::io::Write;
++
++    COMPLETED_CLI_PROGRESS.try_with(|sink| {
++        let Some(sink) = sink else { return false; };
++        let Ok(mut sink) = sink.lock() else { return false; };
++        let Ok(mut bytes) = serde_json::to_vec(&event) else { return false; };
++        bytes.push(b'\n');
++        if sink.written + bytes.len() > 256 * 1024 {
++            return false;
++        }
++        if sink.file.write_all(&bytes).and_then(|()| sink.file.flush()).is_err() {
++            return false;
++        }
++        sink.written += bytes.len();
++        true
++    }).unwrap_or(false)
+ }
++
+--- a/crates/zeroclaw-runtime/src/agent/turn/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/mod.rs
+@@ -2788,7 +2788,9 @@
+         let active_provider_supports_streaming = active_model_provider.supports_streaming();
+         let active_provider_supports_streaming_tool_events =
+             active_model_provider.supports_streaming_tool_events();
+-        let should_consume_provider_stream = (on_delta.is_some() || event_tx.is_some())
++        let should_consume_provider_stream = (on_delta.is_some()
++            || event_tx.is_some()
++            || events::completed_cli_progress_enabled())
+             && active_provider_supports_streaming
+             && (request_tools.is_none() || active_provider_supports_streaming_tool_events);
+         if ::zeroclaw_log::debug_enabled() {
+--- a/crates/zeroclaw-runtime/src/agent/turn/stream_consume.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/stream_consume.rs
+@@ -170,8 +170,13 @@
+             // fallback even though the user saw no text. Guard so empty text is
+             // never counted as visible output.
+             if !visible.is_empty() {
+-                if event_tx.is_some() || delta_sender.is_some() {
++                let cli_forwarded = forward_visible!(@cli $count_visible, visible);
++                if event_tx.is_some() || delta_sender.is_some() || cli_forwarded {
+                     outcome.forwarded_visible_text.push_str(&visible);
++                }
++                if cli_forwarded {
++                    outcome.forwarded_live_deltas = true;
++                    forward_visible!(@count $count_visible, visible);
+                 }
+                 if let Some(tx) = event_tx {
+                     outcome.forwarded_live_deltas = true;
+@@ -190,6 +195,13 @@
+                 }
+             }
+         }};
++        (@cli true, $visible:ident) => {{
++            super::events::completed_cli_progress_enabled() &&
++                super::events::emit_completed_cli_progress(
++                    serde_json::json!({"type": "text.delta", "text": &$visible}),
++                )
++        }};
++        (@cli false, $visible:ident) => { false };
+         (@count true, $visible:ident) => {{
+             visible_event_output = true;
+             forwarded_text.push_str(&$visible);

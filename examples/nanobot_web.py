@@ -710,7 +710,7 @@ class Conversation:
             "tools": tools,
         }
 
-    def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None):
+    def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None, *, progress=None):
         if runtime is None:
             runtime = self.checkpoint_runtime or "nanobot"
         if self.mixed_checkpoints is not None and runtime not in MIXED_NATIVE_FORMATS:
@@ -754,7 +754,7 @@ class Conversation:
                 if self.admission is None:
                     result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
                 else:
-                    result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id)
+                    result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id, progress=progress)
                 observed["status"] = 202
                 return result
 
@@ -799,7 +799,7 @@ class Conversation:
         return native_state, history, workspace_state, native_gap
 
     def execute_turn(self, message, turn_number, runtime, provider_mode, provider, request_id,
-                     prepared, write_workspace, *, write_memory=None, admitted_attempt=None):
+                     prepared, write_workspace, *, write_memory=None, admitted_attempt=None, progress=None):
         native_state, history, workspace_state, native_gap = prepared
         workspace_receipt = None
         completed_turn = None
@@ -839,7 +839,7 @@ class Conversation:
                     access = (WorkspaceAccess(self.read_workspace, write_workspace)
                               if StorageProfile.WORKSPACE in adapter.requirements else None)
                     result = adapter.run(RuntimeTurn(message, history, native_state, provider,
-                                                     runtime_trace, workspace, workspace_access=access))
+                                                     runtime_trace, workspace, workspace_access=access, progress=progress))
                     event_id, payload = result.event_id, result.payload
                     workspace_receipt, completed_turn = result.workspace_receipt, result.checkpoint
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
@@ -880,7 +880,7 @@ class Conversation:
             "payload": event_payload,
         }, workspace_receipt, completed_turn
 
-    def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id):
+    def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *, progress=None):
         # Keep existing fingerprints for ordinary and read recovery requests.
         mode = "live:recover-write" if self.recovery_mode == "write" else provider_mode
         identity = {"requestId": request_id, "inputHash": request_fingerprint(message, runtime, mode)}
@@ -929,7 +929,7 @@ class Conversation:
                             message, turn_number, runtime, provider_mode, provider, request_id, prepared,
                             writes.workspace if self.recovery_mode != "write" else None,
                             write_memory=writes.memory if self.recovery_mode != "write" else None,
-                            admitted_attempt=attempt,
+                            admitted_attempt=attempt, progress=progress,
                         )
                 except Exception as error:
                     failure = error
@@ -1354,6 +1354,8 @@ def main():
                         help="Require Basic credentials from a private JSON file for the configured members.")
     parser.add_argument("--service-auth-file", type=Path, metavar="FILE",
                         help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
+    parser.add_argument("--service-live-progress", action="store_true",
+                        help="Allow opt-in SSE text previews for the fixed ZeroClaw service.")
     parser.add_argument("--service-provider", choices=("demo", "live"),
                         help="Model mode for the service-only Agent execution listener (default: demo).")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
@@ -1389,6 +1391,8 @@ def main():
     native_requested = bool(args.native_runtime or bindings)
     if args.service_provider is not None and args.service_auth_file is None:
         parser.error("--service-provider requires --service-auth-file")
+    if args.service_live_progress and (args.service_auth_file is None or args.service_provider != "live"):
+        parser.error("--service-live-progress requires --service-auth-file and --service-provider live")
     if args.service_auth_file is not None:
         if args.tenant_auth_file is not None or args.mixed_native or args.recovery_mode is not None:
             parser.error("--service-auth-file requires fixed completed-native execution without browser authentication")
@@ -1489,7 +1493,8 @@ def main():
             access = ServiceAccess.from_file(args.service_auth_file, scopes, reserved_tokens=(
                 os.getenv(TOKEN_ENV), os.getenv(ADMISSION_TOKEN_ENV), provider.api_key if provider else None,
             ))
-            handler = create_service_handler(scopes, access, args.service_provider or "demo")
+            handler = create_service_handler(scopes, access, args.service_provider or "demo",
+                                             live_progress=args.service_live_progress)
         except ValueError as error:
             parser.error(str(error))
     else:
