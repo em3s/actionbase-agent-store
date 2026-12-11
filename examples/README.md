@@ -346,6 +346,37 @@ from [Runtime setup](#runtime-setup). In model-backed mode, its `memory_get`
 reads line excerpts and its `write` and `edit` tools update the managed
 `USER.md` and `MEMORY.md` documents.
 
+### Resume completed Hermes Agent sessions
+
+Build the [Hermes Agent v1.0.0 launcher](claw_adapters/hermes_native/README.md)
+with `uv` and a GIL-enabled CPython 3.14. The build verifies the upstream
+source archive by SHA-256 and installs from its lockfile.
+
+```sh
+hermes_native_dir="$(mktemp -d)/hermes"
+examples/claw_adapters/hermes_native/build.sh "$hermes_native_dir"
+```
+
+Start with a fresh member and reuse it after restart. For Actionbase, start
+[Agent Store](../README.md#example-save-a-nanobot-turn) and set the same
+private `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` on Agent Store and the demo.
+For PostgreSQL, use the [database setup](#run-with-postgresql).
+
+```sh
+uv run --no-env-file examples/nanobot_web.py --member-id 606 \
+  --native-runtime hermes --runtime "hermes=$hermes_native_dir/hermes-native"
+
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 606 \
+  --native-runtime hermes --runtime "hermes=$hermes_native_dir/hermes-native"
+```
+
+Each turn uses a fresh Hermes process. The private checkpoint carries its
+native session ID and up to 256 messages and 128 KiB of completed text
+history, including `conversation_stats` calls and results. The fixed mode
+exposes only that read-only tool. Use the standard Hermes adapter for
+[managed memory](#save-memory-from-a-runtime).
+
 ### Run the Browser Use catalog
 
 Install Google Chrome and prepare a Python environment for the pinned runner.

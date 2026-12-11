@@ -644,6 +644,27 @@ The PostgreSQL branch checks that its unusable Actionbase origin receives
 no traffic. If the Playwright installation lacks a bundled Node.js,
 set `PLAYWRIGHT_NODEJS_PATH` to an installed Node.js executable.
 
+### Native Hermes Agent checkpoints
+
+Build the [pinned Hermes runner](../examples/README.md#resume-completed-hermes-agent-sessions).
+Configure the [Actionbase test services](#external-kafka-worker) and set
+`ACTIONBASE_DEMO_POSTGRES_DSN` to an
+[isolated test database](../examples/README.md#run-with-postgresql).
+
+```sh
+uv run --no-env-file contracts/hermes_native_browser.py --layout both \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --runner "$hermes_native_dir/hermes-native" \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 --browser-channel chrome
+```
+
+The fixture runs standalone and shared demos on each backend. It invokes
+the native `conversation_stats` tool once per member. After restarting
+the demo and browser, it checks that the next model request receives the
+exact private result without another tool call. It also checks member
+isolation, matching transcripts, and zero Actionbase traffic in PostgreSQL
+mode.
+
 ### Browser Use on Actionbase and PostgreSQL
 
 Install Chrome and the pinned Browser Use interpreter using the

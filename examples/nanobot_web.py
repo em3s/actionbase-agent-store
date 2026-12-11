@@ -38,6 +38,7 @@ from nanobot.webui.session_identity import webui_session_key
 
 from browser_use_checkpoint import BrowserUseCheckpointTransport, run_snapshot_turn as run_browser_use_turn, validate_prompt
 from demo_markdown import format_history
+from hermes_checkpoint import HermesCheckpointTransport, run_snapshot_turn as run_hermes_native_turn
 from mixed_checkpoint import FORMATS as MIXED_NATIVE_FORMATS, MixedCheckpointTransport
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
 from nanobot_inflight import (
@@ -97,6 +98,7 @@ RUNTIME_NAMES = {
 CHECKPOINT_TRANSPORTS = {
     "nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport,
     "openclaw": OpenClawCheckpointTransport, "browser-use": BrowserUseCheckpointTransport,
+    "hermes": HermesCheckpointTransport,
 }
 RUNTIME_TOOL_CAPABILITIES = {
     "nanobot": ("conversation_stats", ("live",)),
@@ -617,7 +619,7 @@ class Conversation:
         if live_enabled:
             if name == "nanobot":
                 tools = FILE_TOOL_INVENTORY[:1] if self.inflight_checkpoint is not None else tools + FILE_TOOL_INVENTORY
-            elif name == "hermes":
+            elif name == "hermes" and self.checkpoint_runtime != "hermes":
                 tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
             elif name == "openclaw" and self.checkpoint_runtime != "openclaw":
                 tools.extend({**spec, "nativeName": openclaw_memory.NATIVE_NAMES[spec["name"]], "providers": ["live"]}
@@ -703,7 +705,7 @@ class Conversation:
                         restored["checkpointTurn"] = plan.checkpoint_turn
                         if runtime == "nanobot":
                             restored["gapMessages"] = len(native_gap)
-                    elif runtime in {"picoclaw", "openclaw", "browser-use"}:
+                    elif runtime in {"picoclaw", "openclaw", "hermes", "browser-use"}:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
                         native_state = self.checkpoints.load_chain(turn_number - 1)
@@ -712,6 +714,8 @@ class Conversation:
                         restored["hasSummary"] = native_state is not None and bool(native_state["summary"])
                     elif runtime == "openclaw":
                         restored["restoredEntries"] = len(native_state["entries"]) if native_state is not None else 0
+                    elif runtime == "hermes":
+                        restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
                     elif runtime == "browser-use":
                         restored["stage"] = native_state["task"]["stage"] if native_state is not None else "new"
                     else:
@@ -772,6 +776,12 @@ class Conversation:
                 elif self.checkpoint_runtime == "openclaw":
                     _, executable = self.external_runtimes[runtime]
                     event_id, payload, workspace_receipt, completed_turn = run_openclaw_native_turn(
+                        message, history, executable, prior=native_state, provider=provider,
+                        trace=runtime_trace, workspace=workspace,
+                    )
+                elif self.checkpoint_runtime == "hermes":
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt, completed_turn = run_hermes_native_turn(
                         message, history, executable, prior=native_state, provider=provider,
                         trace=runtime_trace, workspace=workspace,
                     )
@@ -1326,6 +1336,8 @@ def main():
         parser.error("Native PicoClaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
     if "openclaw" in selected_runtimes and "openclaw" not in runtimes:
         parser.error("Native OpenClaw requires --runtime openclaw=EXECUTABLE with the pinned session runner")
+    if "hermes" in selected_runtimes and "hermes" not in runtimes:
+        parser.error("Native Hermes requires --runtime hermes=EXECUTABLE with the pinned session runner")
     if "browser-use" in selected_runtimes:
         executable = which(str(args.browser_use_python.expanduser())) if args.browser_use_python is not None else None
         if not executable:

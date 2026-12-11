@@ -118,11 +118,13 @@ selection after restart on either backend.
 [Browser parity contract](contracts/backend_parity_browser.py) ·
 [Browser Use contract](contracts/README.md#browser-use-on-actionbase-and-postgresql)
 
-The fixed OpenClaw 2026.12.7 mode restores the completed read-only
-conversation statistics tool result from a private checkpoint after restart
-on either backend.
+The fixed OpenClaw 2026.12.7 and Hermes Agent v1.0.0 modes restore a
+completed read-only conversation statistics tool result from a private
+checkpoint after restart on either backend.
 [OpenClaw setup](examples/README.md#resume-completed-openclaw-sessions) ·
-[Native checkpoint contract](contracts/README.md#native-openclaw-checkpoints) ·
+[Hermes Agent setup](examples/README.md#resume-completed-hermes-agent-sessions) ·
+[OpenClaw contract](contracts/README.md#native-openclaw-checkpoints) ·
+[Hermes Agent contract](contracts/README.md#native-hermes-agent-checkpoints) ·
 [Runtime capability matrix](examples/runtime-capabilities.md)
 
 ## Example: save a nanobot turn

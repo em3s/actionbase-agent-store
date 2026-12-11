@@ -7,6 +7,7 @@ import re
 from time import monotonic
 
 from browser_use_checkpoint import BrowserUseCheckpointTransport
+from hermes_checkpoint import HermesCheckpointTransport
 from openclaw_checkpoint import OpenClawCheckpointTransport
 from claw_adapters.picoclaw_snapshot import MAX_STATE_BYTES
 from mixed_checkpoint import FORMATS, MAX_PAGE_BYTES, MAX_PAGE_TURNS, restore_mixed_tail
@@ -250,6 +251,10 @@ class _PostgresOpenClawCheckpoints(_PostgresCheckpointReads, OpenClawCheckpointT
     pass
 
 
+class _PostgresHermesCheckpoints(_PostgresCheckpointReads, HermesCheckpointTransport):
+    pass
+
+
 def postgres_checkpoints(repository, runtime):
     if runtime == "nanobot":
         return _PostgresNanobotCheckpoints(repository)
@@ -259,4 +264,6 @@ def postgres_checkpoints(repository, runtime):
         return _PostgresBrowserUseCheckpoints(repository)
     if runtime == "openclaw":
         return _PostgresOpenClawCheckpoints(repository)
+    if runtime == "hermes":
+        return _PostgresHermesCheckpoints(repository)
     raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")

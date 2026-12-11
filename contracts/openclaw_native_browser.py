@@ -41,7 +41,12 @@ COLD_REPLY = "The original native stats result was recovered."
 LABELS = ("alpha", "beta")
 
 
-class OpenClawBrowser(HeterogeneousBrowser):
+class NativeStatsBrowser(HeterogeneousBrowser):
+    runtime_name = RUNTIME
+    checkpoint_format = FORMAT
+    tool_name = TOOL
+    runtime_label = "OpenClaw"
+
     def __init__(self, args, logs, backend):
         super().__init__(args, logs)
         self.backend = backend
@@ -59,7 +64,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
         deps = [] if self.actionbase else ["--with", "psycopg[binary]==3.3.10"]
         command = ["uv", "run", "--no-env-file", *deps, "examples/nanobot_web.py", "--backend", self.backend,
                    "--base-url", self.origin, "--port", str(self.demo_port), "--tenant-auth-file", str(auth_path),
-                   "--native-runtime", RUNTIME, "--runtime", f"{RUNTIME}={self.runner}", *routes]
+                   "--native-runtime", self.runtime_name, "--runtime", f"{self.runtime_name}={self.runner}", *routes]
         path = self.logs / f"{self.demo_port}-{phase}.log"
         try:
             with path.open("wb") as log:
@@ -67,7 +72,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
                 try:
                     def ready():
                         if process.poll() is not None:
-                            raise AssertionError(f"OpenClaw demo exited at startup, see {path}")
+                            raise AssertionError(f"{self.runtime_label} demo exited at startup, see {path}")
                         try:
                             with urlopen(ready_url, timeout=2) as response:
                                 return response.status == 200
@@ -76,7 +81,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
                         except (URLError, TimeoutError):
                             return False
 
-                    eventually("native OpenClaw host startup", ready)
+                    eventually(f"native {self.runtime_label} host startup", ready)
                     yield
                 finally:
                     if process.poll() is None:
@@ -91,8 +96,8 @@ class OpenClawBrowser(HeterogeneousBrowser):
 
     def read_private(self, client, row):
         if self.actionbase:
-            self.checkpoint(client, row, RUNTIME, 401, authorized=False)
-            return self.checkpoint(client, row, RUNTIME, 200)
+            self.checkpoint(client, row, self.runtime_name, 401, authorized=False)
+            return self.checkpoint(client, row, self.runtime_name, 200)
         import psycopg
 
         with psycopg.connect(os.environ[DSN_ENV]) as database:
@@ -104,11 +109,18 @@ class OpenClawBrowser(HeterogeneousBrowser):
             ).fetchone()
         assert record is not None, "private SQL checkpoint missing"
         runtime, format_name, state, digest = record
-        expect((runtime, format_name), (RUNTIME, FORMAT), "private checkpoint SQL type")
+        expect((runtime, format_name), (self.runtime_name, self.checkpoint_format), "private checkpoint SQL type")
         expect(sha256(state).digest() == digest, True, "private checkpoint integrity")
         return json.loads(state)
 
-    def run_openclaw(self, *, shared):
+    @staticmethod
+    def native_results(state):
+        for entry in state["entries"]:
+            message = entry.get("message", {})
+            if message.get("role") == "toolResult":
+                yield message["toolCallId"], "\n".join(block["text"] for block in message["content"])
+
+    def run_browser(self, *, shared):
         first = {alias: f"Use the native stats tool for {alias}." for alias in LABELS}
         follow = {alias: f"Recover the original native stats evidence for {alias}." for alias in LABELS}
         arguments = {alias: {"last_n": number} for number, alias in enumerate(LABELS, start=1)}
@@ -121,7 +133,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
             calls = [call for row in messages for call in row.get("tool_calls") or ()]
             results = [row for row in messages if row["role"] == "tool"]
             expect([(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls],
-                   [(NATIVE_ID, TOOL, arguments[alias])], "exactly one original native assistant call")
+                   [(NATIVE_ID, self.tool_name, arguments[alias])], "exactly one original native assistant call")
             expect([row["tool_call_id"] for row in results], [NATIVE_ID], "exactly one original native tool result")
             return results[0]["content"]
 
@@ -134,7 +146,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
             names = [entry["function"]["name"] for entry in request.get("tools") or ()]
             if user == follow[alias]:
                 expect(historical(rows, alias) == saved_results[alias], True, "cold provider receives exact original MCP result")
-                expect(names, [TOOL], "only read-only stats remain available on a resumed turn")
+                expect(names, [self.tool_name], "only read-only stats remain available on a resumed turn")
                 return completion(COLD_REPLY)
             if any(row["role"] == "tool" for row in rows):
                 result = historical(rows, alias)
@@ -143,12 +155,12 @@ class OpenClawBrowser(HeterogeneousBrowser):
                        "the actual read-only MCP returned its conversation statistics")
                 saved_results[alias] = result
                 return completion(FIRST_REPLY)
-            expect(names, [TOOL], "the sole advertised native capability is read-only stats")
-            return tool_call(PROVIDER_ID, TOOL, arguments[alias])
+            expect(names, [self.tool_name], "the sole advertised native capability is read-only stats")
+            return tool_call(PROVIDER_ID, self.tool_name, arguments[alias])
 
         if self.actionbase:
             self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
-        worker_scope = self.worker(self.token, "openclaw", batch_size=16) if self.actionbase else nullcontext((None, None))
+        worker_scope = self.worker(self.token, self.runtime_name, batch_size=16) if self.actionbase else nullcontext((None, None))
         labels = LABELS if shared else LABELS[:1]
         with worker_scope as (worker, _), unused_actionbase() as (unused, unexpected), model_fixture(respond) as (provider, requests), sync_playwright() as playwright:
             env = {key: value for key, value in os.environ.items()
@@ -198,7 +210,7 @@ class OpenClawBrowser(HeterogeneousBrowser):
                                 page.locator("#message").fill((first, follow)[step][alias])
                                 with page.expect_response(client.demo_url + "/api/turns", timeout=50_000) as event:
                                     page.locator("#message").press("Enter")
-                                expect(event.value.status, 202, "native OpenClaw completed HTTP turn")
+                                expect(event.value.status, 202, f"native {self.runtime_label} completed HTTP turn")
                                 offset += 1
                                 if self.actionbase:
                                     self.wait_offset(offset, worker)
@@ -210,14 +222,14 @@ class OpenClawBrowser(HeterogeneousBrowser):
                                 rows = state["turns"]
                                 expect([row["payload"]["requestId"] for row in rows], list(request_ids[:step + 1]),
                                        "the same per-phase ID is independently scoped")
-                                expect([row["payload"]["runtime"] for row in rows], [RUNTIME] * (step + 1), "fixed OpenClaw native route")
+                                expect([row["payload"]["runtime"] for row in rows], [self.runtime_name] * (step + 1), "fixed native runtime route")
                                 private = self.read_private(client, rows[-1])
-                                expect(private["format"], FORMAT, "typed native full snapshot")
-                                result = [entry["message"] for entry in private["entries"]
-                                          if entry.get("message", {}).get("role") == "toolResult"]
-                                expect([row["toolCallId"] for row in result], [NATIVE_ID], "one historical tool result in durable snapshot")
-                                expect("\n".join(block["text"] for block in result[0]["content"]) == saved_results[alias],
-                                       True, "durable checkpoint retains exact provider tool-result text")
+                                expect(private["format"], self.checkpoint_format, "typed native full snapshot")
+                                results = list(self.native_results(private))
+                                expect([call_id for call_id, _ in results], [NATIVE_ID],
+                                       "one historical tool result in durable snapshot")
+                                expect(results[0][1] == saved_results[alias], True,
+                                       "durable checkpoint retains exact provider tool-result text")
                                 trace = page.request.get(client.demo_url + f"/api/trace?turn={step + 1}").json()
                                 events = [event for turn in trace["turns"] for event in turn["events"]]
                                 expect(sum(event.get("action") == "tool.call" for event in events), 0 if step else 1,
@@ -239,10 +251,11 @@ class OpenClawBrowser(HeterogeneousBrowser):
         return displays
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_matrix(contract=NativeStatsBrowser):
+    label = contract.runtime_label
+    parser = argparse.ArgumentParser(description=f"Verify cold {label} tool continuation on Actionbase and PostgreSQL.")
     parser.add_argument("--server", required=True, type=Path)
-    parser.add_argument("--runner", required=True, type=Path, help="Pinned detached OpenClaw native launcher")
+    parser.add_argument("--runner", required=True, type=Path, help=f"Pinned {label} native launcher")
     parser.add_argument("--kafka-bin", required=True, type=Path)
     parser.add_argument("--bootstrap", default="127.0.0.1:19092")
     parser.add_argument("--store-port", type=int, default=29657)
@@ -254,22 +267,22 @@ def main():
     if not os.getenv(DSN_ENV):
         parser.error(f"set {DSN_ENV} to an isolated PostgreSQL database")
     if not os.access(args.runner, os.X_OK) or not os.access(args.server, os.X_OK):
-        parser.error("supply executable Agent Store and OpenClaw launchers")
-    FORMATS[RUNTIME] = FORMAT
-    logs = Path(mkdtemp(prefix="agent-store-openclaw-native-browser-"))
+        parser.error(f"supply executable Agent Store and {label} launchers")
+    FORMATS[contract.runtime_name] = contract.checkpoint_format
+    logs = Path(mkdtemp(prefix=f"agent-store-{contract.runtime_name}-native-browser-"))
     print(f"Logs: {logs}", flush=True)
     output = {}
     for layout in ("shared", "standalone") if args.layout == "both" else (args.layout,):
         for backend in ("actionbase", "postgres"):
             directory = logs / f"{layout}-{backend}"
             directory.mkdir()
-            output[layout, backend] = OpenClawBrowser(args, directory, backend).run_openclaw(shared=layout == "shared")
-        expect(output[layout, "actionbase"], output[layout, "postgres"], "both backends display identical OpenClaw dialogue")
+            output[layout, backend] = contract(args, directory, backend).run_browser(shared=layout == "shared")
+        expect(output[layout, "actionbase"], output[layout, "postgres"], f"both backends display identical {label} dialogue")
     if args.layout == "both":
         expect(output["standalone", "actionbase"]["alpha"], output["shared", "actionbase"]["alpha"],
-               "standalone and shared display the same OpenClaw dialogue")
-    print(f"Native OpenClaw Browser parity passed on Actionbase and PostgreSQL ({args.layout}).")
+               f"standalone and shared display the same {label} dialogue")
+    print(f"Native {label} browser parity passed on Actionbase and PostgreSQL ({args.layout}).")
 
 
 if __name__ == "__main__":
-    main()
+    run_matrix()

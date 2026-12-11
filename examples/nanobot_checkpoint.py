@@ -10,6 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import browser_use_runtime
+import hermes_snapshot
 import openclaw_snapshot
 from claw_adapters import picoclaw_snapshot
 from nanobot_session import (
@@ -94,6 +95,14 @@ def checkpoint_attachment(runtime, state):
     elif runtime == "browser-use":
         _browser_use_snapshot(state)
         format_name = browser_use_runtime.FORMAT
+    elif runtime == "hermes":
+        try:
+            hermes_snapshot.validate_snapshot(state)
+        except OverflowError:
+            raise CheckpointError(413, "limit", "The native Hermes checkpoint exceeds its size limit.") from None
+        except (TypeError, ValueError, RecursionError):
+            raise CheckpointError(502, "invalid", "Invalid native Hermes checkpoint data.") from None
+        format_name = hermes_snapshot.FORMAT
     elif runtime == "openclaw":
         try:
             openclaw_snapshot.validate_snapshot(state)

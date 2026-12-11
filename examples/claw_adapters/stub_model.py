@@ -9,6 +9,7 @@ from threading import Lock, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from hermes_snapshot import TOOL_NAME as HERMES_STATS_TOOL, provider_context as hermes_provider_context
 from openclaw_snapshot import TOOL_NAME as OPENCLAW_TOOL_NAME, TOOLS as OPENCLAW_TOOLS
 
 from .demo_tool import DESCRIPTION, PARAMETERS, TOOL_NAMES, conversation_stats
@@ -254,11 +255,11 @@ def _pico_summary(body):
 @contextmanager
 def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False,
                 native_memory_context=None, tool_bridge=None, native_picoclaw=False, native_snapshot=None,
-                native_openclaw=False):
+                native_openclaw=False, native_hermes=False):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     The standard path accepts role-labelled or packed demo history.
-    Native PicoClaw and OpenClaw forward verified checkpoint messages.
+    Native PicoClaw, OpenClaw, and Hermes forward verified checkpoint messages.
     """
     history = _history(turns)
     if not isinstance(message, str) or not message.strip():
@@ -269,7 +270,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     openclaw_prior = _openclaw_prior(native_snapshot) if native_openclaw else []
     pico_prior = _pico_messages(native_snapshot["messages"], snapshot=True) if native_picoclaw and native_snapshot else []
     pico_summary = native_snapshot["summary"] if native_picoclaw and native_snapshot else ""
-    native_session = native_picoclaw or native_openclaw
+    native_session = native_picoclaw or native_openclaw or native_hermes
     conversation = [*history, {"role": "user", "content": message}]
     if workspace is not None:
         conversation = workspace.model_messages(conversation)
@@ -322,7 +323,11 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         if not isinstance(tools, list) or (tools and not tools_enabled):
             raise _RejectedToolRequest("Unexpected runtime tool registrations.")
         names = []
-        allowed_names = {OPENCLAW_TOOL_NAME} if native_openclaw else TOOL_NAMES | supplemental_names.keys()
+        allowed_names = TOOL_NAMES | supplemental_names.keys()
+        if native_openclaw:
+            allowed_names = {OPENCLAW_TOOL_NAME}
+        elif native_hermes:
+            allowed_names = {HERMES_STATS_TOOL}
         if native_memory_context is not None:
             allowed_names |= {"memory"}
         memory_schema = None
@@ -496,6 +501,8 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     current = _pico_current(messages, pico_prior, pico_summary, message)
                 elif native_openclaw:
                     current, openclaw_outbound = _openclaw_current(messages, openclaw_prior, message)
+                elif native_hermes:
+                    current, hermes_outbound = hermes_provider_context(messages, native_snapshot, message)
                 elif not native_picoclaw:
                     _verify_messages(messages, history, message)
                     current = messages
@@ -535,17 +542,19 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                         name = tool_bridge.native_names.get(name, name)
                     if actual != (_pico_tool_call(expected | {"function": function | {"name": name}}),):
                         raise _RejectedToolRequest("Unexpected current PicoClaw tool call.")
-                if native_openclaw and current:
+                if (native_openclaw or native_hermes) and current:
                     if len(current) != 2 or current[0]["role"] != "assistant" or current[1]["role"] != "tool":
-                        raise _RejectedToolRequest("Invalid current OpenClaw tool frame.")
+                        raise _RejectedToolRequest("Invalid current native tool frame.")
                     known = calls.get(current[1]["tool_call_id"])
                     if (known is None or len(current[0].get("tool_calls", ())) != 1
                             or _pico_tool_call(current[0]["tool_calls"][0]) != _pico_tool_call(known[0])):
-                        raise _RejectedToolRequest("Unexpected current OpenClaw tool call.")
+                        raise _RejectedToolRequest("Unexpected current native tool call.")
                 returned = accepted_result(current) if tools_enabled else None
                 outbound = conversation
                 if native_openclaw:
                     outbound = openclaw_outbound
+                elif native_hermes:
+                    outbound = hermes_outbound
                 elif native_picoclaw:
                     outbound = messages
                 if native_session and workspace is not None:
@@ -600,7 +609,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     elif tools and tools_requested:
                         arguments = {"last_n": int(count_argument.group(1) or count_argument.group(2))} if count_argument else {}
                         tool_call = checked_call({
-                            "id": f"call_{uuid4().hex}" if native_openclaw else "call_conversation_stats", "type": "function",
+                            "id": f"call_{uuid4().hex}" if native_openclaw or native_hermes else "call_conversation_stats", "type": "function",
                             "function": {"name": tools[0]["function"]["name"], "arguments": json.dumps(arguments)},
                         }, tools)
                         answer = None

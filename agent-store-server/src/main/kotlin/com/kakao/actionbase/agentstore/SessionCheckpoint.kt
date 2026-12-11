@@ -161,6 +161,7 @@ internal fun requireCheckpointScope(runtime: String, format: String) {
         "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT
         "browser-use" -> BROWSER_USE_CHECKPOINT_FORMAT
         "openclaw" -> OPENCLAW_CHECKPOINT_FORMAT
+        "hermes" -> HERMES_CHECKPOINT_FORMAT
         else -> null
     }
     if (format != supportedFormat) {
@@ -199,6 +200,8 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
         ) { "Invalid Browser Use checkpoint snapshot" }
     } else if (format == OPENCLAW_CHECKPOINT_FORMAT) {
         validateOpenClawCheckpoint(state)
+    } else if (format == HERMES_CHECKPOINT_FORMAT) {
+        validateHermesCheckpoint(state)
     }
 }
 
