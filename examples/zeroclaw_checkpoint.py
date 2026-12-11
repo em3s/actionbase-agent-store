@@ -20,7 +20,7 @@ from nanobot_checkpoint import (
 )
 from zeroclaw_snapshot import (
     CALENDAR_APPROVAL_FORMAT, CALENDAR_FORMAT, FORMAT, MEMORY_FORMAT, MEMORY_TOOL_NAME,
-    MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
+    MAX_HISTORY, MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
 )
 
 
@@ -323,6 +323,8 @@ native_tools = true
 [runtime_profiles.demo]
 agentic = true
 max_tool_iterations = 3
+# Each completed turn occupies at least two checkpoint frames.
+keep_tool_context_turns = {MAX_HISTORY // 2}
 
 [risk_profiles.demo]
 deny_all_tools = {json.dumps(approval_result)}

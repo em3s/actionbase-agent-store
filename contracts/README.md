@@ -727,6 +727,11 @@ read-only statistics result without invoking the tool again. The fixture
 also checks member isolation and zero Actionbase traffic in PostgreSQL mode.
 The standard adapter continues to handle keyed memory.
 
+Against the disposable authorities, run
+`uv run --no-env-file contracts/zeroclaw_tool_history.py --backend both --runner "$zeroclaw_native"`.
+It verifies six service turns on Actionbase and PostgreSQL, with a service restart
+after turn three and the original tool call and result preserved without reissuing the tool.
+
 ### Browser Use on Actionbase and PostgreSQL
 
 Install Chrome and the pinned Browser Use interpreter using the
