@@ -23,6 +23,8 @@ h1 { margin: 0; font-family: Georgia, serif; font-weight: 500; font-size: clamp(
 .message-author { display: block; font-size: .77rem; font-weight: 700; color: #405e55; margin-bottom: 4px; }
 .message.user .message-author { color: #415677; }
 .message-body { margin: 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.message-delivery { margin: 5px 0 0; color: #415677; font-size: .75rem; }
+.message[data-delivery="failed"] .message-delivery { color: #a42c33; }
 form { padding: 17px 20px 14px; background: #fafbf9; border-top: 1px solid #e3e9e3; }
 label { font-size: .84rem; font-weight: 700; display: block; margin-bottom: 8px; }
 .composer-header, .composer-controls, .composer-control { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -151,3 +153,10 @@ button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3p
 .assistant-markdown pre code { background: transparent; padding: 0; }
 .assistant-markdown blockquote { border-left: 3px solid #83a99a; padding-left: .75em; }
 .assistant-markdown a { color: #245f51; text-decoration: underline; }
+.assistant-markdown .markdown-table { max-width: 100%; overflow-x: auto; margin: .55em 0; }
+.assistant-markdown .markdown-table:focus-visible { outline: 2px solid #237864; outline-offset: 2px; }
+.assistant-markdown table { border-collapse: collapse; width: max-content; min-width: 100%; }
+.assistant-markdown :is(th, td) { border: 1px solid #ccd6d0; padding: .4em .65em; text-align: left; }
+.assistant-markdown th { background: #e0ebe4; }
+.assistant-markdown .align-center { text-align: center; }
+.assistant-markdown .align-right { text-align: right; }

@@ -3,6 +3,26 @@
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
+from markdown_it.renderer import RendererHTML
+
+
+class AssistantRenderer(RendererHTML):
+    def table_open(self, tokens, idx, options, env):
+        table = super().renderToken(tokens, idx, options, env)
+        return '<div class="markdown-table" role="region" aria-label="Table" tabindex="0">\n' + table
+
+    def table_close(self, tokens, idx, options, env):
+        return super().renderToken(tokens, idx, options, env) + "</div>\n"
+
+    def renderToken(self, tokens, idx, options, env):
+        token = tokens[idx]
+        if token.type in {"th_open", "td_open"}:
+            alignment = token.attrs.pop("style", "")
+            if alignment in {"text-align:left", "text-align:center", "text-align:right"}:
+                token.attrSet("class", "align-" + alignment.removeprefix("text-align:"))
+            if token.type == "th_open":
+                token.attrSet("scope", "col")
+        return super().renderToken(tokens, idx, options, env)
 
 
 class AssistantMarkdown(MarkdownIt):
@@ -19,7 +39,9 @@ class AssistantMarkdown(MarkdownIt):
             return False
 
 
-MARKDOWN = AssistantMarkdown("commonmark", {"html": False}).disable("image")
+MARKDOWN = AssistantMarkdown(
+    "commonmark", {"html": False}, renderer_cls=AssistantRenderer,
+).disable("image").enable("table")
 
 
 def format_history(turns):

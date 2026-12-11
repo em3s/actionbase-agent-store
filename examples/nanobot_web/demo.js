@@ -16,6 +16,7 @@ const canUseLiveMode = window.isSecureContext && (
 );
 let throughTurn = null;
 let busy = false;
+let pendingTurn;
 let runtimeLabels = new Map([["nanobot", "nanobot"]]);
 let runtimeLiveEnabled = new Set();
 let runtimeMetadata = new Map();
@@ -64,7 +65,7 @@ let traceRequest;
 
 function setBusy(value) {
   busy = value;
-  send.disabled = busy || throughTurn === null;
+  send.disabled = busy || throughTurn === null || pendingTurn?.delivery === "accepted";
   runtime.disabled = busy || throughTurn === null;
   provider.disabled = busy || throughTurn === null;
   reload.disabled = busy;
@@ -134,31 +135,71 @@ function renderRuntimes(runtimes) {
   updateRuntime();
 }
 
+function messageBubble(row, label) {
+  const bubble = document.createElement("article");
+  bubble.className = row.role === "user" ? "message user" : "message";
+  const author = document.createElement("span");
+  author.className = "message-author";
+  author.textContent = row.role === "user" ? "You" : label;
+  const formatted = row.role === "assistant" && typeof row.assistantHtml === "string";
+  const body = document.createElement(formatted ? "div" : "p");
+  body.className = "message-body";
+  if (formatted) {
+    body.classList.add("assistant-markdown");
+    body.innerHTML = row.assistantHtml;
+  } else {
+    body.textContent = row.content;
+  }
+  bubble.append(author, body);
+  return bubble;
+}
+
+function setDelivery(delivery, label) {
+  pendingTurn.delivery = delivery;
+  pendingTurn.bubble.dataset.delivery = delivery;
+  pendingTurn.caption.textContent = label;
+}
+
+function showSubmittedMessage(request) {
+  pendingTurn?.bubble.remove();
+  const bubble = messageBubble({role: "user", content: request.message});
+  const caption = document.createElement("p");
+  caption.className = "message-delivery";
+  bubble.append(caption);
+  pendingTurn = {request, draft: message.value, turn: request.throughTurn + 1, bubble, caption};
+  setDelivery("sending", "Sending…");
+  message.value = "";
+  messages.querySelector(".empty")?.remove();
+  messages.append(bubble);
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function reconcileSubmittedMessage(state) {
+  if (!pendingTurn) return;
+  const {request, draft, turn, delivery} = pendingTurn;
+  if (state.throughTurn < turn) return;
+  if (delivery === "failed") {
+    const stored = state.turns.find((item) => item.turn === turn);
+    const saved = stored && (stored.payload.runtime ?? "nanobot") === request.runtime
+      && stored.payload.messages.some((row) => row.role === "user" && row.content === request.message);
+    if (!saved) return;
+    if (message.value === draft) message.value = "";
+  }
+  pendingTurn = undefined;
+}
+
 function render(turns) {
   const history = document.createDocumentFragment();
   for (const turn of turns) {
     const id = turn.payload.runtime ?? "nanobot";
     const label = id === "nanobot" ? "Nanobot" : runtimeLabels.get(id) ?? "Agent";
     for (const row of turn.payload.messages) {
-      const bubble = document.createElement("article");
-      bubble.className = row.role === "user" ? "message user" : "message";
-      const author = document.createElement("span");
-      author.className = "message-author";
-      author.textContent = row.role === "user" ? "You" : label;
-      const formatted = row.role === "assistant" && typeof row.assistantHtml === "string";
-      const body = document.createElement(formatted ? "div" : "p");
-      body.className = "message-body";
-      if (formatted) {
-        body.classList.add("assistant-markdown");
-        body.innerHTML = row.assistantHtml;
-      } else {
-        body.textContent = row.content;
-      }
-      bubble.append(author, body);
-      history.append(bubble);
+      history.append(messageBubble(row, label));
     }
   }
-  if (!turns.length) {
+  if (pendingTurn) {
+    history.append(pendingTurn.bubble);
+  } else if (!turns.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "No turns yet. Send your first message below.";
@@ -182,6 +223,7 @@ async function refresh() {
     }
   }
   throughTurn = state.throughTurn;
+  reconcileSubmittedMessage(state);
   member.textContent = `Member ${state.memberId}`;
   providerModes = state.providerModes ?? providerModes;
   defaultProvider = state.defaultProvider ?? "demo";
@@ -189,7 +231,11 @@ async function refresh() {
   render(state.turns);
   if (traceMode === "agent") renderAgentActivity();
   const count = state.turns.length;
-  setStatus(count === 1 ? "1 turn from Agent Store." : `${count} turns from Agent Store.`);
+  if (pendingTurn?.delivery === "accepted") {
+    setStatus("Turn accepted. Reload history to see the reply.");
+  } else {
+    setStatus(count === 1 ? "1 turn from Agent Store." : `${count} turns from Agent Store.`);
+  }
 }
 
 async function load() {
@@ -213,9 +259,10 @@ message.addEventListener("keydown", (event) => {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = message.value.trim();
-  if (busy || throughTurn === null || !text) return;
+  if (send.disabled || !text) return;
   const request = {message: text, throughTurn, runtime: runtime.value, provider: provider.value};
   setBusy(true);
+  showSubmittedMessage(request);
   expectedTraceTurn = throughTurn + 1;
   activeTraceTurn = expectedTraceTurn;
   renderTraceTurn();
@@ -230,14 +277,16 @@ form.addEventListener("submit", async (event) => {
     });
     accepted = true;
     throughTurn = result.throughTurn;
-    message.value = "";
+    setDelivery("accepted", "Sent · Waiting for history");
     await refresh();
   } catch (error) {
     if (!accepted) {
+      setDelivery("failed", "Send failed");
+      message.value = pendingTurn.draft;
       expectedTraceTurn = undefined;
       renderTraceTurn();
     }
-    setStatus(accepted ? "Turn accepted. Reload history to see it." : error.message, true);
+    setStatus(accepted ? "Turn accepted. Reload history to see the reply." : error.message, true);
   } finally {
     setBusy(false);
     message.focus();
