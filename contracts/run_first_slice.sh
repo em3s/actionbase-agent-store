@@ -16,6 +16,8 @@ run_id=$(python3 -c 'from uuid import uuid4; print(uuid4().hex[:12])')
 export ACTIONBASE_AGENT_STORE_REDIS_KEYSPACE="${ACTIONBASE_AGENT_STORE_REDIS_KEYSPACE:-first_slice}_$run_id"
 export ACTIONBASE_AGENT_STORE_SLATE_PATH="${ACTIONBASE_AGENT_STORE_SLATE_PATH:-first_slice}/$run_id"
 base_url="http://127.0.0.1:$ACTIONBASE_AGENT_STORE_PORT"
+server_lib="$(cd -- "$(dirname -- "$server")/../lib" && pwd)"
+legacy_member=$(python3 -c 'from uuid import uuid4; print(2**55 + (uuid4().int & (2**48 - 1)))')
 logs=$(mktemp -d "${TMPDIR:-/tmp}/actionbase-first-slice.XXXXXXXX")
 server_pid=
 active_log=
@@ -84,6 +86,7 @@ PY
 }
 
 for backend in redis slatedb; do
+    "${JAVA_HOME:+$JAVA_HOME/bin/}java" --class-path "$server_lib/*"         "$contract_dir/SeedWorkspace.java" "$backend" "$legacy_member"
     start_server "$backend" initial
     datastore_type=$(printf '%s' "$backend" | tr '[:lower:]' '[:upper:]')
     python3 -B "$contract_dir/service_probe.py" --base-url "$base_url" --datastore-type "$datastore_type"
@@ -94,7 +97,7 @@ for backend in redis slatedb; do
     lifecycle_prefix=$(python3 -B "$contract_dir/metadata_lifecycle.py" check --with-inactive-child --base-url "$base_url")
     table_database=$(python3 -B "$contract_dir/table_lifecycle.py" check --base-url "$base_url")
     alias_prefix=$(python3 -B "$contract_dir/alias_lifecycle.py" check --base-url "$base_url")
-    workspace_member=$(python3 -B "$contract_dir/workspace_storage.py" check --base-url "$base_url")
+    workspace_member=$(python3 -B "$contract_dir/workspace_storage.py" check --base-url "$base_url" --legacy-member "$legacy_member")
     stop_server
     start_server "$backend" restart
     python3 -B "$contract_dir/immutable_edge.py" verify --base-url "$base_url" --database "$database" >/dev/null
@@ -104,7 +107,7 @@ for backend in redis slatedb; do
     python3 -B "$contract_dir/metadata_lifecycle.py" verify --with-inactive-child --base-url "$base_url" --prefix "$lifecycle_prefix" >/dev/null
     python3 -B "$contract_dir/table_lifecycle.py" verify --base-url "$base_url" --database "$table_database" >/dev/null
     python3 -B "$contract_dir/alias_lifecycle.py" verify --base-url "$base_url" --prefix "$alias_prefix" >/dev/null
-    python3 -B "$contract_dir/workspace_storage.py" verify --base-url "$base_url" --member "$workspace_member" >/dev/null
+    python3 -B "$contract_dir/workspace_storage.py" verify --base-url "$base_url" --member "$workspace_member" --legacy-member "$legacy_member" >/dev/null
     stop_server
     printf '%s: immutable and mutable edge, indexed ranges, metadata, and workspace contracts passed after restart (%s, %s, %s, %s, %s, %s, %s, member %s)\n' \
         "$backend" "$database" "$ranges_database" "$mutable_database" "$metadata_prefix" "$lifecycle_prefix" "$table_database" "$alias_prefix" "$workspace_member"

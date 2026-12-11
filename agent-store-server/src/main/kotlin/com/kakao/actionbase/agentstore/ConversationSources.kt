@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode
 import redis.clients.jedis.JedisPooled
 import redis.clients.jedis.StreamEntryID
 import java.net.URI
-import java.nio.ByteBuffer
 
 interface ConversationSources : AutoCloseable {
     fun readHot(member: Long, from: Long, through: Long): List<ConversationTurn>
@@ -93,9 +92,11 @@ private class RedisConversationCache(
 
 private class RedisAndSlateConversationSources(
     private val redis: JedisPooled,
-    private val storage: AgentStoreStorage,
+    storage: AgentStoreStorage,
     private val redisPrefix: String,
 ) : ConversationSources {
+    private val turns = ConversationTurnTable(storage)
+
     override fun readHot(member: Long, from: Long, through: Long): List<ConversationTurn> {
         val limit = rangeSize(member, from, through)
         val stream = conversationStream(redisPrefix, member)
@@ -108,48 +109,12 @@ private class RedisAndSlateConversationSources(
     }
 
     override fun readDurable(member: Long, from: Long, through: Long): List<ConversationTurn> {
-        val limit = rangeSize(member, from, through)
-        val prefix = conversationKeyPrefix(member)
-        val after = if (from == 0L) null else conversationKey(member, from - 1)
-        return storage.scan(prefix, after, limit).asSequence()
-            .map { row ->
-                check(row.key.size == prefix.size + Long.SIZE_BYTES) { "Invalid conversation storage key" }
-                val turn = ByteBuffer.wrap(row.key, prefix.size, Long.SIZE_BYTES).long
-                row to turn
-            }
-            .takeWhile { (_, turn) -> turn <= through }
-            .map { (row, turn) ->
-                check(turn >= from) { "Invalid conversation storage range" }
-                decodeTurn(conversationEventReader.readTree(row.value), member, turn)
-            }.toList()
+        rangeSize(member, from, through)
+        return turns.read(member, from, through)
     }
 
     override fun close() = redis.close()
 }
-
-/** Ordered by member then turn, using nonnegative 64-bit integers in big-endian order. */
-internal fun conversationKey(member: Long, turn: Long): ByteArray {
-    require(member >= 0 && turn >= 0) { "Invalid conversation coordinate" }
-    return conversationKeyPrefix(member) + longKey(turn)
-}
-
-internal fun lastDurableTurn(storage: AgentStoreStorage, member: Long): Long {
-    val prefix = conversationKeyPrefix(member)
-    val row = storage.last(prefix) ?: return 0L
-    return try {
-        check(row.key.size == prefix.size + Long.SIZE_BYTES)
-        val turn = ByteBuffer.wrap(row.key, prefix.size, Long.SIZE_BYTES).long
-        check(turn > 0)
-        decodeTurn(conversationEventReader.readTree(row.value), member, turn).turn
-    } catch (_: Exception) {
-        throw IllegalStateException("Invalid stored conversation head")
-    }
-}
-
-private fun conversationKeyPrefix(member: Long): ByteArray =
-    "conversation\u0000".toByteArray(Charsets.UTF_8) + longKey(member)
-
-private fun longKey(value: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(value).array()
 
 private fun rangeSize(member: Long, from: Long, through: Long): Int {
     require(member >= 0 && from >= 0 && through >= from && through - from < Int.MAX_VALUE) {
@@ -158,7 +123,7 @@ private fun rangeSize(member: Long, from: Long, through: Long): Int {
     return (through - from + 1).toInt()
 }
 
-private fun decodeTurn(node: JsonNode, member: Long, turn: Long): ConversationTurn {
+internal fun decodeTurn(node: JsonNode, member: Long, turn: Long): ConversationTurn {
     val memberId = node.path("memberId")
     check(memberId.isIntegralNumber && memberId.canConvertToLong() && memberId.longValue() == member) {
         "Conversation member does not match its key"

@@ -96,7 +96,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
             self.external["ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS"] = "10"
 
     @contextmanager
-    def demo(self, phase, provider_env=None):
+    def demo(self, phase, provider_env=None, *, tenants=None):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", self.demo_port))
@@ -106,14 +106,17 @@ class NanobotBrowserContract(ExternalWorkerContract):
             for name, executable in self.runtime_paths.items()
             for argument in ("--runtime", f"{name}={executable}")
         ]
+        member_args = ["--member-id", str(self.member)] if tenants is None else [
+            argument for name, member in tenants.items() for argument in ("--tenant", f"{name}={member}")
+        ]
+        ready_url = self.demo_url if tenants is None else f"{self.demo_url}/tenants/{next(iter(tenants))}/"
         env = {key: os.environ[key] for key in os.environ if key not in PROVIDER_ENV}
         env.update(provider_env or {})
         with path.open("wb") as log:
             process = subprocess.Popen(
                 [
                     "uv", "run", "--no-env-file", "examples/nanobot_web.py", "--base-url", self.base_url,
-                    "--port", str(self.demo_port), "--member-id", str(self.member),
-                    *runtime_args,
+                    "--port", str(self.demo_port), *member_args, *runtime_args,
                 ],
                 cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True,
             )
@@ -122,7 +125,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                     if process.poll() is not None:
                         raise AssertionError(f"web demo exited before startup; see {path}")
                     try:
-                        with urlopen(self.demo_url, timeout=2) as response:
+                        with urlopen(ready_url, timeout=2) as response:
                             return response.status == 200
                     except (URLError, TimeoutError):
                         return False
@@ -338,9 +341,15 @@ class NanobotBrowserContract(ExternalWorkerContract):
                                 expect(len(model_requests), 1, "one OpenAI completion request")
                                 request = dict(model_requests[0])
                                 tools = request.pop("tools")
-                                expect([(tool["type"], tool["function"]["name"]) for tool in tools],
-                                       [("function", "conversation_stats")], "the only advertised tool")
-                                parameters = tools[0]["function"]["parameters"]
+                                expect({(tool["type"], tool["function"]["name"]) for tool in tools},
+                                       {("function", name) for name in
+                                        ("conversation_stats", "read_file", "apply_patch", "write_file")},
+                                       "exactly the managed nanobot tools are advertised")
+                                stats = next(tool["function"] for tool in tools if tool["function"]["name"] == "conversation_stats")
+                                parameters = stats["parameters"]
+                                policy = request["messages"].pop(0)
+                                expect(policy["role"], "system", "file-tool policy is a system message")
+                                expect("Actionbase" in policy["content"], True, "file-tool policy directs storage to Actionbase")
                                 expect((parameters["type"], parameters["additionalProperties"]),
                                        ("object", False), "closed input schema for the read-only tool")
                                 expect(request, {

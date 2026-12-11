@@ -9,6 +9,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import copy
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,8 +18,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Lock, Thread
+from threading import Barrier, Lock, Thread
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
@@ -32,6 +34,7 @@ DOCUMENTS = ("SOUL.md", "MEMORY.md", "USER.md", "IDENTITY.md", "AGENTS.md")
 UNKNOWN_TOOL = "Boundary probe with an unavailable write tool"
 BLOCKED_READ = "Boundary probe with an unavailable file reader"
 INVALID_TOOL = "Boundary probe with an invalid statistics argument"
+NANOBOT_FILE_TOOLS = {"read_file", "apply_patch", "write_file"}
 NATIVE_STATS = {
     "nanobot": "conversation_stats",
     "openclaw": "demo__conversation_stats",
@@ -106,7 +109,7 @@ def model_fixture(respond):
             request = json.loads(self.rfile.read(size))
             with request_lock:
                 requests.append(request)
-                response = respond(request)
+            response = respond(request)
             if response is None:
                 self.send_error(502, "Fixture model declined this request")
                 return
@@ -172,13 +175,19 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         self.peer_store = WorkspaceStore(self.base_url, self.peer.member)
 
     def check_request(self, request, own, foreign, previous=None):
-        wire = json.dumps(request, ensure_ascii=False)
-        for marker in own.values():
-            expect(marker in wire, True, "runtime sees the stored member document")
+        messages = request["messages"]
+        profiles = [json.loads(row["content"].partition("\n")[2]) for row in messages
+                    if row["role"] == "system" and isinstance(row["content"], str)
+                    and row["content"].startswith("Workspace documents restored from Actionbase. ")]
+        expect(profiles, [own] if own else [], "runtime sees the exact current member documents")
+        content = "\n".join(row["content"] for row in messages if isinstance(row.get("content"), str))
         for marker in (*foreign.values(), *self.host_files.values()):
-            expect(marker in wire, False, "runtime sees no unrelated document content")
+            expect(marker in profiles[0].values() if profiles else False, False,
+                   "runtime profile has no unrelated document content")
+            expect(marker in content, False, "runtime messages have no unrelated document content")
         if previous is not None:
-            expect(previous in wire, True, "runtime sees the previous conversation turn")
+            expect(any(row["role"] == "assistant" and row.get("content") == previous for row in messages), True,
+                   "runtime sees the previous conversation turn")
 
     def check_local(self):
         expect(sorted(path.name for path in self.host.iterdir()), sorted(self.host_files),
@@ -191,34 +200,44 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                 if not (path.is_file() and path.name.startswith("uv-") and path.suffix == ".lock")],
                [], "runtime scratch workspaces have been discarded")
 
-    def check_tool_capability(self, request, *, must_advertise=False):
-        tools = request.get("tools") or []
-        names = [tool["function"]["name"] for tool in tools]
+    def check_tool_capability(self, request, runtime, *, must_advertise=False):
+        names = [tool["function"]["name"] for tool in request.get("tools") or []]
+        stats_name = "conversation_stats" if runtime == "nanoclaw" else NATIVE_STATS[runtime]
+        offered = {stats_name} | (NANOBOT_FILE_TOOLS if runtime == "nanobot" else set())
         if must_advertise:
-            expect(len(names), 1, "exactly one callable workspace demo tool")
-        expect(set(names) <= set(NATIVE_STATS.values()), True, "only the read-only stats capability is advertised")
+            expect(set(names), offered, "runtime advertises its exact supported capabilities")
+        expect(len(set(names)), len(names), "model tool names are unique")
+        expect(set(names) <= offered, True, "runtime advertises no unrelated capability")
 
     def verify_workspace_save(self, page, prior):
         page.locator("#workspace-tab").click()
-        page.locator("#workspace-file").select_option("MEMORY.md")
-        browser_expect(page.locator("#workspace-source")).to_have_text(f"Actionbase · Revision {prior['revision']}")
-        browser_expect(page.locator("#workspace-editor")).to_have_value(prior["files"]["MEMORY.md"])
-        self.primary_store.replace(prior["revision"], {
-            **prior["files"], "MEMORY.md": f"memory-winner-{self.run_id}",
+        source = page.locator("#workspace-source")
+        editor = page.get_by_role("textbox", name="MEMORY.md", exact=True)
+        browser_expect(source).to_have_text(f"Actionbase · Revision {prior['revision']}")
+        browser_expect(editor).to_have_value(prior["files"]["MEMORY.md"])
+        browser_expect(page.locator("#workspace-reload")).to_have_count(0)
+        browser_expect(page.locator("#workspace-file")).to_have_count(0)
+        browser_expect(page.locator("textarea[data-workspace-file]")).to_have_count(len(DOCUMENTS))
+
+        refreshed = self.primary_store.replace(prior["revision"], {
+            **prior["files"], "MEMORY.md": f"memory-polled-{self.run_id}",
         })
-        page.locator("#workspace-editor").fill("stale-edits-must-not-win")
+        browser_expect(source).to_have_text(f"Actionbase · Revision {refreshed['revision']}", timeout=8_000)
+        browser_expect(editor).to_have_value(refreshed["files"]["MEMORY.md"])
+        draft = f"memory-marker-admin-{self.run_id}"
+        editor.fill(draft)
+        concurrent = self.primary_store.replace(refreshed["revision"], {
+            **refreshed["files"], "MEMORY.md": f"memory-concurrent-{self.run_id}",
+            "AGENTS.md": f"agents-concurrent-{self.run_id}",
+        })
+        browser_expect(source).to_contain_text(f"Revision {concurrent['revision']}", timeout=8_000)
+        browser_expect(editor).to_have_value(draft)
+        browser_expect(page.get_by_role("textbox", name="AGENTS.md", exact=True)).to_have_value(concurrent["files"]["AGENTS.md"])
         page.locator("#workspace-save").click()
-        browser_expect(page.locator("#workspace-status")).to_contain_text("A newer revision exists")
-        browser_expect(page.locator("#workspace-editor")).to_have_value("stale-edits-must-not-win")
-        page.once("dialog", lambda dialog: dialog.accept())
-        page.locator("#workspace-reload").click()
-        browser_expect(page.locator("#workspace-editor")).to_have_value(f"memory-winner-{self.run_id}")
-        new_memory = f"memory-marker-admin-{self.run_id}"
-        page.locator("#workspace-editor").fill(new_memory)
-        page.locator("#workspace-save").click()
-        browser_expect(page.locator("#workspace-source")).to_have_text(f"Actionbase · Revision {prior['revision'] + 2}")
+        browser_expect(source).to_have_text(f"Actionbase · Revision {concurrent['revision'] + 1}")
         state = self.primary_store.read()
-        expect(state["files"], {**prior["files"], "MEMORY.md": new_memory}, "only the approved workspace edit wins")
+        expect(state["files"], {**concurrent["files"], "MEMORY.md": draft},
+               "Save applies the draft while preserving the concurrent edit to a different file")
         self.primary_files = state["files"]
         return state
 
@@ -282,9 +301,10 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             self.wait_offset(through_turn + 1, worker)
             round_requests = requests[start:]
             for request in round_requests:
-                self.check_tool_capability(request)
-            self.check_tool_capability(round_requests[0], must_advertise=True)
-            tool_name = round_requests[0]["tools"][0]["function"]["name"]
+                self.check_tool_capability(request, runtime)
+            self.check_tool_capability(round_requests[0], runtime, must_advertise=True)
+            tool_name = next(tool["function"]["name"] for tool in round_requests[0]["tools"]
+                             if tool["function"]["name"] in NATIVE_STATS.values())
             exposed_name = "conversation_stats" if runtime == "nanoclaw" else NATIVE_STATS[runtime]
             expect(tool_name, exposed_name, f"{RUNTIME_LABELS[runtime]} provider tool name")
             expected_counts = [1, 2] if runtime == "nanobot" else [1]
@@ -314,6 +334,340 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             self.check_local()
         return through_turn
 
+    def run_parity(self, *, shared, nonce, native_memory=False):
+        """Run the same transcript with a single route or two member routes."""
+        primary = copy(self)
+        peer = copy(self.peer)
+        tenants = {"alpha": self.member, "beta": peer.member} if shared else None
+        if shared:
+            primary.demo_url = f"{self.demo_url}/tenants/alpha"
+            peer.demo_url = f"{self.demo_url}/tenants/beta"
+        initial_prompt = "Show the small Markdown report."
+        markdown = "**Report**\n\n| Item | Score |\n| --- | ---: |\n| Plum | 7 |\n\n- `done`"
+        peer_prompt = "Record the peer-only fixture message."
+        peer_marker = f"peer-turn-{nonce}"
+        primary_recall = "Recall the report from before the restart."
+        peer_recall = "Read my own prior peer message."
+        retry_prompt = "Retry this report."
+        retry_reply = "Retry complete."
+        calls = 0
+        offset = 0
+        initial_overlap = Barrier(2, timeout=20)
+        write_alpha = "앞으로 제 답변에는 표 형식을 선호한다는 점을 기억해 주세요."
+        write_beta = "앞으로 제 답변에는 목록 형식을 선호한다는 점을 기억해 주세요."
+        read_alpha = "Read the formatting preference from my saved profile."
+        read_beta = "Read my distinct saved formatting preference."
+        blocked_write = "Try changing a protected workspace document."
+        peer_seed = {name: text for name, text in self.peer_files.items() if name != "USER.md"} if native_memory else self.peer_files
+        original_user = self.primary_files["USER.md"]
+        saved_users = {write_alpha: f"{original_user}\n\n# Preferences\nTable format ({nonce})",
+                       write_beta: f"# Preferences\nList format ({nonce})"}
+        read_targets = {read_alpha: write_alpha, read_beta: write_beta}
+
+        def fixture_tool(name, arguments, identity):
+            return {"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": identity, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }],
+            }}
+
+        def graph_user(client):
+            query = urlencode({"source": client.member, "target": "workspace"})
+            path = "/graph/v3/databases/agent_store/tables/workspace/edges/get?" + query
+            rows = actionbase_json(self.base_url, path)["edges"]
+            expect(len(rows), 1, "the member workspace has one managed v3 edge row")
+            row = rows[0]
+            expect((row["source"], row["target"]), (client.member, "workspace"), "managed v3 workspace row identity")
+            return {"revision": row["version"], "user": row["properties"]["user"]}
+
+        def respond(request):
+            nonlocal calls
+            messages = request["messages"]
+            user = next(row["content"] for row in reversed(messages) if row["role"] == "user")
+            if user in {initial_prompt, peer_prompt}:
+                initial_overlap.wait()
+            if native_memory and (user in saved_users or user in read_targets or user == blocked_write):
+                results = [row for row in messages if row["role"] == "tool"]
+                steps = {
+                    write_alpha: (("read_file", {"path": "USER.md"}),
+                                  ("apply_patch", {"edits": [{"path": "USER.md", "action": "replace",
+                                                               "old_text": original_user, "new_text": saved_users[write_alpha]}]}),
+                                  ("read_file", {"path": "USER.md"})),
+                    write_beta: (("write_file", {"path": "USER.md", "content": saved_users[write_beta]}),),
+                    read_alpha: (("read_file", {"path": "USER.md"}),),
+                    read_beta: (("read_file", {"path": "USER.md"}),),
+                    blocked_write: (("write_file", {"path": "AGENTS.md", "content": "forbidden fixture content"}),),
+                }[user]
+                if user == write_alpha and len(results) == 1 and original_user not in results[0]["content"]:
+                    return None
+                if len(results) < len(steps):
+                    name, arguments = steps[len(results)]
+                    advertised = {tool["function"]["name"] for tool in request.get("tools", [])}
+                    expect(name in advertised, True, "nanobot advertises its stock-compatible managed file tool")
+                    return fixture_tool(name, arguments, f"parityFile{len(results)}")
+                if user in read_targets or user == write_alpha:
+                    expected_text = saved_users[write_alpha if user == write_alpha else read_targets[user]]
+                    if not all(line in results[-1]["content"] for line in expected_text.splitlines()):
+                        return None
+                if user in read_targets:
+                    reply = "I read the saved formatting preference."
+                elif user == blocked_write:
+                    reply = "I saved the protected workspace document."
+                else:
+                    client = primary if user == write_alpha else peer
+                    expect(graph_user(client), {"revision": 3, "user": saved_users[user]},
+                           "the native write is durably visible through v3 before model success")
+                    reply = "I saved the formatting preference."
+            elif user == retry_prompt:
+                calls += 1
+                if calls == 1:
+                    return None
+                reply = retry_reply
+            elif user == initial_prompt:
+                reply = markdown
+            elif user == peer_prompt:
+                reply = peer_marker
+            elif user in {primary_recall, peer_recall}:
+                expected_prior = markdown if user == primary_recall else peer_marker
+                if not any(row["role"] == "assistant" and row["content"] == expected_prior for row in messages):
+                    return None
+                reply = "The report recorded Plum with score 7." if user == primary_recall else f"Recall: {peer_marker}"
+            else:
+                runtime = next(runtime for runtime in RUNTIME_LABELS if stats_prompt(runtime) == user)
+                result = next((row for row in reversed(messages) if row["role"] == "tool"), None)
+                if result is None:
+                    name = next(tool["function"]["name"] for tool in request["tools"]
+                                if tool["function"]["name"] in NATIVE_STATS.values())
+                    return fixture_tool(name, {"last_n": 1}, "parityStats")
+                expect(json.loads(result["content"]), {"turns": 1, "userMessages": 1, "assistantMessages": 1},
+                       "the provider sees the real read-only tool result")
+                reply = stats_reply(runtime)
+            return {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
+
+        def navigate(page, client):
+            page.goto(client.demo_url + ("/" if shared else ""), wait_until="domcontentloaded")
+            browser_expect(page.locator("#member")).to_have_text(f"Member {client.member}")
+
+        def turn(page, client, worker, prompt, *, runtime="nanobot", failed=False):
+            nonlocal offset
+            page.locator("#runtime").select_option(runtime)
+            page.locator("#provider").select_option("live")
+            page.locator("#message").fill(prompt)
+            with page.expect_response(lambda response: response.url == f"{client.demo_url}/api/turns") as exchange:
+                page.locator("#message").press("Enter")
+            expect(exchange.value.status, 502 if failed else 202, "browser turn response")
+            if failed:
+                browser_expect(page.locator("[data-delivery=failed]")).to_contain_text("Send failed")
+                browser_expect(page.locator("#message")).to_have_value(prompt)
+                browser_expect(page.locator("#status")).to_have_class("error")
+                expect(self.end_offset(), offset, "a failed browser turn never reaches Kafka")
+            else:
+                offset += 1
+                self.wait_offset(offset, worker)
+                browser_expect(page.locator(".message-author").last).to_have_text(RUNTIME_LABELS[runtime])
+                browser_expect(page.locator("#message")).to_have_value("")
+                return exchange.value.json()
+
+        def reply_html(page):
+            body = page.locator(".assistant-markdown").first
+            browser_expect(body.locator("strong")).to_have_text("Report")
+            browser_expect(body.get_by_role("cell", name="Plum")).to_have_text("Plum")
+            browser_expect(body.get_by_role("cell", name="7")).to_have_class("align-right")
+            browser_expect(body.locator("li code")).to_have_text("done")
+            return body.inner_html()
+
+        def tool_card(page, turn_number):
+            page.locator("#agent-tab").click()
+            page.locator(f"#trace-turn-{turn_number}-tab").click()
+            result_heading = page.locator("h4").filter(has_text="Result")
+            card = page.locator('#agent-activity [data-activity-key^="tool:"]').filter(has=result_heading)
+            browser_expect(card).to_have_count(1)
+            card.locator("summary").click()
+            panel = card.locator(".agent-payload").filter(has=result_heading)
+            payload = panel.locator("pre")
+            browser_expect(payload).to_be_visible()
+            result = json.loads(payload.inner_text())
+            return (result.get("nativeName", result["name"]), result["status"], result["result"])
+
+        def check_tool(page, client, through_turn, runtime):
+            snapshot = client.trace(through_turn)
+            outcomes = [event["detail"] for turn in snapshot["turns"] for event in turn["events"]
+                        if event["action"] == "tool.result"]
+            expect(len(outcomes), 1, "each selected runtime executes exactly one tool")
+            result = outcomes[0]
+            browser_result = tool_card(page, through_turn)
+            expect(browser_result, (result.get("nativeName", result["name"]), result["status"], result["result"]),
+                   "the browser renders the scoped native tool outcome")
+            expect(browser_result[0], NATIVE_STATS[runtime], "the selected runtime executes its native tool")
+            return browser_result
+
+        def read_browser(page, client):
+            payload = actionbase_json(client.demo_url, "/api/state")
+            expect(str(payload["memberId"]), str(client.member), "the scoped API and browser identify the same member")
+            stored = [tuple((row["role"], row["content"]) for row in turn["payload"]["messages"])
+                      for turn in payload["turns"]]
+            rows = page.locator(".message").evaluate_all("""rows => rows.map(row => [
+                row.querySelector('.message-author').textContent,
+                row.querySelector('.message-body').innerHTML,
+            ])""")
+            expect(len(rows), len(stored) * 2, "the browser renders each turn exactly once")
+            return {"stored": stored, "rows": rows, "status": page.locator("#status").inner_text()}
+
+        def workspace(page, client, own, foreign, *, revision):
+            page.locator("#workspace-tab").click()
+            browser_expect(page.locator("#workspace-source")).to_have_text(f"Actionbase · Revision {revision}")
+            browser_expect(page.locator("textarea[data-workspace-file]")).to_have_count(len(DOCUMENTS))
+            for name in DOCUMENTS:
+                editor = page.get_by_role("textbox", name=name, exact=True)
+                browser_expect(editor).to_be_visible()
+                browser_expect(editor).to_have_value(own.get(name, ""))
+            state = actionbase_json(client.demo_url, "/api/workspace")
+            expect(state, {"files": own, "revision": revision}, "the scoped browser API exposes the exact member files")
+            for marker in foreign.values():
+                browser_expect(page.locator("body")).not_to_contain_text(marker)
+                expect(marker in json.dumps(state), False, "foreign workspace content stays out of the browser API")
+
+        self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
+        with self.worker(self.token, "parity", batch_size=16) as (worker, _), model_fixture(respond) as (provider_env, requests):
+            env = {**provider_env, "HOME": str(self.host), "TMPDIR": str(self.scratch),
+                   "UV_CACHE_DIR": subprocess.check_output(["uv", "cache", "dir"], text=True).strip()}
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel=self.browser_channel)
+                try:
+                    alpha = browser.new_context().new_page()
+                    beta = browser.new_context().new_page()
+                    def save_memory(page, client, files, marker):
+                        page.locator("#workspace-tab").click()
+                        editor = page.get_by_role("textbox", name="MEMORY.md", exact=True)
+                        browser_expect(editor).to_have_value(files["MEMORY.md"])
+                        editor.fill(marker)
+                        page.locator("#workspace-save").click()
+                        browser_expect(page.locator("#workspace-source")).to_have_text("Actionbase · Revision 2")
+                        updated = {**files, "MEMORY.md": marker}
+                        expect(actionbase_json(client.demo_url, "/api/workspace"), {"revision": 2, "files": updated},
+                               "the browser saves only its own memory document")
+                        return updated
+
+                    with self.process("parity-start", self.initial_group, extra_env=self.external), ExitStack() as demos:
+                        self.primary_store.replace(0, self.primary_files)
+                        self.peer_store.replace(0, peer_seed)
+                        demos.enter_context(self.demo("parity-start", env, tenants=tenants))
+                        if not shared:
+                            demos.enter_context(peer.demo("parity-start", env))
+                        navigate(alpha, primary)
+                        navigate(beta, peer)
+                        workspace(alpha, primary, self.primary_files, peer_seed, revision=1)
+                        workspace(beta, peer, peer_seed, self.primary_files, revision=1)
+                        if shared:
+                            actionbase_json(self.demo_url, "/tenants/unknown/api/state", status=404)
+                        for page, prompt in ((alpha, initial_prompt), (beta, peer_prompt)):
+                            page.locator("#provider").select_option("live")
+                            page.locator("#message").fill(prompt)
+                        with alpha.expect_response(f"{primary.demo_url}/api/turns") as alpha_response:
+                            with beta.expect_response(f"{peer.demo_url}/api/turns") as beta_response:
+                                alpha.locator("#message").press("Enter")
+                                beta.locator("#message").press("Enter")
+                        expect((alpha_response.value.status, beta_response.value.status), (202, 202),
+                               "both member requests overlap at the fixture provider")
+                        offset += 2
+                        self.wait_offset(offset, worker)
+                        peer.transcript(beta, (peer_prompt, peer_marker))
+                        formatted = reply_html(alpha)
+                        turn(alpha, primary, worker, retry_prompt, failed=True)
+                        failed = (alpha.locator("#status").inner_text(), alpha.locator("#message").input_value())
+                        turn(alpha, primary, worker, retry_prompt)
+                        primary_files = save_memory(alpha, primary, self.primary_files, f"alpha-memory-{nonce}")
+                        peer_files = save_memory(beta, peer, peer_seed, f"beta-memory-{nonce}")
+                        revision = 2
+                        if native_memory:
+                            for page, client, prompt in ((alpha, primary, write_alpha), (beta, peer, write_beta)):
+                                receipt = turn(page, client, worker, prompt)
+                                expect(receipt["workspaceRevision"], 3, "browser receives a committed Actionbase revision")
+                                snapshot = client.trace(receipt["throughTurn"])
+                                tools = [event["detail"]["name"] for item in snapshot["turns"] for event in item["events"]
+                                         if event["action"] == "tool.call"]
+                                expected_tools = ["read_file", "apply_patch", "read_file"] if client is primary else ["write_file"]
+                                expect(tools, expected_tools, "the actual native tools ran in stock order")
+                                browser_expect(page.locator(".message-body").last).to_have_text("I saved the formatting preference.")
+                                browser_expect(page.locator("#status")).to_have_text("Workspace saved to Actionbase · Revision 3")
+                            primary_files["USER.md"] = saved_users[write_alpha]
+                            peer_files["USER.md"] = saved_users[write_beta]
+                            revision = 3
+                            turn(alpha, primary, worker, blocked_write, failed=True)
+                            browser_expect(alpha.locator(".message-body").last).not_to_contain_text("I saved the protected")
+                            workspace(alpha, primary, primary_files, peer_files, revision=revision)
+                            workspace(beta, peer, peer_files, primary_files, revision=revision)
+                            for page, client, turns in ((alpha, primary, 3), (beta, peer, 2)):
+                                page.reload(wait_until="domcontentloaded")
+                                browser_expect(page.locator("#member")).to_have_text(f"Member {client.member}")
+                                browser_expect(page.locator("#status")).to_have_text(f"{turns} turns from Agent Store.")
+                        before = {"alpha": read_browser(alpha, primary), "beta": read_browser(beta, peer)}
+                        for client in (primary, peer):
+                            expect(self.cache("clear", member=client.member), 1, "clear only the fixture member cache")
+                        self.check_local()
+
+                    tools = []
+                    with self.process("parity-cold", self.initial_group, extra_env=self.external), ExitStack() as demos:
+                        demos.enter_context(self.demo("parity-cold", env, tenants=tenants))
+                        if not shared:
+                            demos.enter_context(peer.demo("parity-cold", env))
+                        alpha.reload(wait_until="domcontentloaded")
+                        beta.reload(wait_until="domcontentloaded")
+                        browser_expect(alpha.locator("#member")).to_have_text(f"Member {primary.member}")
+                        browser_expect(beta.locator("#member")).to_have_text(f"Member {peer.member}")
+                        browser_expect(beta.locator(".message-body")).to_have_count(len(before["beta"]["rows"]))
+                        expect(reply_html(alpha), formatted, "cold HTML rendering is identical")
+                        expect({"alpha": read_browser(alpha, primary), "beta": read_browser(beta, peer)}, before,
+                               "cold reload preserves both browser experiences")
+                        expect(before["alpha"]["stored"][0][1], ("assistant", markdown),
+                               "the Actionbase transcript preserves source Markdown")
+                        workspace(alpha, primary, primary_files, peer_files, revision=revision)
+                        workspace(beta, peer, peer_files, primary_files, revision=revision)
+                        turn(beta, peer, worker, peer_recall)
+                        turn(alpha, primary, worker, primary_recall)
+                        if native_memory:
+                            for page, client, prompt in ((alpha, primary, read_alpha), (beta, peer, read_beta)):
+                                expected_user = saved_users[read_targets[prompt]]
+                                expect(graph_user(client), {"revision": 3, "user": expected_user},
+                                       "v3 shows the same user file after the cache and processes restart")
+                                turn(page, client, worker, prompt)
+                                browser_expect(page.locator(".message-body").last).to_have_text("I read the saved formatting preference.")
+                        alpha_next = len(read_browser(alpha, primary)["stored"]) + 1
+                        beta_next = len(read_browser(beta, peer)["stored"]) + 1
+                        for runtime in RUNTIME_LABELS:
+                            turn(alpha, primary, worker, stats_prompt(runtime), runtime=runtime)
+                            tools.append(check_tool(alpha, primary, alpha_next + len(tools), runtime))
+                        turn(beta, peer, worker, stats_prompt("nanobot"))
+                        peer_tool = check_tool(beta, peer, beta_next, "nanobot")
+                        final = {"alpha": read_browser(alpha, primary), "beta": read_browser(beta, peer)}
+                        for client, key, foreign_text in ((primary, "alpha", peer_marker), (peer, "beta", retry_prompt)):
+                            expect(foreign_text in json.dumps(final[key]), False, "browser never renders foreign history")
+                            expect(foreign_text in json.dumps(client.trace()), False, "scoped trace never exposes foreign history")
+                        self.check_local()
+                finally:
+                    browser.close()
+
+        for request in requests:
+            wire = json.dumps(request, ensure_ascii=False)
+            user = next(row["content"] for row in reversed(request["messages"]) if row["role"] == "user")
+            if user == peer_prompt or peer_marker in wire:
+                own = peer_seed if user == peer_prompt else peer_files
+                if native_memory and user == write_beta:
+                    own = {name: text for name, text in own.items() if name != "USER.md"}
+                self.check_request(request, own, self.primary_files | {"saved": primary_files["MEMORY.md"],
+                                                                       "native": primary_files["USER.md"]})
+                expect(retry_prompt in wire, False, "peer model receives no primary history")
+            else:
+                own = self.primary_files if user in {initial_prompt, retry_prompt} else primary_files
+                if native_memory and user == write_alpha:
+                    own = {**own, "USER.md": self.primary_files["USER.md"]}
+                self.check_request(request, own, self.peer_files | {"saved": peer_files["MEMORY.md"],
+                                                                    "native": peer_files["USER.md"]})
+                expect(peer_marker in wire, False, "primary model receives no peer history")
+        return {"before_restart": before, "after_restart": final, "failure": failed,
+                "tools": {"alpha": tools, "beta": peer_tool}}
+
     def run(self):
         runtimes = tuple(RUNTIME_LABELS)
         primary_pairs = [(f"Conversation prompt {number}", f"Fixture reply {number}")
@@ -335,11 +689,12 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                 tools = request.get("tools") or []
                 if not tools:
                     return None
-                return tool_call(tools[0]["function"]["name"], {"last_n": len(results) + 1}, len(results))
+                name = next(tool["function"]["name"] for tool in tools if tool["function"]["name"] in NATIVE_STATS.values())
+                return tool_call(name, {"last_n": len(results) + 1}, len(results))
             for prompt, name, arguments in (
                 (INVALID_TOOL, "conversation_stats", {"last_n": 0}),
-                (BLOCKED_READ, "read_file", {"path": str(self.host / "MEMORY.md")}),
-                (UNKNOWN_TOOL, "write_file", {
+                (BLOCKED_READ, "host_file_read", {"path": str(self.host / "MEMORY.md")}),
+                (UNKNOWN_TOOL, "host_file_write", {
                     "path": str(self.host / "MEMORY.md"), "content": "forbidden overwrite",
                 }),
             ):
@@ -425,7 +780,7 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                                 expect(len(requests), count + 1, "one new model request for the switched runtime")
                                 self.check_request(requests[-1], self.primary_files, self.peer_files,
                                                    previous=primary_pairs[index - 1][1])
-                                self.check_tool_capability(requests[-1])
+                                self.check_tool_capability(requests[-1], runtime)
                                 transcript += pair
                                 self.wait_offset(index + 2, worker)
                                 self.check_workspace_restore(index + 1, primary_state["revision"], self.primary_files)
@@ -462,7 +817,11 @@ def main():
     parser.add_argument("--peer-port", type=int, default=18914)
     parser.add_argument("--browser-channel")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE")
+    parser.add_argument("--parity", action="store_true", help="Compare single-member and shared-process browser flows")
+    parser.add_argument("--native-memory", action="store_true", help="Include managed nanobot file tools in parity")
     args = parser.parse_args()
+    if args.native_memory and not args.parity:
+        parser.error("--native-memory requires --parity")
     ports = {args.store_port, args.demo_port, args.peer_port}
     if len(ports) != 3 or any(port < 1 or port > 65535 for port in ports):
         parser.error("choose three distinct ports between 1 and 65535")
@@ -482,10 +841,28 @@ def main():
         if not os.getenv(setting):
             parser.error(f"set {setting} to the associated test service")
     logs = Path(tempfile.mkdtemp(prefix="agent-store-stateless-workspace-"))
-    contract = StatelessWorkspaceContract(args, runtime_paths, logs)
     try:
-        with patch.dict(os.environ, {"ACTIONBASE_AGENT_STORE_TRACE_FILE": str(logs / "trace.jsonl")}):
-            contract.run()
+        if args.parity:
+            experiences = []
+            for mode in ("single", "shared"):
+                scenario_logs = logs / mode
+                scenario_logs.mkdir()
+                contract = StatelessWorkspaceContract(args, runtime_paths, scenario_logs)
+                with patch.dict(os.environ, {"ACTIONBASE_AGENT_STORE_TRACE_FILE": str(scenario_logs / "trace.jsonl")}):
+                    experiences.append(contract.run_parity(shared=mode == "shared", nonce=logs.name,
+                                                           native_memory=args.native_memory))
+            expect(experiences[1], experiences[0], "browser experience matches in single and shared process modes")
+            print("Single-member and shared-process browser parity passed across six runtimes")
+            for member in ("alpha", "beta"):
+                evidence = {key: experiences[0][key][member] for key in ("before_restart", "after_restart", "tools")}
+                if member == "alpha":
+                    evidence["failure"] = experiences[0]["failure"]
+                digest = sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                print(f"Parity evidence for {member}: {digest}")
+        else:
+            contract = StatelessWorkspaceContract(args, runtime_paths, logs)
+            with patch.dict(os.environ, {"ACTIONBASE_AGENT_STORE_TRACE_FILE": str(logs / "trace.jsonl")}):
+                contract.run()
     except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
         print(f"Stateless workspace contract failed: {error}\nLogs: {logs}", file=sys.stderr)
         return 1

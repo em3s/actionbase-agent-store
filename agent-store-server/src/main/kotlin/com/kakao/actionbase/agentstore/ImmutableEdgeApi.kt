@@ -28,6 +28,7 @@ internal class ImmutableEdgeApi(
         require(eventId.matches(id)) { "Invalid Kafka event ID" }
         val database = event.name("database")
         val table = event.name("table")
+        requireManagedWritable(database)
         val mutations = event.requiredArray("mutations")
         require(mutations.isNotEmpty()) { "Kafka event must include mutations" }
         val batch = prepareAppend(catalog.activeTable(database, table), mutations)
@@ -77,7 +78,10 @@ internal class ImmutableEdgeApi(
             payload.putObject("context")
             if (index != null) {
                 val (start, end) = if (direction == "OUT") sourceKey to targetKey else targetKey to sourceKey
-                val prefix = indexPrefix(descriptor, index.name("index"), direction, start)
+                val prefix = immutableIndexPrefix(
+                    catalog.tenant, descriptor.text("database"), descriptor.text("table"),
+                    descriptor.text("storage"), index.name("index"), direction, start,
+                )
                 val rowKey = ByteArrayOutputStream().apply {
                     write(prefix)
                     for (field in index.requiredArray("fields")) {
@@ -94,7 +98,11 @@ internal class ImmutableEdgeApi(
         return AppendBatch(rows, results)
     }
 
-    private data class IndexScanSelection(val prefix: ByteArray, val range: IndexScanRange)
+    private data class IndexScanSelection(
+        val prefix: ByteArray,
+        val range: IndexScanRange,
+        val conversationMember: Long?,
+    )
 
     fun scan(database: String, table: String, index: String, params: Map<String, String>): Any {
         val selected = selectIndexRange(database, table, index, params, delete = false)
@@ -107,7 +115,9 @@ internal class ImmutableEdgeApi(
                 require(decoded.size > prefix.size && decoded.copyOf(prefix.size).contentEquals(prefix)) { "Invalid offset" }
             }
         }
-        val rows = storage.scanRange(selected.range.start, selected.range.stop, after, limit + 1)
+        val rows = selected.conversationMember?.let { member ->
+            ConversationTurnTable(storage, catalog.tenant).scan(member, selected.range, after, limit + 1)
+        } ?: storage.scanRange(selected.range.start, selected.range.stop, after, limit + 1)
         val page = rows.take(limit)
         val hasNext = rows.size > limit
         return mapOf(
@@ -160,18 +170,20 @@ internal class ImmutableEdgeApi(
         } else {
             json.readTree(start)
         }
-        val prefix = indexPrefix(descriptor, index, direction, scalarKey(type, startValue))
+        val physicalDatabase = descriptor.text("database")
+        val physicalTable = descriptor.text("table")
+        val prefix = immutableIndexPrefix(
+            catalog.tenant, physicalDatabase, physicalTable, descriptor.text("storage"),
+            index, direction, scalarKey(type, startValue),
+        )
         val range = params["ranges"]?.let { immutableIndexRange(prefix, indexMetadata, schema, it) }
             ?: IndexScanRange(prefix, prefixSuccessor(prefix))
-        return IndexScanSelection(prefix, range)
-    }
-
-    private fun indexPrefix(table: JsonNode, index: String, direction: String, start: ByteArray): ByteArray {
-        val address = URI.create(table.text("storage"))
-        return key(
-            "index", address.authority ?: "default", address.path,
-            catalog.tenant, table.text("database"), table.text("table"), index, direction,
-        ) + start
+        val conversationMember = if (physicalDatabase == MANAGED_DATABASE && physicalTable == MANAGED_CONVERSATION_TABLE) {
+            startValue.longValue().takeIf { it > 0 }
+        } else {
+            null
+        }
+        return IndexScanSelection(prefix, range, conversationMember)
     }
 
     private companion object {
@@ -182,4 +194,17 @@ internal class ImmutableEdgeApi(
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
     }
+}
+
+internal fun immutableIndexPrefix(
+    tenant: String,
+    database: String,
+    table: String,
+    storage: String,
+    index: String,
+    direction: String,
+    start: ByteArray,
+): ByteArray {
+    val address = URI.create(storage)
+    return key("index", address.authority ?: "default", address.path, tenant, database, table, index, direction) + start
 }

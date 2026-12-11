@@ -100,6 +100,17 @@ class ConversationContract(Contract):
         self.expect_turns(703, 2, 2, (1, 2))
         self.expect_turns(708, 1, 2, (2,))
 
+        legacy = "/graph/v3/databases/agent_store/tables/conversation_turns/edges/scan/by_turn"
+        query = f"{legacy}?start=701&direction=OUT"
+        first = self.request("GET", f"{query}&limit=1")
+        expect([edge["target"] for edge in first["edges"]], [1], "legacy row on managed graph")
+        expect(first["hasNext"], True, "legacy graph pagination")
+        page = self.request("GET", f"{query}&limit=2&offset={first['offset']}")
+        expect([edge["target"] for edge in page["edges"]], [2, 3], "legacy cursor ordering")
+        expect(page["hasNext"], False, "legacy graph terminal page")
+        ranged = self.request("GET", f"{query}&ranges=turn:bt:2,3")
+        expect([edge["target"] for edge in ranged["edges"]], [2, 3], "legacy turn range on managed graph")
+
         for member in (704, 705, 706):
             self.expect_unavailable(member, "Recent turns contain conflicting data")
         for member in (707, 709):

@@ -69,12 +69,13 @@ fun main(args: Array<String>) {
     val executor = Executors.newVirtualThreadPerTaskExecutor()
     val server = HttpServer.create(InetSocketAddress(System.getenv("ACTIONBASE_AGENT_STORE_HOST") ?: "127.0.0.1", System.getenv("ACTIONBASE_AGENT_STORE_PORT")?.toInt() ?: 8080), 0)
     val catalog = MetadataCatalog(storage)
-    val workspaces = AgentWorkspace(storage)
+    catalog.installManagedSchema()
+    val workspaces = AgentWorkspace(storage, catalog)
     val conversationHead = ConversationHead(storage, relaySettings?.let {
         KafkaConversationHead(it.bootstrapServers, it.topic, it.groupId)
     })
     val api = ImmutableEdgeApi(storage, catalog)
-    val mutable = MutableEdgeApi(storage, catalog)
+    val mutable = MutableEdgeApi(storage, catalog, workspaces)
     val conversationRead = conversationRedis?.let { ConversationRead(createConversationSources(it, storage)) }
     val ingress = if (conversationWrite) ConversationIngress(
         checkNotNull(relaySettings).bootstrapServers,
@@ -250,6 +251,7 @@ private fun route(
     if (path.getOrNull(6) != "edges") throw HttpFailure(404, "Unknown route")
     val sync = path.size == 8 && path[7] == "sync"
     if ((path.size == 7 || sync) && method == "POST") {
+        requireManagedWritable(database)
         if (sync) {
             val parameters = exchange.queryParts().groupBy({ it.first }, { it.second })
             parameters.validateOptionalBoolean("lock")
@@ -275,7 +277,10 @@ private fun route(
     }
     if (path.size == 9 && path[7] == "scan") {
         if (method == "GET") return api.scan(database, table, path[8], exchange.queryParameters())
-        if (method == "DELETE") return api.scanDelete(database, table, path[8], exchange.scanDeleteParameters())
+        if (method == "DELETE") {
+            requireManagedWritable(database)
+            return api.scanDelete(database, table, path[8], exchange.scanDeleteParameters())
+        }
     }
     throw HttpFailure(404, "Unknown route")
 }

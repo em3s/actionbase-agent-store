@@ -62,16 +62,28 @@ history to read the stored conversation through Agent Store.
 ## Workspace and restart recovery
 
 Open **Workspace** in the inspector to edit `AGENTS.md`, `SOUL.md`,
-`IDENTITY.md`, `USER.md`, or `MEMORY.md`. **Reload** reads the saved snapshot
-and **Save** replaces it using the displayed revision. An empty workspace is
-shown as unconfigured. If a save reports a revision conflict, copy your
-unsaved edits before reloading. A workspace read failure stops the turn.
+`IDENTITY.md`, `USER.md`, and `MEMORY.md` in one panel. The panel refreshes
+while the tab is visible and preserves unsaved edits. **Save** overwrites
+the edited files in the latest snapshot and preserves other files. If
+concurrent updates prevent a save, the editor keeps your draft so you can
+try again. A workspace read failure stops the turn.
 
 The editor uses `GET` and `PUT /agent-store/v1/workspaces/{member}`. The
 snapshot contains `revision` and `files`. A fresh runtime uses the saved
-profile and recent conversation as context. Runtime adapters can use
-temporary files and databases during the turn. Use synthetic content for
-demos. In live mode, the selected model provider receives the turn context.
+profile and recent conversation as context. Use synthetic content for demos.
+In live mode, the selected model provider receives the turn context.
+
+### Save memory from nanobot
+
+In model-backed mode, nanobot uses its native `read_file`, `apply_patch`,
+and `write_file` interfaces with Actionbase-backed workspace content.
+Read access covers the five managed documents. Writes are limited to
+`USER.md` and `memory/MEMORY.md` (shown as `MEMORY.md` in the editor).
+The demo confirms the Actionbase revision before reporting a successful save.
+The strict nanobot turn keeps the session in memory and creates no local
+session database or workspace document files. Other runtimes can restore
+the same saved profile and history. Native memory writes for those
+adapters remain future work.
 
 Omit `--member-id` to open a new demo conversation. To reopen an existing
 one after restarting, pass the member ID printed at startup as `--member-id`.
@@ -80,9 +92,48 @@ The demo discovers the last accepted turn through
 and the history is still catching up, the chat shows a waiting state. Use
 **Reload history** to check again.
 
+To serve multiple members from one demo process, repeat `--tenant` with
+distinct route names and member IDs:
+
+```sh
+uv run examples/nanobot_web.py --tenant alpha=101 --tenant beta=202
+```
+
+Open `/tenants/alpha/` and `/tenants/beta/` at the printed local address. Each
+route uses its own conversation, workspace, cursor, and trace. Keep route
+names and member IDs the same when restarting the demo.
+
 Run one demo writer per member. Member IDs scope the local demo's data.
-The demo assumes a trusted local environment and provides no end-user
-authentication, OAuth session restoration, or account connectors.
+Use the routes in a trusted local environment. A route name selects a
+member for the demo. Hosted services need to authenticate the user and
+enforce which member they can read and write.
+
+### Check local state isolation on macOS
+
+`examples/strict_workspace.py` starts a process under a macOS Seatbelt
+filesystem policy. The process and its children can read required OS files
+and explicitly allowed installation directories. They can write to fresh
+temporary scratch and to the listed OS devices. The kernel denies file
+content reads and writes outside the corresponding allowlists. The
+launcher removes its scratch directory when the process exits.
+
+Use an absolute interpreter path from a prepared environment. Supply read
+roots for the interpreter, its packages, the demo code, and any local
+runtime binaries and libraries that the process needs:
+
+```sh
+(
+  cd /private/tmp
+  python3 "$DEMO_ROOT/examples/strict_workspace.py" \
+    --read-root "$DEMO_ROOT" --read-root "$PYTHON_INSTALLATION" \
+    -- "$DEMO_PYTHON" "$DEMO_ROOT/examples/nanobot_web.py"
+)
+```
+
+Keep persistent application state outside those read roots and leave
+`ACTIONBASE_AGENT_STORE_TRACE_FILE` unset so the demo uses in-memory traces.
+The profile applies to local subprocesses. Docker-launched runtimes use
+their own container isolation.
 
 ### Verify recovery and tool calls
 
@@ -92,6 +143,7 @@ authentication, OAuth session restoration, or account connectors.
 | Empty workspace and read failure | An empty member shows an unconfigured workspace. A workspace read failure results in zero model requests and zero appended turns. |
 | Cold conversation recovery | After persistence, expire the member's Redis cache and restart the demo against the same store. History reloads in order and the next turn uses the restored context. |
 | Member scope | Two disposable members with distinct markers each see their own workspace, history, and tool results. |
+| Single and shared demo processes | With identical fixture inputs, compare each runtime's standalone and shared-process transcript, rendered reply, failure and retry behavior, and tool outcomes. |
 | Tool observability | Match the read-only tool call and result in **Agent & tools** to the following model request. |
 
 ## Inspect a turn

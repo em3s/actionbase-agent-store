@@ -122,7 +122,7 @@ internal fun applyRelayEvent(
         return
     }
     val event = ConversationEvent.fromEnvelope(payload)
-    val write = event.immutableWrite()
+    val write = event.immutableWrite(ConversationTurnTable(storage))
     persistTurns(listOf(event)) {
         if (storage.writeOnce(write.marker, listOf(write.row), requireUnchangedRows = true)) "durable" else "replayed"
     }
@@ -132,7 +132,8 @@ internal fun applyRelayTurns(bytes: ByteArray, storage: AgentStoreStorage) {
     val payload: JsonNode = conversationEventReader.readTree(bytes)
     require(payload.isArray && payload.size() in 1..64) { "Apply turns requires an array of 1 to 64 events" }
     val events = payload.map { ConversationEvent.fromEnvelope(it) }
-    val writes = events.map(ConversationEvent::immutableWrite)
+    val table = ConversationTurnTable(storage)
+    val writes = events.map { it.immutableWrite(table) }
     persistTurns(events) {
         storage.writeImmutableBatch(writes)
         "durable"
@@ -159,12 +160,11 @@ private inline fun persistTurns(events: List<ConversationEvent>, persist: () -> 
 private data class ConversationEvent(val eventId: String, val memberId: Long, val turnNumber: Long, val payload: JsonNode) {
     fun trace(): ConversationTraceEvent = ConversationTraceEvent(memberId, eventId, turnNumber)
 
-    fun immutableWrite(): ImmutableWrite {
+    fun immutableWrite(table: ConversationTurnTable): ImmutableWrite {
         val encoded = encode()
         val markerKey = ("conversation-event\u0000" + eventId + "\u0000").toByteArray(UTF_8)
         val marker = StorageRow(markerKey, MessageDigest.getInstance("SHA-256").digest(encoded))
-        val row = StorageRow(conversationKey(memberId, turnNumber), encoded)
-        return ImmutableWrite(marker, row)
+        return table.write(memberId, ConversationTurn(eventId, turnNumber, payload.canonicalPayload()), marker)
     }
 
     fun encode(): ByteArray = json.writeValueAsBytes(
@@ -212,7 +212,7 @@ private data class ConversationEvent(val eventId: String, val memberId: Long, va
     }
 }
 
-private fun JsonNode.canonicalPayload(): JsonNode = when {
+internal fun JsonNode.canonicalPayload(): JsonNode = when {
     isObject -> json.createObjectNode().also { sorted ->
         fieldNames().asSequence().sorted().forEach { field ->
             sorted.set<JsonNode>(field, path(field).canonicalPayload())

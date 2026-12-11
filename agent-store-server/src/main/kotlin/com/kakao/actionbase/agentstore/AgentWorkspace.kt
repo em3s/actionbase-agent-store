@@ -5,23 +5,79 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 
 internal const val MAX_WORKSPACE_JSON_BYTES = 2 * 1024 * 1024
+internal const val WORKSPACE_TARGET = "workspace"
+
+private val workspaceProperties = mapOf(
+    "SOUL.md" to "soul",
+    "MEMORY.md" to "memory",
+    "USER.md" to "user",
+    "IDENTITY.md" to "identity",
+    "AGENTS.md" to "agents",
+)
+
+internal fun managedWorkspaceSchema(): JsonNode = json.createObjectNode().apply {
+    put("type", "edge")
+    put("direction", "OUT")
+    putObject("source").put("type", "long")
+    putObject("target").put("type", "string")
+    val properties = putArray("properties")
+    workspaceProperties.values.forEach { name ->
+        properties.addObject().put("name", name).put("type", "string").put("nullable", true)
+    }
+}
 
 internal data class WorkspaceSnapshot(val revision: Long, val files: Map<String, String>)
 
-internal class AgentWorkspace(private val storage: AgentStoreStorage) {
-    fun read(member: String): WorkspaceSnapshot = decode(storage.get(key(positiveMemberId(member))))
+internal class AgentWorkspace(
+    private val storage: AgentStoreStorage,
+    catalog: MetadataCatalog,
+) {
+    private val prefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_WORKSPACE_TABLE), catalog.tenant)
+    private val target = json.nodeFactory.textNode(WORKSPACE_TARGET)
+    private val targetKey = scalarKey("string", target)
+
+    fun read(member: String): WorkspaceSnapshot = load(positiveMemberId(member)).second
+
+    fun prepareGraphSources(sources: List<String>) = sources.map(::positiveMemberId).forEach(::load)
 
     fun replace(member: String, request: JsonNode): WorkspaceSnapshot {
-        val key = key(positiveMemberId(member))
+        val id = positiveMemberId(member)
+        val key = key(id)
         val requested = parse(request)
-        val stored = storage.get(key)
-        val current = decode(stored)
+        val (stored, current) = load(id)
         if (current.revision != requested.revision) throw HttpFailure(409, "Workspace revision changed")
         if (current.revision == Long.MAX_VALUE) throw HttpFailure(409, "Workspace revision limit reached")
         val updated = WorkspaceSnapshot(current.revision + 1, requested.files)
-        val row = StorageRow(key, json.writeValueAsBytes(updated))
+        val row = StorageRow(key, encode(id, updated))
         if (!storage.compareAndWrite(key, stored, listOf(row))) throw HttpFailure(409, "Workspace revision changed")
         return updated
+    }
+
+    private fun load(member: Long): Pair<ByteArray?, WorkspaceSnapshot> {
+        val key = key(member)
+        val legacyKey = legacyKey(member)
+        repeat(32) {
+            val stored = storage.get(key)
+            if (stored != null) return stored to decode(member, stored)
+            val legacy = storage.get(legacyKey)
+            if (legacy == null) {
+                // A concurrent migration may have removed the legacy row after our first read.
+                val current = storage.get(key)
+                return current to if (current == null) WorkspaceSnapshot(0, emptyMap()) else decode(member, current)
+            }
+            val snapshot = decodeLegacy(legacy)
+            val encoded = encode(member, snapshot)
+            if (storage.compareAndWrite(key, null, listOf(StorageRow(key, encoded)), listOf(legacyKey))) {
+                return encoded to snapshot
+            }
+        }
+        throw HttpFailure(503, "Workspace migration changed concurrently, retry the request")
+    }
+
+    private fun encode(member: Long, snapshot: WorkspaceSnapshot): ByteArray {
+        val properties = json.createObjectNode()
+        workspaceProperties.forEach { (filename, name) -> properties.put(name, snapshot.files[filename]) }
+        return json.writeValueAsBytes(mutableEdgeState(snapshot.revision, json.nodeFactory.numberNode(member), target, properties))
     }
 
     private fun parse(document: JsonNode): WorkspaceSnapshot {
@@ -32,30 +88,56 @@ internal class AgentWorkspace(private val storage: AgentStoreStorage) {
         ) { "Workspace update requires revision and files" }
 
         val content = files.properties().associate { (name, value) ->
-            require(name in FILE_NAMES && value.isTextual) { "Invalid workspace filename or content" }
-            val text = value.textValue()
-            require(UTF_8.newEncoder().canEncode(text)) { "Workspace file must contain valid UTF-8 text" }
-            require(text.toByteArray(UTF_8).size <= MAX_FILE_BYTES) { "Workspace file exceeds 65536 UTF-8 bytes" }
-            name to text
+            require(name in workspaceProperties) { "Invalid workspace filename" }
+            name to fileText(value)
         }
         return WorkspaceSnapshot(revision.longValue(), content)
     }
 
-    private fun decode(bytes: ByteArray?): WorkspaceSnapshot {
-        if (bytes == null) return WorkspaceSnapshot(0, emptyMap())
-        return try {
-            val stored: JsonNode = conversationEventReader.readTree(bytes)
+    private fun fileText(value: JsonNode): String {
+        require(value.isTextual) { "Workspace file must be a string" }
+        val text = value.textValue()
+        require(UTF_8.newEncoder().canEncode(text)) { "Workspace file must contain valid UTF-8 text" }
+        require(text.toByteArray(UTF_8).size <= MAX_FILE_BYTES) { "Workspace file exceeds 65536 UTF-8 bytes" }
+        return text
+    }
+
+    private fun decode(member: Long, bytes: ByteArray): WorkspaceSnapshot =
+        decodeStored(bytes) { stored ->
+            val revision = stored.path("version")
+            check(revision.isIntegralNumber && revision.canConvertToLong() && revision.longValue() > 0)
+            val source = stored.path("source")
+            check(source.isIntegralNumber && source.canConvertToLong() && source.longValue() == member && stored.path("target") == target)
+            val properties = stored.path("properties")
+            check(properties.isObject && properties.size() == workspaceProperties.size)
+            val files = buildMap {
+                workspaceProperties.forEach { (filename, name) ->
+                    val value = checkNotNull(properties.get(name))
+                    if (!value.isNull) put(filename, fileText(value))
+                }
+            }
+            WorkspaceSnapshot(revision.longValue(), files)
+        }
+
+    private fun decodeLegacy(bytes: ByteArray): WorkspaceSnapshot =
+        decodeStored(bytes) { stored ->
             parse(stored).also { check(it.revision > 0) }
+        }
+
+    private fun decodeStored(bytes: ByteArray, decode: (JsonNode) -> WorkspaceSnapshot): WorkspaceSnapshot =
+        try {
+            decode(conversationEventReader.readTree(bytes))
         } catch (_: Exception) {
             throw IllegalStateException("Invalid stored workspace snapshot")
         }
-    }
 
     private fun key(member: Long): ByteArray =
+        prefix + scalarKey("long", json.nodeFactory.numberNode(member)) + targetKey
+
+    private fun legacyKey(member: Long): ByteArray =
         "agent-workspace\u0000".toByteArray(UTF_8) + ByteBuffer.allocate(Long.SIZE_BYTES).putLong(member).array()
 
     companion object {
         private const val MAX_FILE_BYTES = 65_536
-        private val FILE_NAMES = setOf("SOUL.md", "MEMORY.md", "USER.md", "IDENTITY.md", "AGENTS.md")
     }
 }

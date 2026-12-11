@@ -284,10 +284,36 @@ The accepted filenames are `SOUL.md`, `MEMORY.md`, `USER.md`,
 `IDENTITY.md`, and `AGENTS.md`. Values are strings with a 64 KiB UTF-8
 limit per file and a 2 MiB limit for the encoded HTTP request.
 
+Startup provisions the managed v3 database `agent_store`. The workspace
+API saves one mutable edge per member in `workspace`. The worker saves
+durable turns in the immutable `conversation_turns` table. Use the same
+member ID as in the demo to inspect both tables.
+
+```sh
+api=http://127.0.0.1:8080/graph/v3/databases/agent_store/tables
+member=101
+curl -fsS "$api/workspace/edges/get?source=$member&target=workspace"
+curl -fsS "$api/conversation_turns/edges/scan/by_turn?start=$member&direction=OUT&limit=10"
+```
+
+In the workspace edge, the version is the workspace revision. The nullable
+string properties `soul`, `memory`, `user`, `identity`, and `agents` preserve the
+difference between missing files and blank files. The turn index orders
+rows by turn number. Each turn has `turn`, `event_id`, and a
+JSON-encoded `payload` property. Use the workspace and conversation
+APIs for writes. The managed names are reserved. Generic graph writes
+and schema changes to these tables return `403`.
+
+Stop writers from the earlier release before upgrading. The first read
+or write for an existing workspace moves its prior storage record to
+the managed table in one atomic operation and preserves its revision.
+Startup fails if existing metadata already claims the database name.
+
 The dual-backend suite runs `workspace_storage.py` on Redis and SlateDB
 backed by MinIO. It checks exact UTF-8 text, blank and omitted files, member
-isolation, validation before writing, and one winner for two concurrent
-writes at the same revision. It repeats read checks after restarting.
+isolation, validation, one winner for concurrent writes at the same
+revision, and a legacy row migration. Graph reads check the stored edges
+before and after restarting.
 
 `GET /agent-store/v1/conversations/{memberId}/head` returns
 `{"throughTurn": N}`, the highest durable or broker-admitted turn
@@ -298,11 +324,12 @@ A broker outage, retention gap, or exceeded recovery bound returns
 pending offsets remain contiguous. A recovered turn can still be pending
 apply and temporarily unavailable to the turn-window endpoint.
 
-The external worker contract checks workspace revision conflicts and
-member isolation. It clears the fixture's Redis stream, restarts the
-server with the worker stopped, and recovers the broker-admitted head
-before the turn becomes visible. It checks the durable head again
-after replay and restart.
+The external worker contract checks a workspace revision race for one
+member while another member writes independently. It interleaves turns from
+both members in one Kafka partition, clears both Redis streams, and restarts
+the server with the worker stopped. Each member's head reflects its own
+pending turns. Once the worker applies the records, the exact conversation
+windows, heads, workspace files, and committed offset survive restart.
 
 ## External worker batch apply
 
@@ -358,3 +385,32 @@ message must receive a reply based on the restored transcript. The model runs
 locally. The nanobot contract uses a local OpenAI-compatible fixture to check
 server-managed model settings after restart. The browser dependency is used
 only by this explicit command.
+
+### Single and shared demo processes
+
+Run the parity check with the five external runtimes configured in
+[Runtime setup](../examples/README.md#runtime-setup):
+
+```sh
+uv run contracts/stateless_workspace.py --parity --native-memory --kafka-bin "$KAFKA_HOME/bin" \
+  --runtime "openclaw=$OPENCLAW_BIN" --runtime "zeroclaw=$ZEROCLAW_BIN" \
+  --runtime "picoclaw=$PICOCLAW_BIN" --runtime "hermes=$HERMES_PYTHON" \
+  --runtime nanoclaw=docker
+```
+
+This compares the same runtime in a standalone demo process and a shared
+two-member process. The fixture uses
+deterministic model responses and synthetic workspace files. It compares
+the conversation transcript, rendered Markdown, failed-send and retry
+behavior, and normalized tool outcomes. It exercises simultaneous requests
+for the two members and checks recovery after a demo and store restart with
+the fixture's Redis cache removed.
+
+The paired `--parity --native-memory` flags also exercise nanobot's
+managed file tools. One member reads and patches an existing `USER.md`.
+Another writes a new `USER.md`. Both verify their own result in the editor,
+the workspace API, and the v3 edge. The fixture checks that a write to
+`AGENTS.md` is rejected and that the saved memory survives restart.
+The same fixture inputs and configuration are used in both topologies.
+Live model providers can return different wording or take different amounts
+of time.

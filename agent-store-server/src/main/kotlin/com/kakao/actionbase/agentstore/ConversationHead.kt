@@ -7,15 +7,17 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer
 import java.time.Duration
 
 internal class ConversationHead(
-    private val storage: AgentStoreStorage,
+    storage: AgentStoreStorage,
     private val queue: KafkaConversationHead?,
 ) {
+    private val turns = ConversationTurnTable(storage)
+
     fun read(member: String): Map<String, Long> {
         val memberId = positiveMemberId(member)
         // A relay commits only after applying durable rows. Read those rows after observing
         // the offset snapshot so a concurrent commit cannot hide a turn from both sources.
         val accepted = queue?.pending(memberId) ?: 0L
-        return mapOf("throughTurn" to maxOf(accepted, lastDurableTurn(storage, memberId)))
+        return mapOf("throughTurn" to maxOf(accepted, turns.head(memberId)))
     }
 }
 

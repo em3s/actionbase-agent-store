@@ -17,6 +17,45 @@ internal class MetadataCatalog(
 
     private val catalogRevision = key("catalog", "revision")
 
+    fun installManagedSchema() {
+        val database = MANAGED_DATABASE
+        val versionKey = key("catalog", "managed-schema", database)
+        val version = "1".toByteArray(UTF_8)
+        val definitions = mapOf(
+            MANAGED_WORKSPACE_TABLE to managedWorkspaceSchema(),
+            MANAGED_CONVERSATION_TABLE to managedConversationSchema(),
+        )
+        val databaseDefinition = descriptor(json.createObjectNode().put("comment", "Agent Store managed schema"))
+            .put("database", database)
+        val rows = listOf(StorageRow(key("database", database), json.writeValueAsBytes(databaseDefinition))) +
+            definitions.map { (name, schema) ->
+                val normalized = normalizeSchema(schema)
+                val table = descriptor(json.createObjectNode().put("comment", "Agent Store managed table"))
+                    .put("type", normalized.text("type"))
+                    .put("database", database)
+                    .put("table", name)
+                    .put("mode", "SYNC")
+                    .put("storage", "datastore://$database/$name")
+                table.set<JsonNode>("schema", normalized)
+                StorageRow(key("table", database, name), json.writeValueAsBytes(table))
+            }
+        changeCatalog {
+            val installed = storage.get(versionKey)
+            if (installed == null) {
+                if (storage.get(key("database", database)) != null ||
+                    storage.scan(key("table", database), null, 1).isNotEmpty() ||
+                    storage.scan(key("alias", database), null, 1).isNotEmpty()
+                ) throw HttpFailure(409, "Managed database name conflicts with existing metadata")
+                CatalogChange(Unit, rows = rows + StorageRow(versionKey, version))
+            } else {
+                if (!installed.contentEquals(version) || rows.any { !storage.get(it.key).contentEquals(it.value) }) {
+                    throw HttpFailure(409, "Managed schema version or metadata does not match")
+                }
+                CatalogChange(Unit)
+            }
+        }
+    }
+
     private fun <T> changeCatalog(plan: () -> CatalogChange<T>): T {
         repeat(32) {
             val revision = storage.get(catalogRevision)
@@ -40,6 +79,7 @@ internal class MetadataCatalog(
 
     fun createDatabase(body: JsonNode): JsonNode {
         val name = body.name("database")
+        requireManagedWritable(name)
         val descriptor = descriptor(body).put("database", name)
         val databaseKey = key("database", name)
         return changeCatalog {
@@ -52,6 +92,7 @@ internal class MetadataCatalog(
         storage.get(key("database", name))?.let(json::readTree) ?: throw HttpFailure(404, "Unknown database")
 
     fun updateDatabase(name: String, body: JsonNode): JsonNode? {
+        requireManagedWritable(name)
         require(body.isObject) { "Database update must be a JSON object" }
         val active = body.requestedActive()
         val comment = body.requestedText("comment")
@@ -67,6 +108,7 @@ internal class MetadataCatalog(
     }
 
     fun deleteDatabase(name: String) {
+        requireManagedWritable(name)
         val databaseKey = key("database", name)
         changeCatalog {
             val current = storage.get(databaseKey)?.let(json::readTree)
@@ -109,6 +151,7 @@ internal class MetadataCatalog(
         }
 
     fun createTable(database: String, body: JsonNode): JsonNode {
+        requireManagedWritable(database)
         val name = body.name("table")
         val schema = normalizeSchema(body.path("schema"))
         val address = body.text("storage")
@@ -203,6 +246,7 @@ internal class MetadataCatalog(
     }
 
     fun updateTable(database: String, table: String, body: JsonNode): JsonNode? {
+        requireManagedWritable(database)
         require(body.isObject) { "Table update must be a JSON object" }
         val active = body.requestedActive()
         val comment = body.requestedText("comment")
@@ -225,6 +269,7 @@ internal class MetadataCatalog(
     }
 
     fun deleteTable(database: String, table: String) {
+        requireManagedWritable(database)
         val tableKey = key("table", database, table)
         changeCatalog {
             val current = storage.get(tableKey)?.let(json::readTree)
@@ -241,6 +286,7 @@ internal class MetadataCatalog(
         storage.get(key("alias", database, alias))?.let(json::readTree)
 
     fun createAlias(database: String, body: JsonNode): JsonNode? {
+        requireManagedWritable(database)
         val name = body.name("alias")
         val target = body.name("table")
         val aliasKey = key("alias", database, name)
@@ -255,6 +301,7 @@ internal class MetadataCatalog(
     }
 
     fun updateAlias(database: String, alias: String, body: JsonNode): JsonNode? {
+        requireManagedWritable(database)
         require(body.isObject) { "Alias update must be a JSON object" }
         val active = body.requestedActive()
         val comment = body.requestedText("comment")
@@ -270,6 +317,7 @@ internal class MetadataCatalog(
     }
 
     fun deleteAlias(database: String, alias: String) {
+        requireManagedWritable(database)
         val aliasKey = key("alias", database, alias)
         changeCatalog {
             val current = storage.get(aliasKey)?.let(json::readTree)
@@ -327,6 +375,14 @@ internal class MetadataCatalog(
         const val metadataScanSize = 256
         val storageUri = Regex("datastore://([a-z][a-z0-9_]*)?/[a-z][a-z0-9_]*")
     }
+}
+
+internal const val MANAGED_DATABASE = "agent_store"
+internal const val MANAGED_WORKSPACE_TABLE = "workspace"
+internal const val MANAGED_CONVERSATION_TABLE = "conversation_turns"
+
+internal fun requireManagedWritable(database: String) {
+    if (database == MANAGED_DATABASE) throw HttpFailure(403, "Use Agent Store APIs to change the managed database")
 }
 
 private val entityName = Regex("[a-z][a-z0-9_]{0,63}")
