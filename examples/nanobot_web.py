@@ -7,7 +7,9 @@
 
 import argparse
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from http.client import HTTPException
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +36,7 @@ from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.runtime_control import AgentRuntimeControl
 from nanobot.config.schema import Config
 from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
+from nanobot.session.summary import is_empty_summary
 from nanobot.webui.session_identity import webui_session_key
 
 from browser_use_checkpoint import BrowserUseCheckpointTransport, run_snapshot_turn as run_browser_use_turn, validate_prompt
@@ -137,7 +140,7 @@ RECOVERY_POLICIES = {
 RECOVERY_TOOL_INDEX = {"read": (0,), "write": (2,), "chain": (0, 2)}
 
 
-def chat_messages(messages, current):
+def chat_messages(messages, current=None):
     """Project the runtime transcript onto the demo's public chat protocol."""
     conversation = []
     for message in messages:
@@ -151,7 +154,8 @@ def chat_messages(messages, current):
             conversation.append(row)
     for row in reversed(conversation):
         if row["role"] == "user":
-            row["content"] = current
+            if current is not None:
+                row["content"] = current
             return conversation
     raise ModelError("nanobot did not pass the current user message.")
 
@@ -174,7 +178,7 @@ def model_tool_calls(calls):
 
 class WebDemoModel(DemoModel):
     def __init__(self, message, provider, trace, workspace, *, recovery_mode=None, resuming=False,
-                 saved_tool=None):
+                 saved_tool=None, portable_context=None, confirm_archive_owner=None):
         super().__init__(provider_name="demo")
         self.message = message
         self.provider = provider
@@ -185,17 +189,79 @@ class WebDemoModel(DemoModel):
         self.tool_ids = set()
         self.recovery_mode = recovery_mode
         self.resuming = resuming
+        self.portable_context = portable_context
+        self.confirm_archive_owner = confirm_archive_owner
+        self._archive_entered = False
+        self._archive_failed = False
+        self._archive = ContextVar("nanobot_archive", default=False)
         if recovery_mode == "chain" and saved_tool is not None:
             checkpoint = saved_tool["state"]["runtimeCheckpoint"]
             self.tool_rounds = checkpoint["iteration"] + 1
             pairs = [*checkpoint["preceding_messages"], checkpoint["assistant_message"]]
             self.tool_ids = {call["id"] for row in pairs for call in row.get("tool_calls", ())}
 
+    def portable_summary(self, summarize):
+        async def archive(*args, **kwargs):
+            self._archive_entered = True
+            token = self._archive.set(True)
+            try:
+                if self._archive_failed or self.provider is None or kwargs.get("provider_state") is not None:
+                    raise ModelError("Portable nanobot compaction requires an independent live model request.")
+                return await summarize(*args, **{**kwargs, "persist": False})
+            except Exception:
+                self._archive_failed = True
+                raise
+            finally:
+                self._archive.reset(token)
+
+        return archive
+
+    def _portable_messages(self, original, conversation):
+        # Only the leading system frame assembled by WorkspaceContextBuilder is
+        # trusted. Other system rows in the restored transcript stay private.
+        if original and original[0].get("role") == "system":
+            content = original[0].get("content")
+            if self.portable_context.trusts_system_prompt(content):
+                self._reject_private_archive_data(content)
+                return [{"role": "system", "content": content}, *conversation]
+        return conversation
+
+    def _trace_portable_model(self, component, action, detail):
+        if self.trace is not None:
+            self.trace(component, action, self.portable_context.redact_archive_trace(detail))
+
+    def _reject_private_archive_data(self, value):
+        encoded = json.dumps(value, ensure_ascii=False)
+        protected = (self.provider.api_key, str(self.workspace.root), str(self.workspace.root.resolve()))
+        if any(secret and json.dumps(secret, ensure_ascii=False)[1:-1] in encoded for secret in protected):
+            raise ModelError("The native context contains private host data.")
+
+    async def _archive_chat(self, messages):
+        if self._archive_failed:
+            raise ModelError("The native context archive did not complete.")
+        conversation = self._portable_messages(messages, chat_messages(messages))
+        self._reject_private_archive_data(conversation)
+        if self.confirm_archive_owner is not None:
+            await asyncio.to_thread(self.confirm_archive_owner)
+        response = await asyncio.to_thread(self.provider.chat, conversation, tools=[], trace=None)
+        answer = response["content"]
+        if (response["toolCalls"] or response["finishReason"] != "stop"
+                or not isinstance(answer, str) or not answer.strip()):
+            raise ModelError("The model did not complete a text-only context archive.")
+        self._reject_private_archive_data(answer)
+        if self.confirm_archive_owner is not None:
+            await asyncio.to_thread(self.confirm_archive_owner)
+        return LLMResponse(content=answer, finish_reason="stop")
+
     async def chat(self, messages, **kwargs):
         try:
+            if self._archive.get():
+                return await self._archive_chat(messages)
             conversation = (resume_projection(messages, chat_messages) if self.resuming
                             else chat_messages(messages, self.message))
-            if self.recovery_mode is None:
+            if self.portable_context is not None and self.provider is not None:
+                conversation = self._portable_messages(messages, conversation)
+            elif self.recovery_mode is None:
                 conversation = self.workspace.model_messages(conversation)
             if self.provider:
                 policy = RECOVERY_POLICIES.get(self.recovery_mode, FILE_TOOL_POLICY)
@@ -206,7 +272,13 @@ class WebDemoModel(DemoModel):
                 else:
                     round_limit = 1 if self.recovery_mode else MAX_TOOL_ROUNDS
                     tools = kwargs.get("tools", []) if not self.resuming and self.tool_rounds < round_limit else []
-                response = await asyncio.to_thread(self.provider.chat, conversation, tools=tools, trace=self.trace)
+                if self._archive_entered:
+                    if self.confirm_archive_owner is not None:
+                        await asyncio.to_thread(self.confirm_archive_owner)
+                    if self._archive_failed:
+                        raise ModelError("The native context archive did not complete.")
+                model_trace = self._trace_portable_model if self.portable_context is not None else self.trace
+                response = await asyncio.to_thread(self.provider.chat, conversation, tools=tools, trace=model_trace)
                 calls = model_tool_calls(response["toolCalls"])
                 if calls:
                     offered = {item["function"]["name"] for item in tools}
@@ -236,6 +308,8 @@ class WebDemoModel(DemoModel):
                 return LLMResponse(content=response["content"], tool_calls=calls,
                                    finish_reason=response["finishReason"])
         except ModelError as error:
+            if self._archive.get():
+                self._archive_failed = True
             self.failure = error
             raise
 
@@ -258,20 +332,61 @@ class WebDemoModel(DemoModel):
 
 
 class WorkspaceContextBuilder(ContextBuilder):
-    def __init__(self, workspace, snapshot):
+    def __init__(self, workspace, snapshot, *, portable_compaction=False):
         super().__init__(workspace)
         self.skills.shared_skills = workspace / "skills"
         self.profile = snapshot.context_message
+        self.portable_compaction = portable_compaction
+        self._system_prompts = {}
+        self._summaries = set()
 
-    def build_system_prompt(self, **_):
+    def build_system_prompt(self, *, session_summary=None, **_):
         # The workspace supplies the demo profile without loading local skill
         # aliases, bootstrap files, or memory from the nanobot instance home.
-        return self.profile["content"] if self.profile else ""
+        profile = self.profile["content"] if self.profile else ""
+        trace_prompt = profile
+        if self.portable_compaction and session_summary is not None:
+            summary = session_summary["text"]
+            if not is_empty_summary(summary):
+                last_active = session_summary["last_active"]
+                datetime.fromisoformat(last_active)
+                archived = ("[Archived Context Summary]\n\n"
+                            f"Previous conversation summary (last active {last_active}):\n{summary}")
+                trace_prompt = "\n\n---\n\n".join(
+                    filter(None, (profile, "[Archived context omitted]")),
+                )
+                self._summaries.add(summary)
+                profile = "\n\n---\n\n".join(filter(None, (profile, archived)))
+        if self.portable_compaction and profile:
+            self._system_prompts[profile] = trace_prompt
+        return profile
+
+    def trusts_system_prompt(self, content):
+        return isinstance(content, str) and content in self._system_prompts
+
+    def redact_archive_trace(self, detail):
+        if not self._summaries:
+            return detail
+
+        def redact(value):
+            if isinstance(value, str):
+                value = self._system_prompts.get(value, value)
+                for summary in self._summaries:
+                    value = value.replace(summary, "[Archived context omitted]")
+            elif isinstance(value, dict):
+                return {key: redact(item) for key, item in value.items()}
+            elif isinstance(value, list):
+                return [redact(item) for item in value]
+            return value
+
+        return redact(detail)
 
 
 async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_workspace, replace_workspace,
                       *, native_chain=None, native_gap=(), inflight=None, recovery_mode=None,
-                      require_checkpoint=False):
+                      require_checkpoint=False, portable_compaction=False, confirm_archive_owner=None):
+    if portable_compaction and (native_chain is None or native_gap or inflight is not None or recovery_mode is not None):
+        raise ValueError("Portable compaction requires a fixed completed nanobot session.")
     root = runtime_workspace.root
     workspace = root / "workspace"
     workspace.mkdir()
@@ -313,14 +428,19 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
             trace("Runtime", f"Check native {recovery_mode} checkpoint", {"restored": saved_tool is not None})
     if require_checkpoint and saved_tool is None:
         raise ReadBoundaryError("The saved native checkpoint is unavailable.", status=503, preserve_attempt=True)
+    context = WorkspaceContextBuilder(workspace, runtime_workspace, portable_compaction=portable_compaction)
     model = WebDemoModel(message, provider, trace, runtime_workspace, recovery_mode=recovery_mode,
-                         resuming=saved_tool is not None, saved_tool=saved_tool)
+                         resuming=saved_tool is not None, saved_tool=saved_tool,
+                         portable_context=context if portable_compaction else None,
+                         confirm_archive_owner=confirm_archive_owner)
     tools = ToolRegistry()
     completed_turn = None
     with memory_sessions(workspace) as sessions:
         if native_chain is not None:
             try:
-                previous = restore_completed_session(sessions, session_key, native_chain)
+                previous = restore_completed_session(
+                    sessions, session_key, native_chain, allow_summary=portable_compaction,
+                )
             except ValueError:
                 raise RequestError(HTTPStatus.CONFLICT, "The native nanobot checkpoint chain is invalid.") from None
         if saved_tool is not None:
@@ -328,9 +448,11 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
             hydrate_read(sessions, session_key, saved_tool, event_id=event_id, original_text=message,
                          model=provider.model, format_name=format_name)
         loop = AgentLoop.from_config(
-            config, context_builder=WorkspaceContextBuilder(workspace, runtime_workspace), provider=model, tool_registry=tools,
+            config, context_builder=context, provider=model, tool_registry=tools,
             session_manager=sessions, hooks=[ToolTrace(trace, file_tools)] if trace or file_tools else None,
         )
+        if portable_compaction:
+            loop.consolidator.summarize_transcript = model.portable_summary(loop.consolidator.summarize_transcript)
         if native_chain is not None:
             # Native file tools address the virtual workspace. Do not persist
             # the stock local workspace annotation in cross-process history.
@@ -426,7 +548,9 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
                 raise RuntimeError("nanobot did not produce a complete reply")
             if native_chain is not None:
                 try:
-                    completed_turn = await export_completed_turn(sessions, session_key, previous_messages=previous)
+                    completed_turn = await export_completed_turn(
+                        sessions, session_key, previous_messages=previous, allow_summary=portable_compaction,
+                    )
                 except ValueError:
                     raise RequestError(HTTPStatus.BAD_GATEWAY,
                                        "The completed nanobot turn could not be checkpointed.") from None
@@ -532,6 +656,8 @@ class Conversation:
         self.native_mode = self.checkpoints is not None or self.mixed_checkpoints is not None
         self.inflight_checkpoint = inflight_checkpoint
         self.recovery_mode = recovery_mode
+        self.portable_nanobot_compaction = (self.checkpoint_runtime == "nanobot" and self.mixed_checkpoints is None
+                                           and inflight_checkpoint is None and recovery_mode is None)
         if recovery_mode is not None or inflight_checkpoint is not None:
             if (recovery_mode not in RECOVERY_POLICIES or inflight_checkpoint is None or self.admission is None
                     or self.checkpoint_runtime != "nanobot" or self.mixed_checkpoints is not None or provider is None):
@@ -914,7 +1040,9 @@ class Conversation:
                     elif runtime in self.completed_adapters:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
-                        native_state = self.checkpoints.load_chain(turn_number - 1)
+                        native_state = self.checkpoints.load_chain(
+                            turn_number - 1, allow_summary=self.portable_nanobot_compaction,
+                        )
                     if runtime == "picoclaw":
                         restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
                         restored["hasSummary"] = native_state is not None and bool(native_state["summary"])
@@ -990,10 +1118,20 @@ class Conversation:
                 if runtime == "nanobot":
                     inflight = ((self.inflight_checkpoint, admitted_attempt)
                                 if self.inflight_checkpoint is not None else None)
+
+                    def confirm_archive_owner():
+                        try:
+                            self.admission.renew(admitted_attempt.identity, admitted_attempt.owner, timeout=2)
+                        except AdmissionError:
+                            raise ModelError("The context archive no longer has confirmed turn ownership.") from None
+
                     event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
                         message, history, provider, runtime_trace, workspace,
                         self.read_workspace, write_workspace, native_chain=native_state, native_gap=native_gap,
                         inflight=inflight, recovery_mode=self.recovery_mode, require_checkpoint=require_checkpoint,
+                        portable_compaction=self.portable_nanobot_compaction,
+                        confirm_archive_owner=(confirm_archive_owner
+                                               if self.portable_nanobot_compaction and admitted_attempt else None),
                     ))
                 elif runtime in self.completed_adapters:
                     adapter = self.completed_adapters[runtime]

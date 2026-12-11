@@ -11,7 +11,9 @@ from uuid import uuid4
 
 from nanobot.session import sqlite_archive
 from nanobot.providers.base import ProviderConversationState
+from nanobot.session.history_visibility import HIDDEN_HISTORY_META
 from nanobot.session.manager import Session, SessionManager
+from nanobot.session.summary import is_summary_checkpoint
 from nanobot.session.sqlite_store import SqliteSessionStore, _SCHEMA_MIGRATIONS
 from nanobot.session.types import SessionTypes
 
@@ -54,6 +56,8 @@ class MemorySessionManager(SessionManager):
         self._generation_exclusions = set()
         self._state = None
         self._restored_wire_bytes = 0
+        self._restored_offset = 0
+        self._restored_summary = None
 
 
 @contextmanager
@@ -130,44 +134,96 @@ def _decode_turn(turn, start, generation):
     }
 
 
-async def export_completed_turn(manager, key, *, previous_messages=()):
+def _summary_boundary(start, messages, header):
+    """Validate an ordinary stock compacted v1 delta and identify its anchor."""
+    boundary = header["last_consolidated"]
+    summary = header["metadata"].get("_last_summary")
+    markers = [index for index, message in enumerate(messages) if is_summary_checkpoint(message)]
+    if boundary == 0:
+        if "_last_summary" in header["metadata"] or markers:
+            raise ValueError("Native nanobot summary has no archive boundary.")
+        return None
+    if (not isinstance(summary, dict) or summary.keys() != {"text", "last_active"}
+            or not isinstance(summary["text"], str) or not summary["text"].strip()
+            or header["provider_state"] is not None or boundary >= start + len(messages)):
+        raise ValueError("Invalid native nanobot summary.")
+    try:
+        datetime.fromisoformat(summary["last_active"])
+        if boundary >= start:
+            boundary_index = boundary - start
+            marker = messages[boundary_index]
+            if (markers != [boundary_index] or marker.keys() != {"role", "content", HIDDEN_HISTORY_META, "timestamp"}
+                    or marker["role"] != "user" or marker[HIDDEN_HISTORY_META] is not True):
+                raise ValueError("Invalid native nanobot summary anchor.")
+            datetime.fromisoformat(marker["timestamp"])
+        elif markers:
+            raise ValueError("Unexpected native nanobot summary anchor.")
+    except (TypeError, ValueError) as error:
+        raise ValueError("Invalid native nanobot summary anchor.") from error
+    return boundary, summary
+
+
+async def export_completed_turn(manager, key, *, previous_messages=(), allow_summary=False):
     """Export only an appended native turn and its current private state header."""
     session = await manager.state.read(key)
     if session is None or not session.policy.persist:
         raise ValueError("No completed native nanobot session exists.")
-    start = len(previous_messages)
-    if list(previous_messages) != session.messages[:start]:
+    local_start = len(previous_messages)
+    start = manager._restored_offset + local_start
+    if list(previous_messages) != session.messages[:local_start]:
         raise ValueError("The native session rewrote its committed transcript prefix.")
     turn = {
         "format": COMPLETED_SESSION_FORMAT,
         "start": start,
-        "messages": session.messages[start:],
+        "messages": session.messages[local_start:],
         "state": {
             "generation": session.generation,
             "createdAt": session.created_at.isoformat(),
             "updatedAt": session.updated_at.isoformat(),
-            "lastArchived": session.last_archived,
+            "lastArchived": manager._restored_offset + session.last_archived,
             "metadata": session.metadata,
             "providerState": session.provider_state.to_private_record() if session.provider_state else None,
         },
     }
-    size, _, _ = _decode_turn(turn, start, session.generation)
-    if (len(session.messages) > MAX_RESTORED_MESSAGES
-            or manager._restored_wire_bytes + size > MAX_RESTORED_SESSION_BYTES):
+    size, messages, header = _decode_turn(turn, start, session.generation)
+    wire_bytes = manager._restored_wire_bytes + size
+    message_count = len(session.messages)
+    if allow_summary:
+        summary = _summary_boundary(start, messages, header)
+        if summary is not None and summary[0] >= start:
+            wire_bytes, message_count = size, len(messages) - (summary[0] - start)
+        elif summary != manager._restored_summary:
+            raise ValueError("Native nanobot changed its retained summary.")
+    if message_count > MAX_RESTORED_MESSAGES or wire_bytes > MAX_RESTORED_SESSION_BYTES:
         raise ValueError("The native nanobot continuation exceeds the restore limit.")
     return turn
 
 
-def restore_completed_session(manager, key, turns):
+def restore_completed_session(manager, key, turns, *, allow_summary=False):
     """Hydrate a fresh RAM store from ordered private records before its owner starts."""
     if manager._state is not None or manager._store.load(key, history=False) is not None:
         raise ValueError("Restore requires a fresh nanobot session owner.")
     messages = []
     size_total = 0
     restored = None
-    for turn in turns:
+    offset = 0
+    expected_summary = None
+    for index, turn in enumerate(turns):
         generation = restored["generation"] if restored else None
-        size, suffix, restored = _decode_turn(turn, len(messages), generation)
+        start = offset + len(messages)
+        if allow_summary and index == 0:
+            start = turn.get("start") if isinstance(turn, dict) else None
+            if type(start) is not int or start < 0:
+                raise ValueError("Invalid native nanobot starting offset.")
+        size, suffix, restored = _decode_turn(turn, start, generation)
+        if allow_summary:
+            summary = _summary_boundary(start, suffix, restored)
+            if index == 0 and summary is not None and summary[0] >= start:
+                expected_summary = summary
+                offset = summary[0]
+                suffix = suffix[offset - start:]
+            if summary != expected_summary or (index == 0 and start and expected_summary is None):
+                raise ValueError("Native nanobot retained summary does not match its anchor.")
         size_total += size
         if size_total > MAX_RESTORED_SESSION_BYTES or len(messages) + len(suffix) > MAX_RESTORED_MESSAGES:
             raise ValueError("The native nanobot continuation exceeds the restore limit.")
@@ -175,6 +231,9 @@ def restore_completed_session(manager, key, turns):
     if restored is not None:
         # Stock save validates its atomic write and initializes a new local
         # revision. Generation, message offsets and native metadata survive.
+        restored["last_consolidated"] -= offset
         manager._store.save(Session(key=key, messages=deepcopy(messages), **deepcopy(restored)))
     manager._restored_wire_bytes = size_total
+    manager._restored_offset = offset
+    manager._restored_summary = expected_summary
     return tuple(deepcopy(messages))

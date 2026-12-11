@@ -20,6 +20,7 @@ from nanobot_session import (
     MAX_RESTORED_MESSAGES,
     MAX_RESTORED_SESSION_BYTES,
     _decode_turn,
+    _summary_boundary,
 )
 
 
@@ -270,11 +271,11 @@ class NanobotCheckpointTransport(SessionCheckpointTransport):
             raise CheckpointError(502, "invalid", "Actionbase returned an invalid native checkpoint page.")
         return page
 
-    def load_chain(self, through_turn, *, history=None):
-        """Restore every exact v1 checkpoint using bounded private pages."""
+    def load_chain(self, through_turn, *, history=None, allow_summary=False):
+        """Restore exact v1 checkpoints using bounded private pages."""
         if type(through_turn) is not int or not 0 <= through_turn <= self.max_turns:
             raise CheckpointError(409, "unsupported", "This native nanobot history is outside the supported window.")
-        if through_turn > MAX_RESTORED_MESSAGES:
+        if through_turn > MAX_RESTORED_MESSAGES and not allow_summary:
             raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
         identities = None
         if history is not None:
@@ -291,6 +292,7 @@ class NanobotCheckpointTransport(SessionCheckpointTransport):
         newest, seen_ids = [], set()
         bytes_used, message_count, next_start, generation = 0, 0, None, None
         upper, before = through_turn, None
+        latest_summary = None
         while upper:
             page = self._read_chain_page(through_turn, before, deadline)
             if monotonic() >= deadline:
@@ -319,18 +321,26 @@ class NanobotCheckpointTransport(SessionCheckpointTransport):
                     raise stale()
                 try:
                     size, messages, header = _decode_turn(state, start, generation)
+                    summary = _summary_boundary(start, messages, header) if allow_summary else None
                 except ValueError:
                     raise stale() from None
                 bytes_used += size
                 if next_start is not None and start + len(messages) != next_start:
                     raise stale()
                 generation, next_start = header["generation"], start
-                message_count += len(messages)
+                anchored = summary is not None and summary[0] >= start
+                message_count += len(messages) - (summary[0] - start if anchored else 0)
                 if bytes_used > MAX_RESTORED_SESSION_BYTES or message_count > MAX_RESTORED_MESSAGES:
                     raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
+                if not newest:
+                    latest_summary = summary
+                elif summary != latest_summary:
+                    raise stale()
                 newest.append(state)
+                if anchored:
+                    return tuple(reversed(newest))
             upper = first - 1
-        if next_start != 0:
+        if next_start != 0 or latest_summary is not None:
             raise stale()
         return tuple(reversed(newest))
 

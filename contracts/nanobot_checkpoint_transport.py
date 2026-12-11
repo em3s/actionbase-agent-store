@@ -5,16 +5,21 @@
 # ///
 """Verify private native checkpoint send and restore against a loopback HTTP fixture."""
 
+import asyncio
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from nanobot_checkpoint import COMPLETED_SESSION_FORMAT, CheckpointError, NanobotCheckpointTransport
+from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
+from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
 
 
 TOKEN = "fixture-session-auth-only"
@@ -104,6 +109,64 @@ def expect_failure(reason, operation, *, uncertain=False):
         raise AssertionError(f"The checkpoint transport did not report {reason}.")
 
 
+def archived_restore(transport):
+    anchor_turn = 4980
+    boundary = 6001
+    timestamp = datetime(2026, 12, 1, 12).isoformat()
+    summary = {"text": "An archived fact", "last_active": timestamp}
+    marker = {"role": "user", "content": SUMMARY_CONTINUATION_TEXT,
+              "_hidden_history": True, "timestamp": timestamp}
+
+    def compacted(page):
+        for record in page["checkpoints"]:
+            turn = record["turnNumber"]
+            state = record["state"]
+            if turn < anchor_turn:
+                continue
+            state["state"].update(lastArchived=boundary, metadata={"_last_summary": dict(summary)})
+            if turn == anchor_turn:
+                state.update(start=boundary - 1, messages=[{"role": "user", "content": "Archived input"},
+                                                          dict(marker), {"role": "assistant", "content": "After marker"}])
+            else:
+                state.update(start=boundary + 1 + turn - anchor_turn)
+    Fixture.mutation = compacted
+    requests = len(Fixture.requests)
+    restored = transport.load_chain(5000, allow_summary=True)
+    assert len(Fixture.requests) == requests + 2
+    assert len(restored) == 21 and restored[0]["start"] == boundary - 1
+    with TemporaryDirectory() as directory, memory_sessions(Path(directory)) as manager:
+        retained = restore_completed_session(manager, "test:summary", restored, allow_summary=True)
+        assert len(retained) == 22 and retained[0] == marker
+        assert manager._restored_offset == boundary
+        local = manager._store.load("test:summary")
+        assert local.last_archived == 0 and local.metadata["_last_summary"] == summary
+        assert all(message["content"] != SUMMARY_CONTINUATION_TEXT for message in local.get_history())
+        local.add_message("user", "New input")
+        local.add_message("assistant", "New reply")
+        manager._store.save(local)
+        exported = asyncio.run(export_completed_turn(manager, "test:summary",
+                                                     previous_messages=retained, allow_summary=True))
+        assert exported["start"] == boundary + len(retained)
+        assert exported["state"]["lastArchived"] == boundary
+        assert [message["content"] for message in exported["messages"]] == ["New input", "New reply"]
+
+    # Wrong marker, broken retained offsets, and mutated summary metadata all
+    # fail without reading earlier pages as a fallback.
+    for corrupt in (
+        lambda state: state["messages"][1].update(_hidden_history=False),
+        lambda state: state.update(start=boundary - 2),
+        lambda state: state["state"].update(metadata={"_last_summary": {"text": "Changed", "last_active": timestamp}}),
+    ):
+        def malformed(page):
+            compacted(page)
+            for record in page["checkpoints"]:
+                if record["turnNumber"] == anchor_turn:
+                    corrupt(record["state"])
+        Fixture.mutation = malformed
+        expect_failure("stale", lambda: transport.load_chain(5000, allow_summary=True))
+    Fixture.mutation = None
+
+
 def verify(base):
     transport = NanobotCheckpointTransport(base, 42, TOKEN)
     original = {"eventId": DISPLAY[0]["eventId"], "turnNumber": 1, "payload": {"runtime": "nanobot"}}
@@ -165,6 +228,7 @@ def verify(base):
     Fixture.mutation = expand
     expect_failure("limit", lambda: transport.load_chain(101))
     Fixture.mutation = None
+    archived_restore(transport)
 
     for status, reply, reason, uncertain in (
         (403, {"message": PRIVATE}, "authorization", False),
