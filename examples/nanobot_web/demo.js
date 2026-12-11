@@ -544,7 +544,7 @@ function renderRuntimes(runtimes) {
     return option;
   }));
   runtime.value = runtimes.some(({id, enabled}) => id === selected && enabled)
-    ? selected : "nanobot";
+    ? selected : (runtimes.find(({enabled}) => enabled)?.id ?? "");
   updateRuntime();
 }
 

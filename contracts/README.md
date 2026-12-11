@@ -449,6 +449,35 @@ The storage contract checks authorization, public projections, replay, and cold
 recovery. The browser contract compares native tool context across standalone
 and shared processes and checks recovery with Redis conversation entries cleared.
 
+## Completed PicoClaw sessions
+
+The [scoped launcher](../examples/README.md#resume-completed-picoclaw-sessions)
+runs PicoClaw's post-turn summarization inline. The replacement snapshot
+contains its summary and retained native messages, including completed tool
+context. Recovery reads the exact snapshot for the latest accepted turn from
+the private `agent_store.session_checkpoints` table. The checkpoint and its
+display turn share one event ID. The ordinary conversation API serves the
+display turn.
+
+Use the same host-only `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` setup as for
+[completed nanobot sessions](#completed-nanobot-sessions), with a fresh member
+and PicoClaw for each turn. An older publishing authority or relay worker
+rejects the new snapshot format. Upgrade both before enabling it.
+
+The fixture compares native tool continuation and the compacted summary and
+retained tail against the stock PicoClaw v0.3.1 executable. With `--browser`,
+it checks private same-event storage and cold restore in standalone and
+shared demo processes. It also drives native compaction at the stock threshold
+and checks that the generated summary is saved and that both the summary and
+the exact retained message tail return after a cold restart. Use the
+[browser contract prerequisites](#optional-browser-contract).
+
+```sh
+uv run --no-env-file contracts/native_picoclaw_browser.py \
+  --stock "$PICOCLAW_BIN" --runner "$runner_dir/picoclaw-native" --browser \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
 ## External worker batch apply
 
 `external_worker_batch.py` uses the same external worker services, with

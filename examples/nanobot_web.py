@@ -36,7 +36,7 @@ from nanobot.config.schema import Config
 from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
 
 from demo_markdown import format_history
-from nanobot_checkpoint import CheckpointError, MAX_NATIVE_TURNS, NanobotCheckpointTransport
+from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
@@ -334,6 +334,7 @@ class Conversation:
         self.external_runtimes = external_runtimes or {}
         self.provider = provider
         self.checkpoints = checkpoints
+        self.checkpoint_runtime = checkpoints.runtime if checkpoints is not None else None
         self.admission = admission
         self.local_admission = None
         self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
@@ -521,7 +522,8 @@ class Conversation:
             }
 
     def runtime_option(self, name, label):
-        enabled = name == "nanobot" or (self.checkpoints is None and name in self.external_runtimes)
+        enabled = (name == self.checkpoint_runtime if self.checkpoint_runtime is not None
+                   else name == "nanobot" or name in self.external_runtimes)
         live_enabled = enabled and self.provider is not None
         native_name, modes = RUNTIME_TOOL_CAPABILITIES[name]
         providers = [mode for mode in modes if enabled and (mode == "demo" or live_enabled)]
@@ -555,7 +557,9 @@ class Conversation:
             "tools": tools,
         }
 
-    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo", request_id=None):
+    def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None):
+        if runtime is None:
+            runtime = self.checkpoint_runtime or "nanobot"
         with self.lock:
             if self.admission is None:
                 self.ensure_cursor()
@@ -563,8 +567,9 @@ class Conversation:
                     raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
             elif request_id is None:
                 request_id = uuid4().hex
-            if self.checkpoints is not None and runtime != "nanobot":
-                raise RequestError(HTTPStatus.CONFLICT, "Native checkpoint mode only supports nanobot.")
+            if self.checkpoint_runtime is not None and runtime != self.checkpoint_runtime:
+                label = RUNTIME_NAMES[self.checkpoint_runtime]
+                raise RequestError(HTTPStatus.CONFLICT, f"Native checkpoint mode only supports {label}.")
             if runtime != "nanobot" and runtime not in self.external_runtimes:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
             if provider_mode not in {"demo", "live"}:
@@ -585,31 +590,40 @@ class Conversation:
                 return result
 
     def prepare_turn(self, turn_number, runtime):
-        native_chain = None
+        native_state = None
         if self.checkpoints is not None:
-            if turn_number > MAX_NATIVE_TURNS:
-                raise RequestError(HTTPStatus.CONFLICT, "This native nanobot history is outside the supported window.")
+            if turn_number > self.checkpoints.max_turns:
+                label = RUNTIME_NAMES[runtime]
+                raise RequestError(HTTPStatus.CONFLICT, f"This native {label} history is outside the supported window.")
             try:
-                with self.trace.step("Demo → Actionbase", "Restore native nanobot session", runtime=runtime,
+                with self.trace.step("Demo → Actionbase", f"Restore native {runtime} session", runtime=runtime,
                                      mode="completed-native", turnNumber=turn_number) as restored:
-                    native_chain = self.checkpoints.load_chain(turn_number - 1)
-                    restored["restoredTurns"] = len(native_chain)
+                    if runtime == "picoclaw":
+                        native_state = self.checkpoints.load_snapshot(turn_number - 1)
+                        restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
+                        restored["hasSummary"] = native_state is not None and bool(native_state["summary"])
+                    else:
+                        native_state = self.checkpoints.load_chain(turn_number - 1)
+                        restored["restoredTurns"] = len(native_state)
             except CheckpointError as error:
                 raise RequestError(error.status, str(error)) from None
         history = self.read_window(turn_number)
         workspace_state = self.read_workspace()
-        return native_chain, history, workspace_state
+        return native_state, history, workspace_state
 
     def execute_turn(self, message, turn_number, runtime, provider_mode, provider, request_id,
                      prepared, write_workspace, *, write_memory=None, admitted_event_id=None):
-        native_chain, history, workspace_state = prepared
+        native_state, history, workspace_state = prepared
         workspace_receipt = None
         completed_turn = None
 
         def model_trace(component, action, detail):
-            if native_chain is not None and component in {"Model", "Tool"}:
-                fields = {"callId", "durationMs", "mode", "model", "name", "requestId", "status"}
-                detail = {key: detail[key] for key in detail.keys() & fields}
+            if self.checkpoints is not None and component in {"Model", "Tool"}:
+                fields = {"callId", "durationMs", "mode", "model", "name", "nativeName", "requestId", "status"}
+                safe = {key: detail[key] for key in detail.keys() & fields}
+                if component == "Tool" and detail.get("path") in ("USER.md", "memory/MEMORY.md"):
+                    safe["path"] = detail["path"]
+                detail = safe
             self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
 
         try:
@@ -626,8 +640,14 @@ class Conversation:
                 if runtime == "nanobot":
                     event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
                         message, history, provider, runtime_trace, workspace,
-                        self.read_workspace, write_workspace, native_chain=native_chain,
+                        self.read_workspace, write_workspace, native_chain=native_state,
                     ))
+                elif self.checkpoint_runtime == "picoclaw":
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt, completed_turn = picoclaw.run_snapshot_turn(
+                        message, history, executable, prior=native_state, provider=provider, trace=runtime_trace,
+                        workspace=workspace, read_workspace=self.read_workspace, replace_workspace=write_workspace,
+                    )
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                     _, executable = self.external_runtimes[runtime]
                     event_id, payload, workspace_receipt = WORKSPACE_RUNTIME_ADAPTERS[runtime].run_workspace_turn(
@@ -649,7 +669,7 @@ class Conversation:
                     raise ModelError("The model API returned a response containing the credential.")
                 event_id = admitted_event_id or event_id
                 observed["eventId"] = event_id
-                if native_chain is None:
+                if self.checkpoints is None:
                     observed["messages"] = messages
         except WorkspaceWriteError as error:
             raise RequestError(HTTPStatus.BAD_GATEWAY, "The workspace edit did not complete in Actionbase.") from error
@@ -1018,7 +1038,7 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
                         raise ValueError("invalid request")
                     message = payload.get("message")
                     through_turn = payload.get("throughTurn")
-                    runtime = payload.get("runtime", "nanobot")
+                    runtime = payload.get("runtime", scoped.checkpoint_runtime or "nanobot")
                     provider_mode = payload.get("provider", "demo")
                     request_id = payload.get("requestId")
                     if not isinstance(message, str) or not 1 <= len(message.strip()) <= MAX_MESSAGE:
@@ -1092,6 +1112,8 @@ def main():
                         help="Require Basic credentials from a private JSON file for the configured members.")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Enable an external runtime. Repeat for each executable.")
+    parser.add_argument("--native-runtime", choices=("nanobot", "picoclaw"),
+                        help="Select a native checkpoint runtime. The session token alone defaults to nanobot.")
     args = parser.parse_args()
     if args.member_id is not None and not 1 <= args.member_id < 2**63:
         parser.error("member ID must be within the positive signed 64-bit range")
@@ -1105,6 +1127,10 @@ def main():
     except (ModelError, ValueError) as error:
         parser.error(str(error))
     runtimes = configure_runtimes(parser, args.runtime)
+    if args.native_runtime is not None and os.getenv(TOKEN_ENV) is None:
+        parser.error(f"--native-runtime requires {TOKEN_ENV}")
+    if args.native_runtime == "picoclaw" and "picoclaw" not in runtimes:
+        parser.error("--native-runtime picoclaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
     tenant_ids = configure_tenants(parser, args.tenant)
     tenant_access = None
     if args.tenant_auth_file is not None:
@@ -1117,7 +1143,8 @@ def main():
             parser.error(str(error))
 
     def scoped_conversation(member):
-        checkpoints = NanobotCheckpointTransport.from_environment(args.base_url, member)
+        transport = PicoClawCheckpointTransport if args.native_runtime == "picoclaw" else NanobotCheckpointTransport
+        checkpoints = transport.from_environment(args.base_url, member)
         admission = TurnAdmission.from_environment(args.base_url, member)
         return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints, admission=admission)
 

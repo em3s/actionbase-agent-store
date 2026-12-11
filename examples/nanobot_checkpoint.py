@@ -1,4 +1,4 @@
-"""Private Actionbase host transport for completed nanobot continuation records."""
+"""Private Actionbase host transport for completed native session records."""
 
 import json
 import os
@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from claw_adapters import picoclaw_snapshot
 from nanobot_session import (
     COMPLETED_SESSION_FORMAT,
     MAX_COMPLETED_TURN_BYTES,
@@ -22,7 +23,6 @@ MAX_NATIVE_TURNS = 100
 MAX_CHAIN_SECONDS = 15
 MAX_EVENT_BYTES = 512 * 1024
 MAX_DISPLAY_BYTES = 4 * 1024 * 1024
-_RUNTIME = "nanobot"
 _EVENT_ID = re.compile(r"[a-zA-Z0-9._:-]{1,128}")
 
 
@@ -45,7 +45,7 @@ def _encode(value):
     try:
         return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, UnicodeError, ValueError, RecursionError):
-        raise CheckpointError(502, "invalid", "Invalid native nanobot checkpoint data.") from None
+        raise CheckpointError(502, "invalid", "Invalid native checkpoint data.") from None
 
 
 def _native_turn(state):
@@ -64,17 +64,38 @@ def _event_id(value):
     return isinstance(value, str) and _EVENT_ID.fullmatch(value) is not None
 
 
+def _pico_snapshot(state):
+    try:
+        picoclaw_snapshot.validate_snapshot(state)
+    except OverflowError:
+        raise CheckpointError(413, "limit", "The native PicoClaw checkpoint exceeds its size limit.") from None
+    except (TypeError, ValueError, RecursionError):
+        raise CheckpointError(502, "invalid", "Invalid native PicoClaw checkpoint data.") from None
+
+
+def checkpoint_attachment(runtime, state):
+    if runtime == "nanobot":
+        _native_turn(state)
+        format_name = COMPLETED_SESSION_FORMAT
+    elif runtime == "picoclaw":
+        _pico_snapshot(state)
+        format_name = picoclaw_snapshot.FORMAT
+    else:
+        raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")
+    return {"runtime": runtime, "format": format_name, "state": state}
+
+
 def _http_failure(status, detail, *, read_checkpoint):
     if status == 409 and read_checkpoint:
         if detail == "Native checkpoint is unavailable for this turn":
-            return CheckpointError(409, "absent", "This turn has no native nanobot checkpoint.")
+            return CheckpointError(409, "absent", "This turn has no native session checkpoint.")
         if detail == "Native checkpoint format is not supported":
             return CheckpointError(409, "unsupported", "The native checkpoint format is unavailable.")
         return CheckpointError(409, "stale", "The native checkpoint does not match the committed turn.")
     if status == 503 and read_checkpoint and detail == "Native checkpoint turn is awaiting durable apply":
         return CheckpointError(503, "pending", "The native checkpoint has not been durably applied yet.")
     if status == 413:
-        return CheckpointError(413, "limit", "The native nanobot checkpoint exceeds its size limit.")
+        return CheckpointError(413, "limit", "The native checkpoint exceeds its size limit.")
     if status in {401, 403}:
         return CheckpointError(503, "authorization", "The native checkpoint service could not authorize the host.")
     if status == 404:
@@ -83,8 +104,10 @@ def _http_failure(status, detail, *, read_checkpoint):
                            "Actionbase could not confirm the native checkpoint operation.")
 
 
-class NanobotCheckpointTransport:
+class SessionCheckpointTransport:
     """Attach and restore exact Actionbase event records for one configured member."""
+
+    max_turns = 2**63 - 1
 
     def __init__(self, base_url, member_id, token, *, timeout=10):
         endpoint = urlsplit(base_url)
@@ -142,18 +165,15 @@ class NanobotCheckpointTransport:
                                   delivery_uncertain=method == "POST") from None
 
     def append(self, event, completed_turn):
-        """Submit one event with its private suffix. The caller owns any retry."""
+        """Submit one event with its private state. The caller owns any retry."""
         if not (isinstance(event, dict) and event.keys() == {"eventId", "turnNumber", "payload"}
                 and _event_id(event["eventId"]) and type(event["turnNumber"]) is int
-                and 1 <= event["turnNumber"] <= MAX_NATIVE_TURNS and isinstance(event["payload"], dict)
-                and event["payload"].get("runtime") == _RUNTIME):
-            raise CheckpointError(409, "unsupported", "Native checkpoints require a contiguous nanobot turn.")
-        _native_turn(completed_turn)
-        body = _encode(event | {"checkpoint": {
-            "runtime": _RUNTIME, "format": COMPLETED_SESSION_FORMAT, "state": completed_turn,
-        }})
+                and 1 <= event["turnNumber"] <= self.max_turns and isinstance(event["payload"], dict)
+                and event["payload"].get("runtime") == self.runtime):
+            raise CheckpointError(409, "unsupported", "The turn does not match the native checkpoint runtime.")
+        body = _encode(event | {"checkpoint": checkpoint_attachment(self.runtime, completed_turn)})
         if len(body) > MAX_EVENT_BYTES:
-            raise CheckpointError(413, "limit", "The native nanobot turn exceeds its size limit.")
+            raise CheckpointError(413, "limit", "The native turn exceeds its size limit.")
         status, ack = self._request(f"{self._session_url}/turns", method="POST", body=body, response_limit=4096)
         if (status != 202 or not isinstance(ack, dict) or ack.keys() != {"eventId", "cached"}
                 or ack["eventId"] != event["eventId"] or type(ack["cached"]) is not bool):
@@ -161,48 +181,59 @@ class NanobotCheckpointTransport:
                                   delivery_uncertain=True)
         return status, ack
 
+    def _public_window(self, through_turn, limit, deadline):
+        query = urlencode({"limit": limit, "throughTurn": through_turn})
+        status, response = self._request(f"{self._history_url}?{query}", private=False,
+                                         response_limit=MAX_DISPLAY_BYTES, deadline=deadline)
+        if status != 200 or not isinstance(response, dict):
+            raise CheckpointError(502, "invalid", "Actionbase returned an invalid conversation window.")
+        return response.get("turns")
+
+    def _display_event(self, display, turn):
+        if (not isinstance(display, dict) or type(display.get("turn")) is not int or display["turn"] != turn
+                or not _event_id(display.get("eventId"))):
+            raise CheckpointError(409, "stale", "The conversation window has an invalid checkpoint provenance.")
+        if not isinstance(display.get("payload"), dict) or display["payload"].get("runtime") != self.runtime:
+            raise CheckpointError(409, "unsupported", f"Native checkpoints require {self.runtime} for this turn.")
+        return display["eventId"]
+
+    def _read_state(self, turn, event_id, deadline):
+        query = urlencode({"runtime": self.runtime, "format": self.format, "throughTurn": turn, "eventId": event_id})
+        status, record = self._request(f"{self._session_url}/checkpoint?{query}", read_checkpoint=True,
+                                       response_limit=self.state_bytes + 4096, deadline=deadline)
+        if (status != 200 or not isinstance(record, dict)
+                or record.keys() != {"runtime", "format", "turnNumber", "eventId", "state"}):
+            raise CheckpointError(502, "invalid", "Actionbase returned an invalid native checkpoint record.")
+        if (record["runtime"] != self.runtime or record["format"] != self.format
+                or type(record["turnNumber"]) is not int or record["turnNumber"] != turn
+                or record["eventId"] != event_id):
+            raise CheckpointError(409, "stale", "The native checkpoint does not match the committed turn.")
+        return record["state"]
+
+
+class NanobotCheckpointTransport(SessionCheckpointTransport):
+    runtime = "nanobot"
+    format = COMPLETED_SESSION_FORMAT
+    state_bytes = MAX_COMPLETED_TURN_BYTES
+    max_turns = MAX_NATIVE_TURNS
+
     def load_chain(self, through_turn, *, history=None):
         """Load an entire completed nanobot chain from turn 1, or refuse the restore."""
         if type(through_turn) is not int or not 0 <= through_turn <= MAX_NATIVE_TURNS:
             raise CheckpointError(409, "unsupported", "This native nanobot history is outside the supported window.")
         deadline = monotonic() + MAX_CHAIN_SECONDS
         if history is None and through_turn:
-            query = urlencode({"limit": through_turn, "throughTurn": through_turn})
-            status, response = self._request(f"{self._history_url}?{query}", private=False,
-                                             response_limit=MAX_DISPLAY_BYTES, deadline=deadline)
-            if status != 200 or not isinstance(response, dict):
-                raise CheckpointError(502, "invalid", "Actionbase returned an invalid conversation window.")
-            history = response.get("turns")
+            history = self._public_window(through_turn, through_turn, deadline)
         elif history is None:
             history = ()
         if not isinstance(history, (tuple, list)) or len(history) != through_turn:
             raise CheckpointError(409, "stale", "Native checkpoints require the full ordered conversation window.")
 
-        identities = []
-        for ordinal, display in enumerate(history, 1):
-            if (not isinstance(display, dict) or type(display.get("turn")) is not int or display["turn"] != ordinal
-                    or not _event_id(display.get("eventId"))):
-                raise CheckpointError(409, "stale", "The conversation window has an invalid checkpoint provenance.")
-            if not isinstance(display.get("payload"), dict) or display["payload"].get("runtime") != _RUNTIME:
-                raise CheckpointError(409, "unsupported", "Native checkpoints require nanobot for every turn.")
-            identities.append(display["eventId"])
+        identities = [self._display_event(display, ordinal) for ordinal, display in enumerate(history, 1)]
 
         chain, total_bytes, message_count = [], 0, 0
         for ordinal, event_id in enumerate(identities, 1):
-            query = urlencode({
-                "runtime": _RUNTIME, "format": COMPLETED_SESSION_FORMAT,
-                "throughTurn": ordinal, "eventId": event_id,
-            })
-            status, record = self._request(f"{self._session_url}/checkpoint?{query}", read_checkpoint=True,
-                                           response_limit=MAX_COMPLETED_TURN_BYTES + 4096, deadline=deadline)
-            if (status != 200 or not isinstance(record, dict)
-                    or record.keys() != {"runtime", "format", "turnNumber", "eventId", "state"}):
-                raise CheckpointError(502, "invalid", "Actionbase returned an invalid native checkpoint record.")
-            if (record["runtime"] != _RUNTIME or record["format"] != COMPLETED_SESSION_FORMAT
-                    or type(record["turnNumber"]) is not int or record["turnNumber"] != ordinal
-                    or record["eventId"] != event_id):
-                raise CheckpointError(409, "stale", "The native checkpoint does not match the committed turn.")
-            state = record["state"]
+            state = self._read_state(ordinal, event_id, deadline)
             total_bytes += _native_turn(state)
             if state["start"] != message_count:
                 raise CheckpointError(409, "stale", "The native checkpoint chain is not contiguous.")
@@ -211,3 +242,24 @@ class NanobotCheckpointTransport:
                 raise CheckpointError(413, "limit", "This native nanobot history exceeds the restore limit.")
             chain.append(state)
         return tuple(chain)
+
+
+class PicoClawCheckpointTransport(SessionCheckpointTransport):
+    runtime = "picoclaw"
+    format = picoclaw_snapshot.FORMAT
+    state_bytes = picoclaw_snapshot.MAX_STATE_BYTES
+
+    def load_snapshot(self, through_turn):
+        """Load the latest completed replacement snapshot at the accepted cursor."""
+        if type(through_turn) is not int or not 0 <= through_turn <= self.max_turns:
+            raise CheckpointError(409, "unsupported", "This native PicoClaw history is outside the supported window.")
+        if through_turn == 0:
+            return None
+        deadline = monotonic() + MAX_CHAIN_SECONDS
+        history = self._public_window(through_turn, 1, deadline)
+        if not isinstance(history, list) or len(history) != 1:
+            raise CheckpointError(409, "stale", "The accepted conversation turn is unavailable for native restore.")
+        event_id = self._display_event(history[0], through_turn)
+        state = self._read_state(through_turn, event_id, deadline)
+        _pico_snapshot(state)
+        return state

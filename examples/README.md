@@ -88,7 +88,9 @@ The strict nanobot turn keeps the session in memory.
 Hermes Agent uses its native memory tool to add, patch, and remove entries
 in the saved workspace. PicoClaw can read, write, edit, and append
 `USER.md` and `memory/MEMORY.md`, with one managed action per turn.
-PicoClaw's dated notes and session files are outside this integration.
+This memory integration covers those two files. PicoClaw's
+[optional native session mode](#resume-completed-picoclaw-sessions)
+stores completed session snapshots separately.
 
 ZeroClaw uses `memory_store`, `memory_recall`, and `memory_forget` for
 keyed entries in `agent_store.memory_entries`, with one managed action
@@ -206,6 +208,37 @@ runs. Other members can proceed independently. The usual HTTP conversation
 append is disabled while coordination is enabled. See the
 [coordinated writer contract](../contracts/README.md#coordinated-conversation-writers)
 for deadlines and recovery behavior.
+
+### Resume completed PicoClaw sessions
+
+The default PicoClaw demo restores recent chat as context. The experimental
+native session mode restores PicoClaw's retained messages and summary from
+its latest completed turn. It covers one direct text session using PicoClaw
+v0.3.1's legacy context manager. Attachments and in-flight work are outside
+this scope.
+
+Build the [request-scoped launcher](claw_adapters/picoclaw_native/README.md)
+with Go 1.25.11. The build verifies the pinned upstream source before applying
+the session adapter.
+
+```sh
+runner_dir="$(mktemp -d)"
+examples/claw_adapters/picoclaw_native/build.sh "$runner_dir/picoclaw-native"
+```
+
+Set the same session token on Agent Store and the demo, then start with a
+fresh member. Pass the launcher to `--runtime` for this mode.
+
+```sh
+uv run examples/nanobot_web.py --member-id 101 --native-runtime picoclaw \
+  --runtime "picoclaw=$runner_dir/picoclaw-native"
+```
+
+For a shared demo, replace `--member-id` with distinct `--tenant` routes.
+Reopen the same members after restart. The session token alone still selects
+nanobot. Unset it for the default multi-runtime demo. The
+[PicoClaw snapshot contract](../contracts/README.md#completed-picoclaw-sessions)
+covers token setup, upgrade requirements, and recovery checks.
 
 ### Check local state isolation on macOS
 

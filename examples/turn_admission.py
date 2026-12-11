@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from runtime_workspace import MAX_WORKSPACE_REQUEST
-from nanobot_session import COMPLETED_SESSION_FORMAT
+from nanobot_checkpoint import CheckpointError, checkpoint_attachment
 
 
 TOKEN_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
@@ -184,8 +184,11 @@ class TurnAdmission:
 
     def complete(self, identity, owner, through_turn, event, checkpoint, workspace_revision=None):
         if checkpoint is not None:
-            event = {**event, "checkpoint": {"runtime": "nanobot", "format": COMPLETED_SESSION_FORMAT,
-                                             "state": checkpoint}}
+            try:
+                attachment = checkpoint_attachment(event["payload"]["runtime"], checkpoint)
+            except CheckpointError as error:
+                raise AdmissionError(error.status, str(error)) from None
+            event = {**event, "checkpoint": attachment}
         body = {**identity, "ownerToken": owner, "event": event}
         if workspace_revision is not None:
             body["workspaceRevision"] = workspace_revision
