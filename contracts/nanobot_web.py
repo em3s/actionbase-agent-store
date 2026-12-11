@@ -6,7 +6,8 @@
 """Check an agent runtime in the browser against external-worker Agent Store."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 from urllib.error import URLError
 from urllib.request import urlopen
 from unittest.mock import patch
@@ -27,6 +29,8 @@ from immutable_edge import expect
 from kafka_relay import eventually
 
 REPO = Path(__file__).resolve().parents[1]
+FIXTURE_PROVIDER_KEY = "actionbase-browser-contract-key"
+PROVIDER_ENV = {"ACTIONBASE_DEMO_API_KEY", "ACTIONBASE_DEMO_API_BASE", "ACTIONBASE_DEMO_MODEL"}
 FIRST = ("Green comet", "You said: Green comet")
 SECOND = ("What did I say?", "You said: What did I say?\n\nPrevious message: Green comet")
 THIRD = (
@@ -41,6 +45,40 @@ RUNTIME_LABELS = {
     "hermes": "Hermes Agent",
     "nanoclaw": "NanoClaw",
 }
+
+
+@contextmanager
+def fixture_openai():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != f"Bearer {FIXTURE_PROVIDER_KEY}":
+                self.send_error(400)
+                return
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            response = json.dumps({"choices": [{"message": {"content": THIRD[1]}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield {
+                "ACTIONBASE_DEMO_API_BASE": f"http://127.0.0.1:{server.server_port}/v1",
+                "ACTIONBASE_DEMO_API_KEY": FIXTURE_PROVIDER_KEY,
+            }, requests
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class NanobotBrowserContract(ExternalWorkerContract):
@@ -58,7 +96,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
             self.external["ACTIONBASE_AGENT_STORE_CONVERSATION_CACHE_TTL_SECONDS"] = "10"
 
     @contextmanager
-    def demo(self, through_turn):
+    def demo(self, through_turn, provider_env=None):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("127.0.0.1", self.demo_port))
@@ -68,14 +106,16 @@ class NanobotBrowserContract(ExternalWorkerContract):
             for name, executable in self.runtime_paths.items()
             for argument in ("--runtime", f"{name}={executable}")
         ]
+        env = {key: os.environ[key] for key in os.environ if key not in PROVIDER_ENV}
+        env.update(provider_env or {})
         with path.open("wb") as log:
             process = subprocess.Popen(
                 [
-                    "uv", "run", "examples/nanobot_web.py", "--base-url", self.base_url,
+                    "uv", "run", "--no-env-file", "examples/nanobot_web.py", "--base-url", self.base_url,
                     "--port", str(self.demo_port), "--member-id", str(self.member),
                     "--through-turn", str(through_turn), *runtime_args,
                 ],
-                cwd=REPO, stdout=log, stderr=log, start_new_session=True,
+                cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True,
             )
             try:
                 def ready():
@@ -173,9 +213,9 @@ class NanobotBrowserContract(ExternalWorkerContract):
         browser_expect(page.get_by_role("tab", name="History", exact=True)).to_have_attribute("aria-selected", "true")
         eventually("the refreshed history comes from SlateDB", lambda: has_source(0, 2))
 
-    def submit(self, page, pair, previous=()):
+    def submit(self, page, pair, previous=(), *, provider="demo"):
         page.locator("#runtime").select_option(self.runtime)
-        page.locator("#provider").select_option("demo")
+        page.locator("#provider").select_option(provider)
         page.locator("#message").fill(pair[0])
         page.locator("#message").press("Enter")
         self.transcript(page, (*previous, *pair))
@@ -196,7 +236,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                         with self.demo(0):
                             page.goto(self.demo_url, wait_until="domcontentloaded")
                             self.transcript(page, ())
-                            browser_expect(page.locator("#provider")).to_have_value("live")
+                            browser_expect(page.locator("#provider")).to_have_value("demo")
                             self.submit(page, FIRST)
                             self.submit(page, SECOND, FIRST)
                             self.wait_offset(2, worker)
@@ -212,15 +252,40 @@ class NanobotBrowserContract(ExternalWorkerContract):
                             expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
                                    "Redis has no cached turns before restart")
 
+                    live = self.runtime == "nanobot"
+                    model_service = fixture_openai() if live else nullcontext(({}, []))
                     with self.process("browser-store-restart", self.initial_group, extra_env=self.external):
-                        with self.demo(2):
+                        with model_service as (provider_env, model_requests), self.demo(2, provider_env):
                             page.reload(wait_until="domcontentloaded")
                             self.transcript(page, (*FIRST, *SECOND))
                             expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
                                    "browser rehydration did not use a warm Redis stream")
-                            self.submit(page, THIRD, (*FIRST, *SECOND))
+                            mode = "live" if live else "demo"
+                            browser_expect(page.locator("#provider")).to_have_value(mode)
+                            if live:
+                                response = page.request.post(f"{self.demo_url}/api/turns", data={
+                                    "message": THIRD[0], "throughTurn": 2, "provider": "live",
+                                    "openai": {"apiBase": "https://invalid.example", "apiKey": "unused"},
+                                })
+                                expect(response.status, 400, "chat rejects browser model settings")
+                                expect(model_requests, [], "invalid request did not invoke the model")
+                            self.submit(page, THIRD, (*FIRST, *SECOND), provider=mode)
                             self.wait_offset(3, worker)
                             self.verify_trace(page, (FIRST, SECOND, THIRD), requests_from=3)
+                            if live:
+                                expect(model_requests, [{
+                                    "model": "gpt-5.4-mini",
+                                    "messages": [
+                                        {"role": "user", "content": FIRST[0]},
+                                        {"role": "assistant", "content": FIRST[1]},
+                                        {"role": "user", "content": SECOND[0]},
+                                        {"role": "assistant", "content": SECOND[1]},
+                                        {"role": "user", "content": THIRD[0]},
+                                    ],
+                                    "stream": False,
+                                }], "OpenAI receives the server-configured model and restored context")
+                                expect(FIXTURE_PROVIDER_KEY in json.dumps(self.trace()), False,
+                                       "trace excludes the server API key")
                             expect(errors, [], "browser runtime errors")
                 finally:
                     browser.close()

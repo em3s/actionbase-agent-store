@@ -10,27 +10,17 @@ const provider = document.querySelector("#provider");
 const title = document.querySelector("#title");
 const intro = document.querySelector("#intro");
 const runtimeNote = document.querySelector("#runtime-note");
-const openAIButton = document.querySelector("#openai-settings-button");
-const openAIDialog = document.querySelector("#openai-settings");
-const openAIForm = document.querySelector("#openai-form");
-const openAIHelp = document.querySelector("#openai-help");
-const openAIUrl = document.querySelector("#openai-url");
-const openAIModel = document.querySelector("#openai-model");
-const openAIKey = document.querySelector("#openai-key");
-const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const canEnterOpenAIKey = window.isSecureContext && (
-  location.protocol === "https:" || loopbackHosts.has(location.hostname)
-);
 const nanobotIntro = intro.textContent;
+const canUseLiveMode = window.isSecureContext && (
+  location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+);
 let throughTurn = null;
 let busy = false;
 let runtimeLabels = new Map([["nanobot", "nanobot"]]);
 let runtimeLiveEnabled = new Set();
-let providerModes = [{id: "demo", label: "Demo", enabled: true}];
+let providerModes = [{id: "demo", label: "Local stub", enabled: true}];
 let defaultProvider = "demo";
 let selectedProvider;
-let openAIDefaults;
-let openAISettings;
 
 const traceStatus = document.querySelector("#trace-status");
 const traceTurnTabs = document.querySelector("#trace-turn-tabs");
@@ -69,7 +59,6 @@ function setBusy(value) {
   send.disabled = busy || throughTurn === null;
   runtime.disabled = busy || throughTurn === null;
   provider.disabled = busy || throughTurn === null;
-  openAIButton.disabled = busy || !canEnterOpenAIKey;
   reload.disabled = busy;
   message.readOnly = busy;
 }
@@ -101,19 +90,18 @@ function updateProvider() {
   const demo = provider.value === "demo";
   intro.textContent = demo && runtime.value === "nanobot"
     ? nanobotIntro : "This runtime reads the shared Agent Store history before each reply.";
-  runtimeNote.textContent = demo ? "Local demo model" : (openAIDefaults ? "OpenAI API" : "Live API model");
-  openAIButton.hidden = demo || !openAIDefaults || !canEnterOpenAIKey;
+  runtimeNote.textContent = demo ? "Local stub" : "OpenAI";
 }
 
 function renderProviders() {
   const selected = selectedProvider ?? defaultProvider;
   const options = providerModes.map(({id, label, enabled}) => {
-    const liveAvailable = !openAIDefaults || canEnterOpenAIKey || openAIDefaults.configured;
-    const available = enabled && (id !== "live" || (liveAvailable && runtimeLiveEnabled.has(runtime.value)));
-    let text = id === "live" && openAIDefaults ? "OpenAI API" : label;
-    if (enabled && id === "live" && !liveAvailable) text = `${text} (HTTPS or localhost required)`;
-    else if (!enabled) text = `${text} (setup required)`;
-    else if (!available) text = `${text} (unsupported by runtime)`;
+    const liveMode = id === "live";
+    const available = enabled && (!liveMode || (canUseLiveMode && runtimeLiveEnabled.has(runtime.value)));
+    let text = label;
+    if (liveMode && !canUseLiveMode) text = `${label} (HTTPS or localhost required)`;
+    else if (!enabled) text = `${label} (server setup required)`;
+    else if (!available) text = `${label} (unsupported by runtime)`;
     const option = new Option(text, id);
     option.disabled = !available;
     return option;
@@ -121,41 +109,6 @@ function renderProviders() {
   provider.replaceChildren(...options);
   provider.value = options.some((option) => option.value === selected && !option.disabled) ? selected : "demo";
   updateProvider();
-}
-
-function openAISettingsDialog() {
-  if (!canEnterOpenAIKey || !openAIDefaults || busy) return;
-  const settings = openAISettings ?? openAIDefaults;
-  openAIUrl.value = settings.apiBase;
-  openAIModel.value = settings.model;
-  openAIKey.value = settings.apiKey ?? "";
-  openAIUrl.setCustomValidity("");
-  openAIKey.setCustomValidity("");
-  openAIHelp.textContent = openAIDefaults.configured
-    ? "Leave the fields at their defaults to use the server configuration. Personal keys clear when you reload."
-    : "Enter an API key to use OpenAI. The key clears when you reload.";
-  openAIDialog.showModal();
-  openAIKey.focus();
-}
-
-function saveOpenAISettings(event) {
-  event.preventDefault();
-  const settings = {apiBase: openAIUrl.value.trim(), model: openAIModel.value.trim(), apiKey: openAIKey.value.trim()};
-  const url = URL.parse(settings.apiBase);
-  const secureEndpoint = url?.protocol === "https:" || (url?.protocol === "http:" && loopbackHosts.has(url.hostname));
-  if (!secureEndpoint || url.username || url.password || url.search || url.hash) {
-    openAIUrl.setCustomValidity("Use an HTTPS URL or a local HTTP endpoint without credentials, a query, or a fragment.");
-    openAIUrl.reportValidity();
-    return;
-  }
-  const changed = settings.apiBase !== openAIDefaults.apiBase || settings.model !== openAIDefaults.model;
-  if (!settings.apiKey && (changed || !openAIDefaults.configured)) {
-    openAIKey.setCustomValidity("Enter an API key to apply these settings.");
-    openAIKey.reportValidity();
-    return;
-  }
-  openAISettings = settings.apiKey ? settings : undefined;
-  openAIDialog.close();
 }
 
 function renderRuntimes(runtimes) {
@@ -216,8 +169,7 @@ async function refresh() {
   throughTurn = state.throughTurn;
   member.textContent = `Member ${state.memberId}`;
   providerModes = state.providerModes ?? providerModes;
-  openAIDefaults = state.openai;
-  defaultProvider = canEnterOpenAIKey ? state.defaultProvider ?? "demo" : "demo";
+  defaultProvider = state.defaultProvider ?? "demo";
   renderRuntimes(state.runtimes);
   render(state.turns);
   const count = state.turns.length;
@@ -247,14 +199,6 @@ form.addEventListener("submit", async (event) => {
   const text = message.value.trim();
   if (busy || throughTurn === null || !text) return;
   const request = {message: text, throughTurn, runtime: runtime.value, provider: provider.value};
-  if (request.provider === "live" && openAIDefaults) {
-    if (canEnterOpenAIKey && openAISettings) {
-      request.openai = openAISettings;
-    } else if (!openAIDefaults.configured) {
-      openAISettingsDialog();
-      return;
-    }
-  }
   setBusy(true);
   expectedTraceTurn = throughTurn + 1;
   activeTraceTurn = expectedTraceTurn;
@@ -560,17 +504,5 @@ provider.addEventListener("change", () => {
   selectedProvider = provider.value;
   updateProvider();
 });
-openAIButton.addEventListener("click", openAISettingsDialog);
-openAIForm.addEventListener("submit", saveOpenAISettings);
-openAIForm.addEventListener("input", () => {
-  openAIUrl.setCustomValidity("");
-  openAIKey.setCustomValidity("");
-});
-document.querySelector("#openai-cancel").addEventListener("click", () => openAIDialog.close());
-document.querySelector("#openai-reset").addEventListener("click", () => {
-  openAISettings = undefined;
-  openAIDialog.close();
-});
-openAIDialog.addEventListener("close", () => { openAIKey.value = ""; });
 load();
 pollTrace();

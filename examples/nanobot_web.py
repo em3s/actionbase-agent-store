@@ -31,7 +31,7 @@ from nanobot.session.manager import Session, SessionManager
 
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
-from claw_adapters.provider import DEFAULT_API_BASE, DEFAULT_MODEL, LiveProvider, ModelError
+from claw_adapters.provider import LiveProvider, ModelError
 
 
 ASSETS = {
@@ -171,28 +171,24 @@ class Conversation:
 
     def state(self):
         with self.lock:
+            live_enabled = self.provider is not None
             return {
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
                 "turns": self.read_window(),
-                "defaultProvider": "live",
-                "openai": {
-                    "apiBase": self.provider.api_base if self.provider else DEFAULT_API_BASE,
-                    "model": self.provider.model if self.provider else DEFAULT_MODEL,
-                    "configured": self.provider is not None,
-                },
+                "defaultProvider": "live" if live_enabled else "demo",
                 "providerModes": [
-                    {"id": "live", "label": "OpenAI", "enabled": True},
+                    {"id": "live", "label": "OpenAI", "enabled": live_enabled},
                     {"id": "demo", "label": "Local stub", "enabled": True},
                 ],
                 "runtimes": [
-                    {"id": name, "label": label, "liveEnabled": True,
+                    {"id": name, "label": label, "liveEnabled": live_enabled,
                      "enabled": name == "nanobot" or name in self.external_runtimes}
                     for name, label in RUNTIME_NAMES.items()
                 ],
             }
 
-    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo", provider_override=None):
+    def append(self, message, through_turn, runtime="nanobot", provider_mode="demo"):
         with self.lock:
             if through_turn != self.through_turn:
                 raise RequestError(HTTPStatus.CONFLICT, "Chat changed. Reload history and try again.")
@@ -200,9 +196,11 @@ class Conversation:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
             if provider_mode not in {"demo", "live"}:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
-            provider = (provider_override or self.provider) if provider_mode == "live" else None
+            provider = self.provider if provider_mode == "live" else None
             if provider_mode == "live" and provider is None:
-                raise RequestError(HTTPStatus.BAD_REQUEST, "Enter an OpenAI API key or select Local stub.")
+                raise RequestError(HTTPStatus.BAD_REQUEST, "OpenAI is unavailable. Select Local stub.")
+            if self.provider and self.provider.api_key in message:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "A message cannot contain the server API key.")
             turn_number = through_turn + 1
             with self.trace.step("Browser → Demo", "POST /api/turns",
                                  runtime=runtime, turnNumber=turn_number) as observed:
@@ -211,8 +209,7 @@ class Conversation:
                 return result
 
     def _append_turn(self, message, turn_number, runtime, provider_mode, provider):
-        model_config = (provider.api_base, provider.model) if provider else None
-        turn_request = (message, runtime, provider_mode, model_config)
+        turn_request = (message, runtime, provider_mode)
         if self.pending:
             if turn_request != self.pending[0]:
                 raise RequestError(HTTPStatus.CONFLICT, "Retry with the same message, runtime, and model.")
@@ -232,8 +229,7 @@ class Conversation:
                         event_id, payload = run_turn(message, history, executable,
                                                      provider=provider, trace=model_trace)
                     messages = payload["messages"]
-                    if any(config.api_key in row["content"]
-                           for config in (provider, self.provider) if config for row in messages):
+                    if self.provider and any(self.provider.api_key in row["content"] for row in messages):
                         raise ModelError("The model API returned a response containing the credential.")
                     observed.update(eventId=event_id, messages=messages)
             except (OSError, RuntimeError, SubprocessError, ValueError) as error:
@@ -342,21 +338,9 @@ def create_handler(conversation):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
                 if message.lstrip().startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
-                provider_override = None
-                if "openai" in payload:
-                    settings = payload["openai"]
-                    if provider_mode != "live" or not isinstance(settings, dict):
-                        raise RequestError(HTTPStatus.BAD_REQUEST, "OpenAI settings require the OpenAI provider.")
-                    try:
-                        provider_override = LiveProvider.from_settings(
-                            settings.get("apiKey"), settings.get("model", ""), settings.get("apiBase", ""),
-                            allow_loopback=os.getenv("ACTIONBASE_DEMO_ALLOW_BROWSER_LOOPBACK") == "true",
-                        )
-                    except ValueError as error:
-                        raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
-                if any(config.api_key in message for config in (provider_override, conversation.provider) if config):
-                    raise RequestError(HTTPStatus.BAD_REQUEST, "Enter the API key in its settings field only.")
-                result = conversation.append(message.strip(), through_turn, runtime, provider_mode, provider_override)
+                if payload.keys() - {"message", "throughTurn", "runtime", "provider"}:
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Unexpected chat request fields.")
+                result = conversation.append(message.strip(), through_turn, runtime, provider_mode)
                 self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)
 

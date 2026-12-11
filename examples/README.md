@@ -87,15 +87,18 @@ option checks this sequence without deleting the Redis key.
 
 ## Use a live model
 
-**OpenAI API** is the default on localhost and HTTPS. Open the API settings
-to enter a key and change the URL or model. The default URL is
-`https://api.openai.com/v1`. A custom URL must implement OpenAI Chat Completions.
-Settings entered in the browser last until the page reloads. The key is
-excluded from conversation history and traces.
+Set `ACTIONBASE_DEMO_API_KEY` in `.env.local` at the repository root. Git
+ignores this file. Start the demo with both environment files:
 
-For a server-managed configuration, set `ACTIONBASE_DEMO_API_KEY`,
-`ACTIONBASE_DEMO_MODEL`, and optionally `ACTIONBASE_DEMO_API_BASE` in the
-web demo's environment. Use **Local stub** for an offline turn.
+```sh
+uv run --env-file .env --env-file .env.local examples/nanobot_web.py \
+  --base-url http://127.0.0.1:8080 --port 8090
+```
+
+OpenAI is the default when the server has a key. To override the
+`gpt-5.4-mini` model or the `https://api.openai.com/v1` endpoint, set
+`ACTIONBASE_DEMO_MODEL` or `ACTIONBASE_DEMO_API_BASE` in the server environment.
+Select **Local stub** to run an offline turn.
 
 The [browser contract](../contracts/README.md#optional-browser-contract)
 accepts the same runtime flags and verifies that each runtime can continue

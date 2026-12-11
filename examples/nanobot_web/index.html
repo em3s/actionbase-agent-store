@@ -22,7 +22,7 @@
       <section class="chat" aria-label="Conversation">
         <div class="chat-header">
           <span id="member">Loading conversation…</span>
-          <span class="chip" id="runtime-note">Local demo model</span>
+          <span class="chip" id="runtime-note">Local stub</span>
         </div>
         <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
           <p class="empty">Loading history…</p>
@@ -38,12 +38,11 @@
                 </select>
               </label>
               <label class="composer-control" for="provider">
-                Model
+                Mode
                 <select id="provider" disabled>
                   <option value="demo">Local stub</option>
                 </select>
               </label>
-              <button type="button" class="settings-button" id="openai-settings-button" aria-haspopup="dialog" hidden>OpenAI settings</button>
             </div>
           </div>
           <div class="composer-row">
@@ -94,25 +93,5 @@
       </aside>
     </div>
   </main>
-  <dialog id="openai-settings" aria-labelledby="openai-title">
-    <form method="dialog" id="openai-form" autocomplete="off">
-      <h2 id="openai-title">OpenAI settings</h2>
-      <p id="openai-help"></p>
-      <label for="openai-url">API base URL
-        <input type="url" id="openai-url" maxlength="2048" spellcheck="false" required>
-      </label>
-      <label for="openai-model">Model
-        <input type="text" id="openai-model" maxlength="256" spellcheck="false" required>
-      </label>
-      <label for="openai-key">API key
-        <input type="password" id="openai-key" maxlength="4096" autocomplete="off" spellcheck="false">
-      </label>
-      <div class="settings-actions">
-        <button type="button" class="secondary" id="openai-reset">Reset to defaults</button>
-        <button type="button" class="secondary" id="openai-cancel">Cancel</button>
-        <button type="submit" id="openai-apply">Apply</button>
-      </div>
-    </form>
-  </dialog>
 </body>
 </html>
