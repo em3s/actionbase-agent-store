@@ -11,12 +11,12 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
-from secrets import randbits
+from secrets import randbits, token_hex
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from time import monotonic, sleep
 
-from owner_agents import Contract, FOREIGN, NAMES, call, model_fixture, route, unused_actionbase
+from owner_agents import Contract, FOREIGN, NAMES, call, completion, model_fixture, route, tool_call, unused_actionbase
 from runtime_workspace import MAX_WORKSPACE_REQUEST
 
 FILES = ("AGENTS.md", "IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md")
@@ -120,15 +120,53 @@ class WorkspaceContract(Contract):
         print(f"{self.backend}/{layout}: scoped five files, one CAS winner, response loss and exact restart")
         return snapshots
 
+    def managed_write(self, origin):
+        name = NAMES[0]
+        member = randbits(60) + 1
+        prompt = "Write the synthetic managed workspace note."
+        text = "A native tool changed this managed document."
+
+        def respond(request):
+            rows = request["messages"]
+            assert [row["content"] for row in rows if row["role"] == "user"] == [prompt]
+            results = [row for row in rows if row["role"] == "tool"]
+            if not results:
+                return tool_call("managed-workspace-cas", "write_file", {"path": "USER.md", "content": text})
+            result, = results
+            assert result["tool_call_id"] == "managed-workspace-cas"
+            assert result["content"].startswith(f"Successfully wrote {len(text)} characters to ")
+            return completion("The managed workspace note was saved.")
+
+        with model_fixture(respond) as (provider, requests), self.service({name: member}, origin, provider, "managed"):
+            assert self.api(name) == (200, {"revision": 0, "files": {}})
+            request_id = token_hex(16)
+            state, result = call(self.args.port, "POST", route(name, "execute"), self.tokens[name],
+                                 {"requestId": request_id, "throughTurn": 0, "message": prompt})
+            deadline = monotonic() + 30
+            while state == 503:
+                assert monotonic() < deadline
+                sleep(.05)
+                state, result = call(self.args.port, "GET", route(name, f"turns/{request_id}?turn=1"), self.tokens[name])
+            assert state == 200 and result["status"] == "accepted"
+            assert result["messages"][-1]["content"] == "The managed workspace note was saved."
+            assert len(requests) == 2
+            assert self.api(name, "PUT", {"revision": 0, "files": {"USER.md": "Stale editor draft."}}) == (
+                409, {"status": "conflict"})
+            assert self.api(name) == (200, {"revision": 1, "files": {"USER.md": text}})
+        print(f"{self.backend}: a real native workspace write fenced the stale public snapshot")
+
     def run(self):
         def unexpected_model(_):
             raise AssertionError("Workspace control plane unexpectedly invoked the model")
 
-        with model_fixture(unexpected_model) as (provider, requests), unused_actionbase() as (poison, calls):
+        with unused_actionbase() as (poison, calls):
             origin = self.args.actionbase_url if self.backend == "actionbase" else poison
-            solo = self.layout(False, origin, provider)
-            assert self.layout(True, origin, provider) == solo
-            assert not calls and not requests
+            with model_fixture(unexpected_model) as (provider, requests):
+                solo = self.layout(False, origin, provider)
+                assert self.layout(True, origin, provider) == solo
+                assert not requests
+            self.managed_write(origin)
+            assert not calls
             return solo
 
 
