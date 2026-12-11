@@ -163,6 +163,16 @@ Use the same request and receipt contract described above. Select either
 `--service-agent` bindings and the owner/agent routes or the separate
 `/scopes/{scope}` configuration for a listener.
 
+Use `POST /agent-store/service/v1/owners/{owner}/agents/{agent}/execute-if-unseen`
+when replaying a saved request should only start work if the authority has no
+prior record of that request ID for the agent. Send the same JSON body and
+bearer as `/execute`. This route returns JSON and rejects
+`Accept: text/event-stream` with HTTP 406.
+The first durable claim can start execution. An already-recorded request or
+unresolved admission returns HTTP 503 with `status: unknown` without restarting
+prior work. Use the exact receipt GET above to recover an accepted result.
+HTTP 409 rejects a conflicting request identity or cursor.
+
 Run `uv run --no-env-file contracts/owner_agents.py` against a disposable
 Actionbase authority and PostgreSQL database. Set the Actionbase session and
 admission environment variables and the PostgreSQL DSN described above.

@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "examples"))
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport
 from postgres_repository import PostgresRepository
 from repository import ActionbaseRepository
+from turn_admission import TurnAdmission, request_fingerprint
 
 NAMES = ("studio/alpha", "studio/beta")
 FOREIGN = "other/alpha"
@@ -47,7 +48,8 @@ def call(port, method, path, token=None, body=None):
         headers["Content-Type"] = "application/json"
     connection = HTTPConnection("127.0.0.1", port, timeout=40)
     try:
-        connection.request(method, path, json.dumps(body) if body is not None else None, headers)
+        encoded = json.dumps(body) if isinstance(body, dict) else body
+        connection.request(method, path, encoded, headers)
         response = connection.getresponse()
         return response.status, json.load(response)
     finally:
@@ -127,14 +129,25 @@ class Contract:
         token = self.tokens[name]
         body = {"requestId": request_id, "throughTurn": step, "message": (FIRST, NEXT)[step]}
         receipt = route(name, f"turns/{request_id}?turn={step + 1}")
-        status, result = call(self.args.port, "POST", route(name, "execute"), token, body)
-        assert status in (200, 503), (status, result)
+        assert call(self.args.port, "GET", receipt, token) == (
+            503, {"status": "unknown", "requestId": request_id, "turn": step + 1},
+        )
+        payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        execute = route(name, "execute-if-unseen" if step == 0 else "execute")
+        # Both deliveries use the exact same persisted request bytes and identity.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: call(self.args.port, "POST", execute, token, payload), range(2)))
+        assert all(status in (200, 503) for status, _ in responses), responses
+        if step == 0:
+            assert any(status == 503 and body["status"] == "unknown" for status, body in responses), responses
+        status, result = next((reply for reply in responses if reply[0] == 200), responses[0])
         deadline = monotonic() + 40
         while status == 503:
             assert monotonic() < deadline, "Durable receipt did not become available"
             sleep(.05)
             status, result = call(self.args.port, "GET", receipt, token)
         assert status == 200 and result["status"] == "accepted", (status, result)
+        assert all(response == result for status, response in responses if status == 200)
         assert (result["requestId"], result["turn"], result["runtime"]) == (request_id, step + 1, "nanobot")
         assert result["messages"] == [{"role": "user", "content": body["message"]},
                                       {"role": "assistant", "content": f"Completed {name} step {step + 1}."}]
@@ -156,6 +169,25 @@ class Contract:
         if shared:
             status, unknown = call(self.args.port, "GET", route(FOREIGN, f"turns/{self.identities[0]}?turn=1"), self.tokens[FOREIGN])
             assert status == 503 and unknown["status"] == "unknown"
+
+    def check_already_admitted(self, name, repo):
+        request_id = token_hex(16)
+        body = {"requestId": request_id, "message": "A recorded fixture must never reach the model.", "throughTurn": 0}
+        identity = {"requestId": request_id, "inputHash": request_fingerprint(body["message"], "nanobot", "live")}
+        admission = (TurnAdmission.from_environment(self.args.actionbase_url, repo.member_id)
+                     if self.backend == "actionbase" else repo.admission)
+        grant = admission.claim(identity, 0)
+        assert grant["status"] == "ready"
+        request_path = route(name, "execute-if-unseen")
+        token = self.tokens[name]
+        unknown = (503, {"status": "unknown", "requestId": request_id, "turn": 1})
+        assert call(self.args.port, "POST", request_path, token, body) == unknown
+        assert call(self.args.port, "GET", route(name, f"turns/{request_id}?turn=1"), token) == unknown
+        # The ready owner must still possess the grant after the first-only attempt.
+        admission.release(identity, grant["ownerToken"])
+        assert call(self.args.port, "POST", request_path, token, body) == unknown
+        assert call(self.args.port, "POST", request_path, token, body | {"message": "Changed fixture."})[0] == 409
+        assert repo.head() == 0
 
     def check_storage(self, name, repository, sibling, receipt, sibling_receipt=None):
         own, foreign = self.markers[name], self.markers[sibling]
@@ -216,6 +248,8 @@ class Contract:
                 with self.service(bindings, origin, provider, suffix + "-before"):
                     if NAMES[0] in bindings:
                         self.negatives(shared=shared)
+                    for name in selected:
+                        self.check_already_admitted(name, repos[name])
                     with ThreadPoolExecutor(max_workers=len(selected)) as pool:
                         for name, first in zip(selected, pool.map(lambda name: self.execute(name, 0), selected), strict=True):
                             exact[name] = [first]
@@ -229,6 +263,10 @@ class Contract:
                         assert call(self.args.port, "GET", receipt, self.tokens[name]) == (200, first)
                         body = {"requestId": first["requestId"], "throughTurn": 0, "message": FIRST}
                         assert call(self.args.port, "POST", route(name, "execute"), self.tokens[name], body) == (200, first)
+                        assert call(self.args.port, "POST", route(name, "execute-if-unseen"), self.tokens[name], body) == (
+                            503, {"status": "unknown", "requestId": first["requestId"], "turn": 1},
+                        )
+                        assert call(self.args.port, "GET", receipt, self.tokens[name]) == (200, first)
                         assert call(self.args.port, "POST", route(name, "execute"), self.tokens[name],
                                     body | {"message": "Conflicting input"})[0] == 409
                         exact[name].append(self.execute(name, 1))
@@ -241,7 +279,7 @@ class Contract:
             self.check_storage(name, repo, sibling, exact[name][0], exact[sibling][0])
         assert repos[FOREIGN].head() == 0
         assert repos[FOREIGN].recall_memory(MEMORY_SCOPE) == {"memories": []}
-        print(f"{self.backend}/{case}: same request IDs isolated; exact restart receipts and native history; workspace and keyed memory scoped")
+        print(f"{self.backend}/{case}: ordinary and first-only duplicate delivery; exact cold receipts and native history; scoped state")
         return {name: [{key: value for key, value in row.items() if key != "eventId"} for row in receipts]
                 for name, receipts in exact.items()}
 

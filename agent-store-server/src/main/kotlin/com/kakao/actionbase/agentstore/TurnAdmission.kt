@@ -98,12 +98,18 @@ internal class TurnAdmission(
     }
 
     private fun claim(scope: Member, body: JsonNode): Map<String, Any> {
-        val request = claimRequest(body)
+        val request = claimRequest(body, allowUnseen = true)
         val (identity, expected) = request
         val record = scope.requestRecord(request)
+        if (request.ifUnseen && record != null) pendingOutcome()
         record?.terminalReceipt()?.let { return it }
 
         var active = scope.load(CURRENT)
+        if (request.ifUnseen && active?.attempt?.identity?.requestId == identity.requestId) {
+            checkRequest(active.attempt, request)
+            pendingOutcome()
+        }
+        if (request.ifUnseen && active?.attempt?.status in unresolvedPhases) pendingOutcome()
         if (active?.attempt?.status == Phase.STAGED && active.attempt.identity.requestId != identity.requestId) {
             publish(scope, active, checkPreviouslyAccepted = true)
             active = scope.load(CURRENT)
@@ -148,7 +154,8 @@ internal class TurnAdmission(
         val priorDigest = active?.attempt?.takeIf { it.status == Phase.RELEASED && it.identity == identity }?.toolCheckpointDigest
         val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY,
             ownerToken = newToken(), toolCheckpointDigest = priorDigest)
-        scope.save(active, attempt, saveRequest = true, leaseChange = LeaseChange(null, nextDeadline()))
+        scope.save(active, attempt, saveRequest = true, leaseChange = LeaseChange(null, nextDeadline()),
+            conflictStatus = if (request.ifUnseen) 503 else 409, requireNewRequest = request.ifUnseen)
         return withLease(attempt.grant())
     }
 
@@ -399,11 +406,16 @@ internal class TurnAdmission(
 
     private data class Identity(val requestId: String, val inputHash: String)
 
-    private data class ClaimRequest(val identity: Identity, val throughTurn: Long)
+    private data class ClaimRequest(val identity: Identity, val throughTurn: Long, val ifUnseen: Boolean)
 
-    private fun claimRequest(body: JsonNode): ClaimRequest {
-        requireFields(body, identityFields + "throughTurn")
-        return ClaimRequest(identity(body), throughTurn(body))
+    private fun claimRequest(body: JsonNode, allowUnseen: Boolean = false): ClaimRequest {
+        val ifUnseen = allowUnseen && body.has("ifUnseen")
+        requireFields(body, identityFields + "throughTurn" + if (ifUnseen) setOf("ifUnseen") else emptySet())
+        if (ifUnseen) {
+            val flag = body.path("ifUnseen")
+            require(flag.isBoolean && flag.booleanValue()) { "ifUnseen must be true" }
+        }
+        return ClaimRequest(identity(body), throughTurn(body), ifUnseen)
     }
 
     private fun throughTurn(body: JsonNode): Long {
@@ -649,6 +661,7 @@ internal class TurnAdmission(
             saveRequest: Boolean = false,
             leaseChange: LeaseChange? = null,
             conflictStatus: Int = 409,
+            requireNewRequest: Boolean = false,
         ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
@@ -661,6 +674,7 @@ internal class TurnAdmission(
             }
             val guards = buildList {
                 add(StorageGuard(currentKey, before?.bytes))
+                if (requireNewRequest) add(StorageGuard(rowKey(requestTarget(attempt.identity.requestId)), null))
                 if (leaseChange != null) add(StorageGuard(leaseKey, leaseChange.prior?.bytes))
                 if (clearTool) add(StorageGuard(toolKey, toolBytes))
             }

@@ -725,7 +725,10 @@ class Conversation:
             "tools": tools,
         }
 
-    def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None, *, progress=None):
+    def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None, *,
+               progress=None, if_unseen=False):
+        if if_unseen and (self.admission is None or request_id is None):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "An unseen-only turn requires admission and a request ID.")
         if runtime is None:
             runtime = self.checkpoint_runtime or "nanobot"
         if self.mixed_checkpoints is not None and runtime not in MIXED_NATIVE_FORMATS:
@@ -764,12 +767,14 @@ class Conversation:
             if self.provider and self.provider.api_key in message:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "A message cannot contain the server API key.")
             turn_number = through_turn + 1
-            with self.trace.step("Browser → Demo", "POST /api/turns",
+            action = "POST execute-if-unseen" if if_unseen else "POST /api/turns"
+            with self.trace.step("Browser → Demo", action,
                                  runtime=runtime, turnNumber=turn_number) as observed:
                 if self.admission is None:
                     result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
                 else:
-                    result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id, progress=progress)
+                    result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id,
+                                                   progress=progress, if_unseen=if_unseen)
                 observed["status"] = 202
                 return result
 
@@ -936,7 +941,7 @@ class Conversation:
         }, workspace_receipt, completed_turn
 
     def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *,
-                         progress=None, approval_identity=None):
+                         progress=None, approval_identity=None, if_unseen=False):
         # Keep existing fingerprints for ordinary and read recovery requests.
         mode = "live:recover-write" if self.recovery_mode == "write" else provider_mode
         if approval_identity is not None:
@@ -945,16 +950,30 @@ class Conversation:
             message if approval_identity is None else approval_identity, runtime, mode,
         )}
         attempt = self.local_admission
+        if if_unseen and attempt is not None and attempt.identity["requestId"] == request_id:
+            if attempt.identity != identity or attempt.through_turn != through_turn:
+                raise RequestError(HTTPStatus.CONFLICT, "Turn request identity does not match.")
+            # A cached owner belongs to an earlier delivery. Only an atomic
+            # first claim may execute an unseen-only turn.
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
+                               delivery_uncertain=True)
         if attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
             try:
                 with self.trace.step(self.storage_component, "Claim turn", mode="admitted",
                                      turnNumber=through_turn + 1) as observed:
-                    grant = self.admission.claim(identity, through_turn)
+                    grant = (self.admission.claim(identity, through_turn, if_unseen=True)
+                             if if_unseen else self.admission.claim(identity, through_turn))
                     observed["status"] = grant["status"]
                     if "eventId" in grant:
                         observed["eventId"] = grant["eventId"]
             except AdmissionError as error:
+                if if_unseen and error.status != HTTPStatus.CONFLICT:
+                    raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
+                                       delivery_uncertain=True) from None
                 raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
+            if if_unseen and grant["status"] != "ready":
+                raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
+                                   delivery_uncertain=True)
             if grant["status"] == "completed":
                 return self._admission_result(grant, runtime)
             self._check_recovered_interruption(grant)

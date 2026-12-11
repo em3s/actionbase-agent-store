@@ -42,6 +42,12 @@ durable publication, retry identity, and fencing across restart.
 Evaluate Redis, SlateDB, and PostgreSQL against the selected profile
 and deployment topology.
 
+Hosts that offer first-only dispatch need an additional atomic absence
+check on the scoped request key before granting ownership. A prior
+admission keeps that key recorded after release or expiry. Once a turn
+has completed, its exact receipt remains available through GET by request
+ID and turn number.
+
 ## Adapter requirements
 
 [`MemberRepository`](../examples/repository.py) covers head and bounded

@@ -35,7 +35,7 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ACTIONS = r"execute|stop|turns/(?P<request_id>[0-9a-f]{32})"
+ACTIONS = r"execute|execute-if-unseen|stop|turns/(?P<request_id>[0-9a-f]{32})"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
 OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories|approval-result|stop-approval-result)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
@@ -185,7 +185,7 @@ def _stop(conversation, provider, request, *, approval_identity=None):
     return _terminal_receipt(conversation, request_id, turn, receipt, expected_message=message)
 
 
-def _execute(conversation, provider, request, *, progress=None, approval_identity=None):
+def _execute(conversation, provider, request, *, progress=None, approval_identity=None, if_unseen=False):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     try:
@@ -193,6 +193,8 @@ def _execute(conversation, provider, request, *, progress=None, approval_identit
             receipt = conversation.append_approval_result(message, through, request_id, identity_message=approval_identity)
         else:
             options = {"progress": progress} if progress is not None else {}
+            if if_unseen:
+                options["if_unseen"] = True
             receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id, **options)
     except RepositoryError as error:
         if error.delivery_uncertain:
@@ -505,7 +507,7 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 status, body = _lookup_receipt(conversation, request_id, int(match[1]))
                 stop_progress(scope, body)
                 return self.respond(status, body)
-            if self.command != "POST" or action not in ("execute", "stop"):
+            if self.command != "POST" or action not in ("execute", "execute-if-unseen", "stop"):
                 return self.respond(405, {"status": "not_sent"})
             if url.query:
                 return self.respond(400, {"status": "not_sent"})
@@ -537,11 +539,12 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 status, body = _stop(conversation, provider, request)
                 stop_progress(scope, body)
                 return self.respond(status, body)
+            if_unseen = action == "execute-if-unseen"
             if self.headers.get_all("Accept", []) == ["text/event-stream"]:
-                if not live_progress:
+                if if_unseen or not live_progress:
                     return self.respond(406, {"status": "not_sent"})
                 return self.stream_execution(scope, conversation, request)
-            return self.respond(*_execute(conversation, provider, request))
+            return self.respond(*_execute(conversation, provider, request, if_unseen=if_unseen))
 
         do_GET = dispatch
         do_POST = dispatch

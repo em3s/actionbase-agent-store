@@ -129,10 +129,13 @@ class TurnAdmission:
                                  delivery_uncertain=True) from None
         return status, value
 
-    def claim(self, identity, through_turn):
-        status, result = self._request("POST", "claim", body={**identity, "throughTurn": through_turn})
+    def claim(self, identity, through_turn, *, if_unseen=False):
+        body = {**identity, "throughTurn": through_turn}
+        if if_unseen:
+            body["ifUnseen"] = True
+        status, result = self._request("POST", "claim", body=body)
         if status == 200:
-            if result.get("status") in ("completed", "interrupted", "stopped"):
+            if not if_unseen and result.get("status") in ("completed", "interrupted", "stopped"):
                 return self._terminal(result, through_turn)
             if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"} | LEASE_FIELDS
                     and result["status"] == "ready" and self._matches_turn(result, through_turn)

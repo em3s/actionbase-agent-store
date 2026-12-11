@@ -149,15 +149,19 @@ class PostgresAdmission:
         status = "stopped" if row["status"] == "stopped" else "interrupted"
         return {"status": status, "turnNumber": row["through_turn"] + 1, "hasEffects": row["has_effects"]}
 
-    def claim(self, identity, through_turn):
+    def claim(self, identity, through_turn, *, if_unseen=False):
         request_id, input_hash = self._identity(identity, through_turn)
         with self._transaction() as (connection, head):
             row = self._find(connection, request_id)
             if row is not None:
                 self._check(row, input_hash, through_turn)
+                if if_unseen:
+                    raise AdmissionError(503, "Turn outcome is not confirmed.", delivery_uncertain=True)
                 if row["status"] in TERMINAL:
                     return self._terminal(row)
             active = self._active(connection)
+            if if_unseen and active is not None:
+                raise AdmissionError(503, "Turn outcome is not confirmed.", delivery_uncertain=True)
             if active is not None and not active["live"]:
                 same_request = active["request_id"] == request_id
                 if not same_request or active["tool_checkpoint_revision"] is None:
