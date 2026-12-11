@@ -10,7 +10,7 @@ from time import monotonic
 from uuid import UUID
 
 from .demo_tool import demo_tool_server
-from .openclaw_memory import NATIVE_NAMES, TOOLS, ResidentMemory
+from .openclaw_memory import NATIVE_NAMES, TOOLS, ResidentMemory, commit_resident_memory
 from .stub_model import openai_stub
 
 
@@ -42,24 +42,11 @@ def run_workspace_turn(message, turns, executable, *, provider=None, trace=None,
     if provider is None:
         event_id, payload = run_turn(message, turns, executable, trace=trace, workspace=workspace)
         return event_id, payload, None
-    initial = {"revision": workspace.revision, "files": dict(workspace.files)}
     memory = ResidentMemory(workspace.files, executable, trace)
     event_id, payload = run_turn(
         message, turns, executable, provider=provider, trace=trace, workspace=workspace, memory=memory,
     )
-    if not memory.changed:
-        return event_id, payload, None
-    if any(provider.api_key in memory.documents[path] for path in memory.changed):
-        raise RuntimeError("OpenClaw could not save the resident document.")
-    if read_workspace() != initial:
-        raise RuntimeError("The Actionbase workspace changed during the OpenClaw turn.")
-    updated = replace_workspace({"revision": workspace.revision, "files": memory.documents})
-    revision = workspace.revision + 1
-    if updated != {"revision": revision, "files": memory.documents}:
-        raise RuntimeError("Actionbase did not confirm the OpenClaw workspace update.")
-    receipt = {"revision": revision, "files": sorted(memory.changed)}
-    if trace is not None:
-        trace("Runtime", "Commit Actionbase workspace", receipt)
+    receipt = commit_resident_memory(memory, workspace, provider, trace, read_workspace, replace_workspace)
     return event_id, payload, receipt
 
 

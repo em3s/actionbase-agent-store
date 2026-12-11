@@ -10,6 +10,7 @@ from time import monotonic
 from uuid import uuid4
 
 from claw_adapters.demo_tool import demo_tool_server
+from claw_adapters.openclaw_memory import NATIVE_NAMES, TOOLS, ResidentMemory, commit_resident_memory
 from claw_adapters.stub_model import openai_stub
 from nanobot_checkpoint import CheckpointError, MAX_CHAIN_SECONDS, SessionCheckpointTransport, _encode, checkpoint_attachment
 from openclaw_snapshot import FORMAT, MAX_STATE_BYTES, validate_snapshot
@@ -34,13 +35,14 @@ class OpenClawCheckpointTransport(SessionCheckpointTransport):
         return state
 
 
-def _config(model_url, tool_url):
+def _config(model_url, tool_url, *, memory_enabled=False):
+    names = tuple(NATIVE_NAMES) if memory_enabled else ()
     return {
         "agents": {"defaults": {"model": {"primary": "local/demo-model"}, "contextInjection": "never"}},
         "plugins": {"enabled": False},
-        "tools": {"allow": ["demo__conversation_stats"], "toolSearch": False},
+        "tools": {"allow": ["demo__conversation_stats", *(NATIVE_NAMES[name] for name in names)], "toolSearch": False},
         "mcp": {"servers": {"demo": {"transport": "streamable-http", "url": tool_url, "enabled": True,
-                                     "toolFilter": {"include": ["conversation_stats"]}}}},
+                                     "toolFilter": {"include": ["conversation_stats", *names]}}}},
         "models": {"providers": {"local": {
             "baseUrl": model_url, "api": "openai-completions", "apiKey": "local-demo",
             "models": [{"id": "demo-model", "name": "Agent Store demo model", "reasoning": False,
@@ -57,7 +59,7 @@ def _unique_fields(pairs):
     return value
 
 
-def _verify_completion(state, prior, message, reply):
+def _verify_completion(state, prior, message, reply, memory=None):
     entries = state["entries"]
     if prior is not None and entries[:len(prior["entries"])] != prior["entries"]:
         raise ValueError("OpenClaw rewrote a committed checkpoint.")
@@ -68,9 +70,12 @@ def _verify_completion(state, prior, message, reply):
     if (users != [message] or last.get("role") != "assistant"
             or "".join(block["text"] for block in last["content"]) != reply):
         raise ValueError("OpenClaw did not complete the requested turn.")
+    if memory is not None:
+        memory.verify_completion(messages)
 
 
-def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None):
+def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None,
+                      workspace_access=None):
     """Send only a bounded prior snapshot to the isolated OpenClaw turn launcher."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("OpenClaw requires a nonempty user message.")
@@ -79,6 +84,11 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
     command = shutil.which(executable)
     if command is None:
         raise RuntimeError("OpenClaw checkpoint launcher not found.")
+    memory = None
+    if workspace_access is not None:
+        if provider is None or workspace is None:
+            raise ValueError("OpenClaw resident memory requires live inference and admitted workspace access.")
+        memory = ResidentMemory(workspace.files, command, trace)
 
     with TemporaryDirectory(prefix="agent-store-native-openclaw-", dir=workspace.root if workspace else None) as directory:
         root = Path(directory)
@@ -96,13 +106,19 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
             "OPENCLAW_STATE_DIR": str(root / "state"),
             "OPENCLAW_CONFIG_PATH": str(root / "openclaw.json"),
         }
+        memory_tools = {}
+        if memory is not None:
+            memory.environment = env
+            memory_tools = {"workspace_tools": TOOLS, "workspace_dispatch": memory.dispatch}
         try:
             with (
                 openai_stub(message, turns, provider=provider, trace=trace, workspace=workspace,
-                            tools_enabled=True, native_openclaw=True, native_snapshot=prior) as model_url,
-                demo_tool_server(turns, trace, native_name="demo__conversation_stats") as tool_url,
+                            tools_enabled=True, native_openclaw=True, native_snapshot=prior,
+                            tool_bridge=memory) as model_url,
+                demo_tool_server(turns, trace, native_name="demo__conversation_stats", **memory_tools) as tool_url,
             ):
-                (root / "openclaw.json").write_bytes(_encode(_config(model_url, tool_url)))
+                config = _config(model_url, tool_url, memory_enabled=memory is not None)
+                (root / "openclaw.json").write_bytes(_encode(config))
                 with (root / "reply").open("w+b") as output:
                     subprocess.run(
                         [str(Path(command).resolve())], input=_encode({"message": message, "prior": prior}),
@@ -119,7 +135,7 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
             if not isinstance(reply, str) or not reply.strip() or len(reply.encode("utf-8")) > MAX_STATE_BYTES:
                 raise ValueError
             validate_snapshot(state)
-            _verify_completion(state, prior, message, reply)
+            _verify_completion(state, prior, message, reply, memory)
             if provider is not None and provider.api_key and (
                 provider.api_key in reply or provider.api_key.encode() in _encode(state)
             ):
@@ -127,7 +143,11 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         except (OSError, subprocess.SubprocessError, UnicodeError, ValueError, RecursionError, OverflowError):
             raise RuntimeError("The native OpenClaw turn did not return a valid completed session.") from None
 
+    receipt = None
+    if memory is not None:
+        receipt = commit_resident_memory(memory, workspace, provider, trace,
+                                         workspace_access.read, workspace_access.replace)
     return f"openclaw:{uuid4()}", {"messages": [
         {"role": "user", "content": message},
         {"role": "assistant", "content": reply},
-    ]}, None, state
+    ]}, receipt, state

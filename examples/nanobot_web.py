@@ -476,7 +476,7 @@ def explorer_parameters(query):
 class Conversation:
     def __init__(self, repository: MemberRepository, external_runtimes=None, provider=None, *,
                  inflight_checkpoint=None, recovery_mode=None, service_keyed_memory=False, calendar_callback=None,
-                 calendar_proposal_callback=None):
+                 calendar_proposal_callback=None, service_openclaw_memory=False):
         self.repository = repository
         self.member_id = repository.member_id
         self.backend = repository.backend
@@ -497,6 +497,11 @@ class Conversation:
                 raise ValueError("Keyed memory requires fixed ZeroClaw and scoped memory reads.")
             self.checkpoints.keyed_memory = True
         self.admission = getattr(repository, "admission", None)
+        self.service_openclaw_memory = service_openclaw_memory
+        if service_openclaw_memory and (
+            self.checkpoint_runtime != "openclaw" or provider is None or self.admission is None
+        ):
+            raise ValueError("Resident memory requires fixed live OpenClaw and admitted workspace access.")
         self.calendar_callback = calendar_callback
         self.calendar_proposal_callback = calendar_proposal_callback
         if calendar_callback is not None or calendar_proposal_callback is not None:
@@ -516,7 +521,7 @@ class Conversation:
                 raise ValueError("Recoverable nanobot tools require turn admission, native nanobot and a live model.")
         completed_runtimes = {"picoclaw"} if self.mixed_checkpoints is not None else {self.checkpoint_runtime}
         self.completed_adapters = {
-            name: bind_completed_adapter(name, executable)
+            name: bind_completed_adapter(name, executable, openclaw_memory=service_openclaw_memory)
             for name, (_, executable) in self.external_runtimes.items() if name in completed_runtimes
         }
 
@@ -753,7 +758,7 @@ class Conversation:
                          if self.recovery_mode else tools + FILE_TOOL_INVENTORY)
             elif name == "hermes" and self.checkpoint_runtime != "hermes":
                 tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
-            elif name == "openclaw" and self.checkpoint_runtime != "openclaw":
+            elif name == "openclaw" and (self.checkpoint_runtime != "openclaw" or self.service_openclaw_memory):
                 tools.extend({**spec, "nativeName": openclaw_memory.NATIVE_NAMES[spec["name"]], "providers": ["live"]}
                              for spec in openclaw_memory.SPECS)
             elif name == "picoclaw":
@@ -924,7 +929,7 @@ class Conversation:
             if self.native_mode and component in {"Model", "Tool"}:
                 fields = {"callId", "durationMs", "mode", "model", "name", "nativeName", "requestId", "status"}
                 safe = {key: detail[key] for key in detail.keys() & fields}
-                if component == "Tool" and detail.get("path") in ("USER.md", "memory/MEMORY.md"):
+                if component == "Tool" and detail.get("path") in ("USER.md", "MEMORY.md", "memory/MEMORY.md"):
                     safe["path"] = detail["path"]
                 detail = safe
             self.trace.record(component, action, **(detail | {"turnNumber": turn_number}))
@@ -988,6 +993,12 @@ class Conversation:
         except WorkspaceWriteError as error:
             raise RequestError(HTTPStatus.BAD_GATEWAY, "The workspace edit did not complete in Actionbase.") from error
         except (OSError, RuntimeError, SubprocessError, ValueError) as error:
+            if self.service_openclaw_memory and (
+                isinstance(error, openclaw_memory.ResidentCommitUnconfirmed)
+                or isinstance(error, AdmissionError) and error.delivery_uncertain
+            ):
+                raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "The resident memory update is unconfirmed.",
+                                   delivery_uncertain=True) from None
             label = RUNTIME_NAMES[runtime]
             raise RequestError(HTTPStatus.BAD_GATEWAY, f"{label} could not complete the turn.") from error
         event_payload = {**payload, "runtime": runtime}
@@ -1144,6 +1155,9 @@ class Conversation:
     def _fail_admission(self, attempt, error):
         if self.inflight_checkpoint is not None:
             self._retry_native_tool()
+        if self.service_openclaw_memory and isinstance(error, RequestError) and error.delivery_uncertain:
+            attempt.phase = "held"
+            raise error
         attempt.phase = "release"
         attempt.failure = error
         return self._release_admission(attempt)
@@ -1543,6 +1557,8 @@ def main():
                         help="Allow one recoverable managed nanobot tool on a fixed live service scope.")
     parser.add_argument("--service-keyed-memory", action="store_true",
                         help="Allow one exact keyed memory read in fixed ZeroClaw owner and agent service turns.")
+    parser.add_argument("--service-openclaw-memory", action="append", default=[], metavar="OWNER/AGENT",
+                        help="Allow one resident memory tool in a fixed live OpenClaw service turn.")
     parser.add_argument("--service-calendar-file", type=Path, metavar="FILE",
                         help="Enable scoped read-only calendar callbacks for fixed ZeroClaw service agents.")
     parser.add_argument("--service-calendar-proposal-file", type=Path, metavar="FILE",
@@ -1598,6 +1614,11 @@ def main():
             parser.error("--service-recover-nanobot requires a configured live model name of at most 128 characters")
         if args.backend == "actionbase" and not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
             parser.error(f"--service-recover-nanobot requires {TOKEN_ENV} and {ADMISSION_TOKEN_ENV}")
+    openclaw_memory_scopes = set(args.service_openclaw_memory)
+    if (openclaw_memory_scopes and (args.service_provider != "live"
+                                  or len(openclaw_memory_scopes) != len(args.service_openclaw_memory)
+                                  or any(bindings.get(scope) != "openclaw" for scope in openclaw_memory_scopes))):
+        parser.error("use --service-openclaw-memory OWNER/AGENT once per fixed live OpenClaw service agent")
     if args.service_keyed_memory and (not args.service_agent or set(bindings.values()) != {"zeroclaw"}):
         parser.error("--service-keyed-memory requires fixed ZeroClaw --service-agent bindings")
     for option, path in (("--service-calendar-file", args.service_calendar_file),
@@ -1727,6 +1748,7 @@ def main():
                                                     os.environ[ADMISSION_TOKEN_ENV], format_name=format_name)
         return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight,
                             recovery_mode=recovery_mode, service_keyed_memory=args.service_keyed_memory,
+                            service_openclaw_memory=scope in openclaw_memory_scopes,
                             calendar_callback=calendar_callbacks.get(scope),
                             calendar_proposal_callback=proposal_callbacks.get(scope))
 

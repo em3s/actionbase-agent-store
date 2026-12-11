@@ -366,7 +366,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         names = []
         allowed_names = TOOL_NAMES | supplemental_names.keys()
         if native_openclaw:
-            allowed_names = {OPENCLAW_TOOL_NAME}
+            allowed_names = {OPENCLAW_TOOL_NAME} | (OPENCLAW_TOOLS & supplemental_names.keys())
         elif native_hermes:
             allowed_names = {HERMES_STATS_TOOL}
         elif native_zeroclaw:
@@ -442,7 +442,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 raise ValueError
             name = function["name"]
             arguments = json.loads(function["arguments"], object_pairs_hook=zero_unique_fields if (
-                native_zeroclaw and name in supplemental_specs
+                (native_openclaw or native_zeroclaw) and name in supplemental_specs
             ) else None)
             if name in supplemental_specs:
                 if not isinstance(arguments, dict) or len(function["arguments"]) > 512 * 1024:
@@ -654,8 +654,14 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     if len(current) != 2 or current[0]["role"] != "assistant" or current[1]["role"] != "tool":
                         raise _RejectedToolRequest("Invalid current native tool frame.")
                     known = calls.get(current[1]["tool_call_id"])
+                    expected = known[0] if known is not None else None
+                    if native_openclaw and expected is not None and tool_bridge is not None:
+                        function = expected["function"]
+                        expected = expected | {"function": function | {
+                            "name": tool_bridge.native_names.get(function["name"], function["name"]),
+                        }}
                     if (known is None or len(current[0].get("tool_calls", ())) != 1
-                            or _pico_tool_call(current[0]["tool_calls"][0]) != _pico_tool_call(known[0])):
+                            or _pico_tool_call(current[0]["tool_calls"][0]) != _pico_tool_call(expected)):
                         raise _RejectedToolRequest("Unexpected current native tool call.")
                 returned = accepted_result(current) if tools_enabled else None
                 outbound = conversation

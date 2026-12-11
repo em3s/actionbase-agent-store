@@ -43,13 +43,44 @@ def _pinned_tools(executable):
     if command is None:
         raise RuntimeError("OpenClaw executable not found.")
     command = Path(command).resolve()
-    candidates = (command.parent / "dist", command.parent / "node_modules" / "openclaw" / "dist")
+    nested = command.parent / "runtime" / "node_modules" / "openclaw" / "dist"
+    candidates = (nested, command.parent / "dist", command.parent / "node_modules" / "openclaw" / "dist")
     for directory in candidates:
         package = directory.parent / "package.json"
         tools = directory / FILE_TOOL_MODULE
         if tools.is_file() and json.loads(package.read_text(encoding="utf-8")).get("version") == "2026.12.7":
-            return tools
+            if directory == nested:
+                node = Path((command.parent / "node-path").read_text(encoding="utf-8").strip())
+                if not node.is_absolute() or shutil.which(str(node)) is None:
+                    raise RuntimeError("OpenClaw resident memory requires the native runner's Node.js executable.")
+                return tools, str(node)
+            node = shutil.which("node")
+            if node is None:
+                raise RuntimeError("OpenClaw resident memory requires Node.js.")
+            return tools, node
     raise RuntimeError("OpenClaw resident memory requires the full pinned 2026.12.7 package.")
+
+
+class ResidentCommitUnconfirmed(RuntimeError):
+    """No definite acknowledgment was available for the admitted replacement."""
+
+
+def commit_resident_memory(memory, workspace, provider, trace, read_workspace, replace_workspace):
+    if not memory.changed:
+        return None
+    if any(provider.api_key in memory.documents[path] for path in memory.changed):
+        raise RuntimeError("OpenClaw could not save the resident document.")
+    initial = {"revision": workspace.revision, "files": dict(workspace.files)}
+    if read_workspace() != initial:
+        raise RuntimeError("The Actionbase workspace changed during the OpenClaw turn.")
+    updated = replace_workspace({"revision": workspace.revision, "files": memory.documents})
+    revision = workspace.revision + 1
+    if updated != {"revision": revision, "files": memory.documents}:
+        raise ResidentCommitUnconfirmed("Storage did not confirm the OpenClaw workspace update.")
+    receipt = {"revision": revision, "files": sorted(memory.changed)}
+    if trace is not None:
+        trace("Runtime", "Commit Actionbase workspace", receipt)
+    return receipt
 
 
 def _excerpt(path, content, arguments):
@@ -95,10 +126,7 @@ class ResidentMemory:
         self.documents = dict(files)
         self.changed = set()
         self.trace = trace
-        self.module = _pinned_tools(executable)
-        self.node = shutil.which("node")
-        if self.node is None:
-            raise RuntimeError("OpenClaw resident memory requires Node.js.")
+        self.module, self.node = _pinned_tools(executable)
         self.environment = None
         self._lock = Lock()
         self._approved = self._result = None
@@ -177,3 +205,22 @@ class ResidentMemory:
                 self.trace("Tool", "tool.result", {**detail, "status": "success" if result["success"] else "error"})
             self._confirmed = True
             return result
+
+    def verify_completion(self, messages):
+        aliases = NATIVE_NAMES.values()
+        calls = [block for message in messages if message["role"] == "assistant"
+                 for block in message["content"] if block["type"] == "toolCall" and block["name"] in aliases]
+        results = [message for message in messages if message["role"] == "toolResult"
+                   and message["toolName"] in aliases]
+        if self._approved is None and not calls and not results:
+            return
+        if self._approved is None or not self._confirmed or len(calls) != 1 or len(results) != 1:
+            raise ValueError("OpenClaw did not persist the confirmed resident operation.")
+        identity, name, arguments = self._approved
+        alias = NATIVE_NAMES[name]
+        call, result = calls[0], results[0]
+        if ((call["id"], call["name"], call["arguments"]) != (identity, alias, arguments)
+                or (result["toolCallId"], result["toolName"]) != (identity, alias)
+                or result["isError"] is not False):
+            raise ValueError("OpenClaw resident checkpoint does not match its confirmed operation.")
+        self.accept(identity, "\n".join(block["text"] for block in result["content"]))

@@ -741,6 +741,29 @@ from [Runtime setup](#runtime-setup). In model-backed mode, its `memory_get`
 reads line excerpts and its `write` and `edit` tools update the managed
 `USER.md` and `MEMORY.md` documents.
 
+#### OpenClaw memory in a live agent service
+
+Use the pinned launcher with a fixed OpenClaw owner/agent binding and
+`--service-provider live`. Add `--service-openclaw-memory OWNER/AGENT` for
+each scope that should have access to its managed `USER.md` and
+`MEMORY.md`. Requests use the [owner/agent service API](#bind-multiple-agents-for-one-owner).
+
+Each turn can make one allowlisted tool call. The model can read with
+`memory_get`, replace a file with `write`, or update matching text with
+`edit`. The host stages changes until it has verified the exact call
+and result in the completed native frame. It then commits the workspace
+change under the admitted turn owner and only if the expected workspace
+revision still matches. A completed checkpoint retains its tool history
+across worker restarts. This profile supports completed turns only.
+
+Run the contract against disposable Actionbase and PostgreSQL authorities
+with an isolated Redis conversation prefix.
+
+```sh
+uv run --no-env-file contracts/service_openclaw_memory.py --backend both --layout both \
+  --runner "$openclaw_native_dir/openclaw-native"
+```
+
 ### Resume completed Hermes Agent sessions
 
 Build the [Hermes Agent v1.0.0 launcher](claw_adapters/hermes_native/README.md)

@@ -154,7 +154,7 @@ class _CompletedAdapter:
         return result
 
 
-def bind_completed_adapter(runtime, executable) -> RuntimeAdapter:
+def bind_completed_adapter(runtime, executable, *, openclaw_memory=False) -> RuntimeAdapter:
     """Bind an external runtime independently from the repository and its tokens."""
     requirements = {StorageProfile.CONVERSATION, StorageProfile.NATIVE_SESSION}
     if runtime == "picoclaw":
@@ -163,12 +163,18 @@ def bind_completed_adapter(runtime, executable) -> RuntimeAdapter:
     elif runtime == "browser-use":
         runner = _run_browser_use
     else:
+        if runtime == "openclaw" and openclaw_memory:
+            requirements.add(StorageProfile.WORKSPACE)
         module = {"openclaw": "openclaw_checkpoint", "hermes": "hermes_checkpoint", "zeroclaw": "zeroclaw_checkpoint"}
         snapshot_runner = import_module(module[runtime]).run_snapshot_turn
 
         def runner(executable, turn):
             options = {}
-            if runtime == "zeroclaw":
+            if runtime == "openclaw" and openclaw_memory:
+                if turn.workspace_access is None:
+                    raise ValueError("OpenClaw resident memory requires admitted workspace access.")
+                options["workspace_access"] = turn.workspace_access
+            elif runtime == "zeroclaw":
                 if turn.progress is not None:
                     options["progress"] = turn.progress
                 if turn.recall_memory is not None:
