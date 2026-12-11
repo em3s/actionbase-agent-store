@@ -449,6 +449,38 @@ The storage contract checks authorization, public projections, replay, and cold
 recovery. The browser contract compares native tool context across standalone
 and shared processes and checks recovery with Redis conversation entries cleared.
 
+## One recoverable nanobot read
+
+The [opt-in demo mode](../examples/README.md#recover-one-in-flight-nanobot-read)
+stores a private checkpoint after one managed `read_file` call finishes and
+before the next model call. Recovery requires the same admitted request ID and
+input after lease expiry. The new owner resumes from the saved tool result.
+Before the durable boundary, another read may be necessary.
+
+Use the [external worker test services](#external-kafka-worker) and a
+launcher built with tool checkpoint support. The
+[storage contract](turn_tool_checkpoint.py) checks checkpoint authorization,
+fencing, cold recovery, and publication only when the turn completes.
+
+```sh
+python3 -B contracts/turn_tool_checkpoint.py \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+The [browser contract](nanobot_inflight_browser.py) uses a deterministic
+local model endpoint. It kills the demo after the checkpoint is saved,
+changes the workspace value, clears the hot stream, and restarts the demo
+and Actionbase. It checks that a same-ID retry sends the original tool result
+to the model, completes one logical turn, and leaves private checkpoint data
+out of public projections.
+
+```sh
+uv run --no-env-file contracts/nanobot_inflight_browser.py \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 \
+  --browser-channel chrome
+```
+
 ## Completed PicoClaw sessions
 
 The [scoped launcher](../examples/README.md#resume-completed-picoclaw-sessions)

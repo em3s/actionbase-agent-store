@@ -205,7 +205,7 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
 private fun JsonNode.isEmptyOptionalArray(): Boolean =
     isMissingNode || isNull || (isArray && isEmpty)
 
-private fun JsonNode.canonicalCheckpointState(): JsonNode = when {
+internal fun JsonNode.canonicalCheckpointState(): JsonNode = when {
     isObject -> json.createObjectNode().also { sorted ->
         fieldNames().asSequence().sorted().forEach { field ->
             sorted.set<JsonNode>(field, path(field).canonicalCheckpointState())

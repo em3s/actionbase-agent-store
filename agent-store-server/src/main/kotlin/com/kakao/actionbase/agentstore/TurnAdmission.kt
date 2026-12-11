@@ -12,7 +12,7 @@ internal const val ADMISSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_ADMISSION_T
 internal const val ADMISSION_LEASE_SETTING = "ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS"
 internal const val MAX_ADMISSION_REQUEST_BYTES = MAX_CHECKPOINT_EVENT_BYTES + 1024
 
-internal fun managedAdmissionSchema(includeLease: Boolean = true): JsonNode = json.createObjectNode().apply {
+internal fun managedAdmissionSchema(includeLease: Boolean = true, includeToolCheckpoint: Boolean = true): JsonNode = json.createObjectNode().apply {
     put("type", "edge")
     put("direction", "OUT")
     putObject("source").put("type", "long")
@@ -26,6 +26,7 @@ internal fun managedAdmissionSchema(includeLease: Boolean = true): JsonNode = js
     properties.addObject().put("name", "cached").put("type", "boolean").put("nullable", true)
     properties.addObject().put("name", "has_effects").put("type", "boolean").put("nullable", false)
     properties.addObject().put("name", "workspace_revision").put("type", "long").put("nullable", true)
+    if (includeToolCheckpoint) properties.addObject().put("name", "tool_checkpoint_sha256").put("type", "string").put("nullable", true)
     if (includeLease) properties.addObject().put("name", "lease_deadline_ms").put("type", "long").put("nullable", true)
 }
 
@@ -48,6 +49,7 @@ internal class TurnAdmission(
 ) {
     private val authorization = BearerAuthorization(token)
     private val prefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_ADMISSION_TABLE), catalog.tenant)
+    private val toolCheckpointPrefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_TOOL_CHECKPOINT_TABLE), catalog.tenant)
     private val tenant = catalog.tenant
     private val turns = ConversationTurnTable(storage, tenant)
     private val checkpoints = SessionCheckpointTable(storage, tenant)
@@ -67,6 +69,8 @@ internal class TurnAdmission(
                 "start" -> start(scope, body)
                 "renew" -> renew(scope, body)
                 "tail" -> tail(scope, body, sessionAuthorized)
+                "tool-checkpoint-save", "tool-checkpoint-read" -> toolCheckpoint(scope, body, sessionAuthorized,
+                    save = action == "tool-checkpoint-save")
                 "complete" -> complete(scope, body)
                 "release" -> release(scope, body)
                 else -> throw HttpFailure(404, "Unknown admission route")
@@ -85,6 +89,7 @@ internal class TurnAdmission(
                 throw HttpFailure(409, "Turn attempt owner is not running")
             }
             requireLiveLease(scope.lease(active))
+            if (active.attempt.toolCheckpointDigest != null) throw HttpFailure(409, "Checkpointed read turns are read-only")
             scope.effect(active)
         }
     }
@@ -132,7 +137,9 @@ internal class TurnAdmission(
 
         val actual = head.read(scope.id.toString()).getValue("throughTurn")
         if (actual != expected) throw HttpFailure(409, "Conversation head changed")
-        val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY, ownerToken = newToken())
+        val priorDigest = active?.attempt?.takeIf { it.status == Phase.RELEASED && it.identity == identity }?.toolCheckpointDigest
+        val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY,
+            ownerToken = newToken(), toolCheckpointDigest = priorDigest)
         scope.save(active, attempt, saveRequest = true, leaseChange = LeaseChange(null, nextDeadline()))
         return withLease(attempt.grant())
     }
@@ -167,7 +174,8 @@ internal class TurnAdmission(
 
     private fun retireExpired(scope: Member, active: Stored, lease: Lease): Stored {
         val phase = if (active.attempt.hasEffects) Phase.INTERRUPTED else Phase.RELEASED
-        val fenced = active.attempt.copy(status = phase, ownerToken = null)
+        val fenced = active.attempt.copy(status = phase, ownerToken = null,
+            toolCheckpointDigest = active.attempt.toolCheckpointDigest.takeUnless { phase == Phase.INTERRUPTED })
         return scope.save(active, fenced, saveRequest = true, leaseChange = LeaseChange(lease, null))
     }
 
@@ -243,6 +251,19 @@ internal class TurnAdmission(
         return result
     }
 
+    private fun toolCheckpoint(scope: Member, body: JsonNode, authorized: Boolean, save: Boolean): Map<String, Any> {
+        if (!authorized) throw HttpFailure(401, "Session authentication required")
+        requireFields(body, if (save) ownerFields + "state" else ownerFields)
+        val active = scope.owned(body)
+        if (active.attempt.status != Phase.RUNNING || active.attempt.hasEffects) {
+            throw HttpFailure(409, "Turn does not authorize a tool checkpoint")
+        }
+        val lease = scope.lease(active)
+        requireLiveLease(lease)
+        return if (save) scope.saveToolCheckpoint(active, checkNotNull(lease), body.path("state"))
+        else scope.readToolCheckpoint(active, checkNotNull(lease))
+    }
+
     private fun release(scope: Member, body: JsonNode): Map<String, Any> {
         val hasProof = body.has("noEffects")
         requireFields(body, if (hasProof) ownerFields + "noEffects" else ownerFields)
@@ -255,7 +276,7 @@ internal class TurnAdmission(
         }
         val lease = scope.lease(active)
         if (lease != null) requireLiveLease(lease)
-        scope.save(active, active.attempt.copy(status = Phase.RELEASED, ownerToken = null), saveRequest = true,
+        scope.save(active, active.attempt.copy(status = Phase.RELEASED, ownerToken = null, toolCheckpointDigest = null), saveRequest = true,
             leaseChange = LeaseChange(lease, null))
         return mapOf("status" to "released")
     }
@@ -287,7 +308,7 @@ internal class TurnAdmission(
 
         val lease = scope.lease(active)
         requireLiveLease(lease)
-        val staged = scope.save(active, attempt.copy(status = Phase.STAGED, event = event, workspaceRevision = workspaceRevision),
+        val staged = scope.save(active, attempt.copy(status = Phase.STAGED, event = event, workspaceRevision = workspaceRevision, toolCheckpointDigest = null),
             leaseChange = LeaseChange(lease, null))
         return publish(scope, staged, checkPreviouslyAccepted = false)
     }
@@ -358,6 +379,7 @@ internal class TurnAdmission(
         val cached: Boolean? = null,
         val hasEffects: Boolean = false,
         val workspaceRevision: Long? = null,
+        val toolCheckpointDigest: String? = null,
     ) {
         val turnNumber get() = throughTurn + 1
 
@@ -401,6 +423,8 @@ internal class TurnAdmission(
         private val memberPrefix = prefix + scalarKey("long", source)
         private val currentKey = rowKey(CURRENT)
         private val leaseKey = rowKey(LEASE)
+        private val toolTarget = json.nodeFactory.textNode("active")
+        private val toolKey = toolCheckpointPrefix + scalarKey("long", source) + scalarKey("string", toolTarget)
 
         private fun requestTarget(requestId: String): String = "request:$requestId"
 
@@ -436,6 +460,7 @@ internal class TurnAdmission(
                     Phase.valueOf(properties.text("status")), optional("owner_token")?.textValue(),
                     optional("event")?.let { conversationEventReader.readTree(it.textValue()) }, optional("cached")?.booleanValue(),
                     properties.path("has_effects").booleanValue(), optional("workspace_revision")?.longValue(),
+                    optional("tool_checkpoint_sha256")?.textValue(),
                 )
                 Stored(attempt, edge.path("version").longValue(), bytes)
             } catch (_: Exception) {
@@ -471,6 +496,64 @@ internal class TurnAdmission(
             return AdmissionEffect(StorageGuard(currentKey, active.bytes), row)
         }
 
+        fun saveToolCheckpoint(active: Stored, lease: Lease, value: JsonNode): Map<String, Any> {
+            val attempt = active.attempt
+            val state = toolCheckpointState(value, attempt.eventId)
+            val previous = attempt.toolCheckpointDigest
+            if (previous != null) {
+                if (readToolCheckpoint(active, lease)["state"] != state) changedIdentity()
+                return mapOf("status" to "saved")
+            }
+            val encoded = json.writeValueAsString(state)
+            val digest = hash(encoded)
+            val properties = json.createObjectNode().put("event_id", attempt.eventId)
+                .put("request_id", attempt.identity.requestId).put("input_hash", attempt.identity.inputHash)
+                .put("through_turn", attempt.throughTurn).put("format", TURN_TOOL_CHECKPOINT_FORMAT).put("state", encoded)
+            val row = mutableEdgeState(attempt.turnNumber, source, toolTarget, properties)
+            val next = encode(CURRENT, active.version + 1, attempt.copy(toolCheckpointDigest = digest))
+            requireLiveLease(lease)
+            if (!storage.compareAndWrite(
+                    listOf(StorageGuard(currentKey, active.bytes), StorageGuard(leaseKey, lease.bytes), StorageGuard(toolKey, null)),
+                    listOf(next, StorageRow(toolKey, json.writeValueAsBytes(row))),
+                )) {
+                throw HttpFailure(409, "Turn admission changed concurrently")
+            }
+            return mapOf("status" to "saved")
+        }
+
+        private fun hash(encoded: String): String =
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(encoded.toByteArray(Charsets.UTF_8)))
+
+        fun readToolCheckpoint(active: Stored, lease: Lease): Map<String, Any> {
+            val attempt = active.attempt
+            val bytes = storage.get(toolKey)
+            val digest = attempt.toolCheckpointDigest
+            val result = try {
+                if (digest == null) {
+                    check(bytes == null)
+                    mapOf("status" to "absent")
+                } else {
+                    val row = conversationEventReader.readTree(checkNotNull(bytes))
+                    val props = row.path("properties")
+                    val state = props.text("state")
+                    check(row.path("source").longValue() == id && row.path("target") == toolTarget &&
+                        row.path("version").longValue() == attempt.turnNumber &&
+                        props.text("event_id") == attempt.eventId && props.text("request_id") == attempt.identity.requestId &&
+                        props.text("input_hash") == attempt.identity.inputHash && props.path("through_turn").longValue() == attempt.throughTurn &&
+                        props.text("format") == TURN_TOOL_CHECKPOINT_FORMAT && hash(state) == digest)
+                    mapOf("format" to TURN_TOOL_CHECKPOINT_FORMAT,
+                        "state" to toolCheckpointState(conversationEventReader.readTree(state), attempt.eventId))
+                }
+            } catch (_: Exception) {
+                throw HttpFailure(503, "Stored tool checkpoint is unavailable")
+            }
+            requireLiveLease(lease)
+            if (!storage.get(currentKey).contentEquals(active.bytes) || !storage.get(leaseKey).contentEquals(lease.bytes)) {
+                throw HttpFailure(409, "Turn admission changed concurrently")
+            }
+            return result
+        }
+
         fun save(
             before: Stored?,
             attempt: Attempt,
@@ -479,6 +562,8 @@ internal class TurnAdmission(
         ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
+            val clearTool = before?.attempt?.toolCheckpointDigest != null && attempt.toolCheckpointDigest == null
+            val toolBytes = if (clearTool) storage.get(toolKey) else null
             val rows = buildList {
                 add(current)
                 if (saveRequest) add(encode(requestTarget(attempt.identity.requestId), version, attempt.copy(ownerToken = null)))
@@ -487,10 +572,12 @@ internal class TurnAdmission(
             val guards = buildList {
                 add(StorageGuard(currentKey, before?.bytes))
                 if (leaseChange != null) add(StorageGuard(leaseKey, leaseChange.prior?.bytes))
+                if (clearTool) add(StorageGuard(toolKey, toolBytes))
             }
-            val delete = if (leaseChange != null && leaseChange.deadline == null && leaseChange.prior != null) {
-                listOf(leaseKey)
-            } else emptyList()
+            val delete = buildList {
+                if (leaseChange != null && leaseChange.deadline == null && leaseChange.prior != null) add(leaseKey)
+                if (clearTool) add(toolKey)
+            }
             if (!storage.compareAndWrite(guards, rows, delete)) {
                 throw HttpFailure(409, "Turn admission changed concurrently")
             }
@@ -513,6 +600,7 @@ internal class TurnAdmission(
                 .put("owner_token", attempt.ownerToken)
                 .put("event", attempt.event?.let(json::writeValueAsString))
                 .put("has_effects", attempt.hasEffects)
+                .put("tool_checkpoint_sha256", attempt.toolCheckpointDigest)
             if (attempt.cached == null) properties.putNull("cached") else properties.put("cached", attempt.cached)
             if (attempt.workspaceRevision == null) properties.putNull("workspace_revision")
             else properties.put("workspace_revision", attempt.workspaceRevision)

@@ -240,6 +240,31 @@ append is disabled while coordination is enabled. See the
 [coordinated writer contract](../contracts/README.md#coordinated-conversation-writers)
 for deadlines and recovery behavior.
 
+### Recover one in-flight nanobot read
+
+Use a fresh Actionbase member with fixed nanobot 0.5.0 and a configured live
+model. Give the demo and Agent Store the same
+`ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
+`ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` before startup. Keep both tokens on
+the hosts. [Live model configuration](#use-a-live-model)
+
+```sh
+uv run examples/nanobot_web.py --member-id 106 --native-runtime nanobot \
+  --recover-nanobot-read
+```
+
+This mode allows one managed `read_file` call per turn for `USER.md` or
+`memory/MEMORY.md`. Once Actionbase acknowledges the private checkpoint,
+the same request can resume with the saved result without repeating the
+tool. An interruption before that acknowledgment can require another read.
+
+After an unconfirmed send, keep the tab open. If the demo stopped, restart
+it at the same URL with the same member and model. After the previous
+writer's lease expires, resend the unchanged message in that tab to reuse
+its request ID. A direct client must retry the original request body and ID. The retry uses the saved read result even if the
+workspace file has since changed.
+[Read recovery contracts](../contracts/README.md#one-recoverable-nanobot-read)
+
 ### Resume completed PicoClaw sessions
 
 The default PicoClaw demo restores recent chat as context. The experimental
