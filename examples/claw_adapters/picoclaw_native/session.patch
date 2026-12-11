@@ -1,0 +1,204 @@
+--- a/pkg/agent/agent_init.go
++++ b/pkg/agent/agent_init.go
+@@ -17,6 +17,7 @@
+ 	runtimeevents "github.com/sipeed/picoclaw/pkg/events"
+ 	"github.com/sipeed/picoclaw/pkg/logger"
+ 	"github.com/sipeed/picoclaw/pkg/providers"
++	"github.com/sipeed/picoclaw/pkg/session"
+ 	"github.com/sipeed/picoclaw/pkg/skills"
+ 	"github.com/sipeed/picoclaw/pkg/state"
+ 	"github.com/sipeed/picoclaw/pkg/tools"
+@@ -28,7 +29,28 @@
+ 	provider providers.LLMProvider,
+ 	opts ...AgentLoopOption,
+ ) *AgentLoop {
+-	registry := NewAgentRegistry(cfg, provider)
++	return newAgentLoop(cfg, msgBus, provider, nil, opts...)
++}
++
++// NewDirectSessionLoop runs a single request-owned direct session. Legacy
++// post-turn summarization finishes before the host exports the session.
++func NewDirectSessionLoop(
++	cfg *config.Config,
++	msgBus *bus.MessageBus,
++	provider providers.LLMProvider,
++	newStore func() session.SessionStore,
++) *AgentLoop {
++	return newAgentLoop(cfg, msgBus, provider, newStore)
++}
++
++func newAgentLoop(
++	cfg *config.Config,
++	msgBus *bus.MessageBus,
++	provider providers.LLMProvider,
++	newStore func() session.SessionStore,
++	opts ...AgentLoopOption,
++) *AgentLoop {
++	registry := newAgentRegistry(cfg, provider, newStore)
+ 
+ 	// Set up shared fallback chain with rate limiting.
+ 	cooldown := providers.NewCooldownTracker()
+@@ -98,6 +120,9 @@
+ 	al.hooks = NewHookManager(al.runtimeEvents.Channel())
+ 	configureHookManagerFromConfig(al.hooks, cfg)
+ 	al.contextManager = al.resolveContextManager()
++	if legacy, ok := al.contextManager.(*legacyContextManager); ok {
++		legacy.inlineSummary = newStore != nil
++	}
+ 
+ 	// Register shared tools to all agents (now that al is created)
+ 	registerSharedTools(al, cfg, msgBus, registry, provider)
+--- a/pkg/agent/registry.go
++++ b/pkg/agent/registry.go
+@@ -8,6 +8,7 @@
+ 	"github.com/sipeed/picoclaw/pkg/logger"
+ 	"github.com/sipeed/picoclaw/pkg/providers"
+ 	"github.com/sipeed/picoclaw/pkg/routing"
++	"github.com/sipeed/picoclaw/pkg/session"
+ 	"github.com/sipeed/picoclaw/pkg/tools"
+ )
+ 
+@@ -24,6 +25,14 @@
+ 	cfg *config.Config,
+ 	provider providers.LLMProvider,
+ ) *AgentRegistry {
++	return newAgentRegistry(cfg, provider, nil)
++}
++
++func newAgentRegistry(
++	cfg *config.Config,
++	provider providers.LLMProvider,
++	newStore func() session.SessionStore,
++) *AgentRegistry {
+ 	registry := &AgentRegistry{
+ 		cfg:      cfg,
+ 		agents:   make(map[string]*AgentInstance),
+@@ -36,14 +45,14 @@
+ 			ID:      "main",
+ 			Default: true,
+ 		}
+-		instance := NewAgentInstance(implicitAgent, &cfg.Agents.Defaults, cfg, provider)
++		instance := newAgentInstance(implicitAgent, &cfg.Agents.Defaults, cfg, provider, newStore)
+ 		registry.agents["main"] = instance
+ 		logger.InfoCF("agent", "Created implicit main agent (no agents.list configured)", nil)
+ 	} else {
+ 		for i := range agentConfigs {
+ 			ac := &agentConfigs[i]
+ 			id := routing.NormalizeAgentID(ac.ID)
+-			instance := NewAgentInstance(ac, &cfg.Agents.Defaults, cfg, provider)
++			instance := newAgentInstance(ac, &cfg.Agents.Defaults, cfg, provider, newStore)
+ 			registry.agents[id] = instance
+ 			logger.InfoCF("agent", "Registered agent",
+ 				map[string]any{
+--- a/pkg/agent/instance.go
++++ b/pkg/agent/instance.go
+@@ -68,6 +68,16 @@
+ 	cfg *config.Config,
+ 	provider providers.LLMProvider,
+ ) *AgentInstance {
++	return newAgentInstance(agentCfg, defaults, cfg, provider, nil)
++}
++
++func newAgentInstance(
++	agentCfg *config.AgentConfig,
++	defaults *config.AgentDefaults,
++	cfg *config.Config,
++	provider providers.LLMProvider,
++	newStore func() session.SessionStore,
++) *AgentInstance {
+ 	if cfg != nil {
+ 		// Keep the subprocess isolation runtime aligned with the latest loaded config
+ 		// before any tools or providers start spawning child processes.
+@@ -126,8 +136,12 @@
+ 		toolsRegistry.Register(tools.NewAppendFileTool(workspace, restrict, allowWritePaths))
+ 	}
+ 
+-	sessionsDir := filepath.Join(workspace, "sessions")
+-	sessions := initSessionStore(sessionsDir)
++	var sessions session.SessionStore
++	if newStore == nil {
++		sessions = initSessionStore(filepath.Join(workspace, "sessions"))
++	} else {
++		sessions = newStore()
++	}
+ 
+ 	mcpDiscoveryActive := agentHasDiscoverableMCPServers(cfg, agentMCPServerAllowlist)
+ 	contextBuilder := NewContextBuilder(workspace).
+--- a/pkg/agent/context_legacy.go
++++ b/pkg/agent/context_legacy.go
+@@ -17,7 +17,8 @@
+ // ContextManager is configured.
+ type legacyContextManager struct {
+ 	al          *AgentLoop
+-	summarizing sync.Map // dedup for async Compact (post-turn)
++	summarizing   sync.Map // dedup for async Compact (post-turn)
++	inlineSummary bool
+ }
+ 
+ func (m *legacyContextManager) Assemble(_ context.Context, req *AssembleRequest) (*AssembleResponse, error) {
+@@ -36,7 +37,7 @@
+ 	}, nil
+ }
+ 
+-func (m *legacyContextManager) Compact(_ context.Context, req *CompactRequest) error {
++func (m *legacyContextManager) Compact(ctx context.Context, req *CompactRequest) error {
+ 	switch req.Reason {
+ 	case ContextCompressReasonProactive, ContextCompressReasonRetry:
+ 		// Sync emergency compression — budget exceeded.
+@@ -52,7 +53,7 @@
+ 			)
+ 		}
+ 	case ContextCompressReasonSummarize:
+-		m.maybeSummarize(req.SessionKey)
++		m.maybeSummarize(ctx, req.SessionKey)
+ 	}
+ 	return nil
+ }
+@@ -73,8 +74,8 @@
+ }
+ 
+ // maybeSummarize triggers summarization if the session history exceeds thresholds.
+-// It runs asynchronously in a goroutine.
+-func (m *legacyContextManager) maybeSummarize(sessionKey string) {
++// Long-lived agents use a background task. A request-owned agent waits for it inline.
++func (m *legacyContextManager) maybeSummarize(ctx context.Context, sessionKey string) {
+ 	agent := m.al.registry.GetDefaultAgent()
+ 	if agent == nil {
+ 		return
+@@ -85,6 +86,12 @@
+ 	threshold := agent.ContextWindow * agent.SummarizeTokenPercent / 100
+ 
+ 	if len(newHistory) > agent.SummarizeMessageThreshold || tokenEstimate > threshold {
++		if m.inlineSummary {
++			summaryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
++			defer cancel()
++			m.summarizeSessionInContext(summaryCtx, agent, sessionKey)
++			return
++		}
+ 		summarizeKey := agent.ID + ":" + sessionKey
+ 		if _, loading := m.summarizing.LoadOrStore(summarizeKey, true); !loading {
+ 			go func() {
+@@ -170,7 +177,11 @@
+ }
+ 
+ func (m *legacyContextManager) summarizeSession(agent *AgentInstance, sessionKey string) {
+-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
++	m.summarizeSessionInContext(context.Background(), agent, sessionKey)
++}
++
++func (m *legacyContextManager) summarizeSessionInContext(ctx context.Context, agent *AgentInstance, sessionKey string) {
++	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+ 	defer cancel()
+ 
+ 	history := agent.Sessions.GetHistory(sessionKey)
+@@ -242,6 +253,10 @@
+ 		finalSummary += "\n[Note: Some oversized messages were omitted from this summary for efficiency.]"
+ 	}
+ 
++	if m.inlineSummary && ctx.Err() != nil {
++		return
++	}
++
+ 	if finalSummary != "" {
+ 		agent.Sessions.SetSummary(sessionKey, finalSummary)
+ 		agent.Sessions.TruncateHistory(sessionKey, keepCount)
