@@ -11,12 +11,14 @@ import os
 from pathlib import Path
 import sys
 from threading import Barrier
+from unittest.mock import patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from claw_adapters.picoclaw_snapshot import FORMAT
 from nanobot_checkpoint import CheckpointError
+from nanobot_session import COMPLETED_SESSION_FORMAT
 from postgres_repository import PostgresRepository
 from repository import RepositoryError
 from turn_admission import AdmissionError, request_fingerprint
@@ -29,13 +31,13 @@ def member():
     return (uuid4().int % (2**63 - 1)) + 1
 
 
-def identity(prompt):
-    return {"requestId": uuid4().hex, "inputHash": request_fingerprint(prompt, RUNTIME, "live")}
+def identity(prompt, runtime=RUNTIME):
+    return {"requestId": uuid4().hex, "inputHash": request_fingerprint(prompt, runtime, "live")}
 
 
-def event(grant, request, prompt):
+def event(grant, request, prompt, runtime=RUNTIME):
     return {"eventId": grant["eventId"], "turnNumber": grant["turnNumber"],
-            "payload": {"runtime": RUNTIME, "requestId": request["requestId"],
+            "payload": {"runtime": runtime, "requestId": request["requestId"],
                         "messages": [{"role": "user", "content": prompt},
                                      {"role": "assistant", "content": "Fixture reply."}]}}
 
@@ -50,6 +52,7 @@ def rejects(error_type, status, call, *args):
         call(*args)
     except error_type as error:
         assert error.status == status, (error.status, str(error))
+        return error
     else:
         raise AssertionError(f"{call.__name__} should reject with {status}")
 
@@ -124,6 +127,81 @@ def admission_and_checkpoint(dsn):
         assert row == (0,)
 
 
+def mixed_checkpoint(dsn):
+    member_id = member()
+    repo = PostgresRepository(dsn, member_id, admission=True, mixed_native=True)
+    session = {"generation": uuid4().hex, "createdAt": "2026-01-01T00:00:00+00:00",
+               "updatedAt": "2026-01-01T00:00:00+00:00", "lastArchived": 0, "metadata": {}, "providerState": None}
+    turns, snapshots = [], []
+    for number, runtime in enumerate(("nanobot", "picoclaw", "nanobot"), 1):
+        request = identity(f"Mixed fixture turn {number}.", runtime)
+        grant = repo.admission.claim(request, number - 1)
+        owner = grant["ownerToken"]
+        repo.admission.start(request, owner)
+        turn = event(grant, request, f"Mixed fixture turn {number}.", runtime)
+        messages = turn["payload"]["messages"]
+        if number == 3:
+            messages = turns[1]["payload"]["messages"] + messages
+        state = (native_state(turn) if runtime == "picoclaw" else
+                 {"format": COMPLETED_SESSION_FORMAT, "start": 2 if number == 3 else 0,
+                  "state": session, "messages": messages})
+        repo.admission.complete(request, owner, number - 1, turn, state)
+        turns.append(turn)
+        snapshots.append(state)
+
+    reopened = PostgresRepository(dsn, member_id, admission=True, mixed_native=True)
+    request = identity("Next mixed turn.", "nanobot")
+    owner = reopened.admission.claim(request, 3)["ownerToken"]
+    reopened.admission.start(request, owner)
+    reader = reopened.mixed_checkpoints
+    with patch("postgres_checkpoints.MAX_PAGE_TURNS", 1):
+        nano = reader.load_mixed("nanobot", 3, request, owner)
+        pico = reader.load_mixed("picoclaw", 3, request, owner)
+    assert nano.native_state == (snapshots[0], snapshots[2]) and nano.checkpoint_turn == 3
+    assert pico.native_state == {**snapshots[1], "messages": snapshots[1]["messages"] + turns[2]["payload"]["messages"]}
+    assert pico.checkpoint_turn == 2
+    rejects(CheckpointError, 409, reader.load_mixed, "nanobot", 2, request, owner)
+    rejects(CheckpointError, 409, reader.load_mixed, "nanobot", 3, request, str(uuid4()))
+    rejects(CheckpointError, 409, reader.load_mixed, "nanobot", 3, {**request, "inputHash": "f" * 64}, owner)
+    peer = PostgresRepository(dsn, member(), admission=True, mixed_native=True)
+    rejects(CheckpointError, 409, peer.mixed_checkpoints.load_mixed, "nanobot", 3, request, owner)
+
+    # Deliberately damage only the fixtures. Missing or corrupt same-runtime
+    # state must never fall back to a public transcript.
+    with repo.connection(write=True) as connection:
+        connection.execute("UPDATE agent_demo.checkpoints SET digest = %s WHERE member_id = %s AND event_id = %s",
+                           (bytes(32), member_id, turns[1]["eventId"]))
+        connection.execute("DELETE FROM agent_demo.checkpoints WHERE member_id = %s AND event_id = %s",
+                           (member_id, turns[2]["eventId"]))
+    assert rejects(CheckpointError, 503, reader.load_mixed, "picoclaw", 3, request, owner).reason == "invalid"
+    assert rejects(CheckpointError, 409, reader.load_mixed, "nanobot", 3, request, owner).reason == "absent"
+    with repo.connection(write=True) as connection:
+        connection.execute("DELETE FROM agent_demo.turns WHERE member_id = %s AND turn = 3", (member_id,))
+    assert rejects(CheckpointError, 503, reader.load_mixed, "nanobot", 3, request, owner).reason == "pending"
+
+    # Expire the lease immediately after the checked-page work. A read for an
+    # intact empty tail must check the real database clock again before release.
+    empty = PostgresRepository(dsn, member(), admission=True, mixed_native=True)
+    pending = identity("Check post-read lease.", "nanobot")
+    granted = empty.admission.claim(pending, 0)
+    empty.admission.start(pending, granted["ownerToken"])
+    check_page = empty.mixed_checkpoints._checked_page
+
+    def expire_after_read(*args):
+        page = check_page(*args)
+        with empty.connection(write=True) as connection:
+            connection.execute(
+                "UPDATE agent_demo.turn_attempts SET deadline = clock_timestamp() - interval '1 second' "
+                "WHERE member_id = %s AND request_id = %s AND owner_token = %s",
+                (empty.member_id, pending["requestId"], granted["ownerToken"]),
+            )
+        return page
+
+    with patch.object(empty.mixed_checkpoints, "_checked_page", side_effect=expire_after_read):
+        rejects(CheckpointError, 409, empty.mixed_checkpoints.load_mixed,
+                "nanobot", 0, pending, granted["ownerToken"])
+
+
 def one_winner(left, right, operation):
     barrier = Barrier(2, timeout=10)
     def attempt(repo):
@@ -164,8 +242,9 @@ def main():
     if not dsn:
         raise SystemExit("Set ACTIONBASE_DEMO_POSTGRES_DSN to an isolated PostgreSQL fixture.")
     admission_and_checkpoint(dsn)
+    mixed_checkpoint(dsn)
     compare_and_write(dsn)
-    print("PostgreSQL direct contract passed admission recovery and fencing, native atomicity, and scoped storage.")
+    print("PostgreSQL direct contract passed admission recovery and fencing, mixed native restore, atomicity, and scoped storage.")
 
 
 if __name__ == "__main__":

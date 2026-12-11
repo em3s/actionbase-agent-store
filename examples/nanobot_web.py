@@ -1184,7 +1184,7 @@ def main():
     parser.add_argument("--tenant-native-runtime", action="append", default=[], metavar="NAME=RUNTIME",
                         help="Select a native checkpoint runtime for a configured tenant. Repeat for additional tenants.")
     parser.add_argument("--mixed-native", action="store_true",
-                        help="Allow admitted Nanobot and PicoClaw native turns for the same Actionbase member.")
+                        help="Allow admitted Nanobot and PicoClaw native turns for the same member.")
     parser.add_argument("--browser-use-python", type=Path, metavar="PATH",
                         help="Use an interpreter with the pinned Browser Use and Playwright packages.")
     args = parser.parse_args()
@@ -1204,11 +1204,9 @@ def main():
     bindings = configure_tenant_native_runtimes(parser, args.tenant_native_runtime, tenant_ids)
     native_requested = bool(args.native_runtime or bindings)
     if args.mixed_native:
-        if args.backend != "actionbase":
-            parser.error("--mixed-native requires the Actionbase backend")
         if native_requested:
             parser.error("--mixed-native cannot be combined with --native-runtime or --tenant-native-runtime")
-        if not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
+        if args.backend == "actionbase" and not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
             parser.error(f"--mixed-native requires {TOKEN_ENV} and {ADMISSION_TOKEN_ENV}")
     if args.backend == "actionbase" and native_requested and os.getenv(TOKEN_ENV) is None:
         option = "--tenant-native-runtime" if bindings else "--native-runtime"
@@ -1242,7 +1240,7 @@ def main():
 
         def scoped_repository(member, native_runtime):
             return PostgresRepository(dsn, member, checkpoints_runtime=native_runtime if native_requested else None,
-                                      admission=True)
+                                      admission=True, mixed_native=args.mixed_native)
     else:
         def scoped_repository(member, native_runtime):
             admission = TurnAdmission.from_environment(args.base_url, member)

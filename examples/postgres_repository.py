@@ -112,7 +112,9 @@ class PostgresRepository:
     checkpoints = None
     admission = None
 
-    def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False):
+    def __init__(self, dsn, member_id, *, checkpoints_runtime=None, admission=False, mixed_native=False):
+        if mixed_native and (not admission or checkpoints_runtime is not None):
+            raise RepositoryError(400, "Mixed native checkpoints require admission and their own restore mode.")
         self.member_id = checked_int(member_id, 1, MAX_BIGINT, "member ID")
         if not dsn:
             raise RepositoryError(400, "Set ACTIONBASE_DEMO_POSTGRES_DSN for PostgreSQL.")
@@ -123,7 +125,12 @@ class PostgresRepository:
         self.driver = psycopg
         self.dsn = dsn
         self.checkpoints = None
+        self.mixed_checkpoints = None
         self.admission = None
+        if mixed_native:
+            from postgres_checkpoints import PostgresMixedCheckpoints
+
+            self.mixed_checkpoints = PostgresMixedCheckpoints(self)
         if checkpoints_runtime is not None:
             from postgres_checkpoints import postgres_checkpoints
 
@@ -159,7 +166,7 @@ class PostgresRepository:
             connection.execute("SELECT pg_advisory_xact_lock(193816, 1)")
             for statement in SCHEMA:
                 connection.execute(statement)
-            if self.checkpoints is not None:
+            if self.checkpoints is not None or self.mixed_checkpoints is not None:
                 from postgres_checkpoints import initialize_checkpoints
 
                 initialize_checkpoints(connection)
@@ -224,7 +231,7 @@ class PostgresRepository:
             raise RepositoryError(400, "Turn payload exceeds the size limit.")
         prepared = None
         if checkpoint is not None:
-            if self.checkpoints is None:
+            if self.checkpoints is None and self.mixed_checkpoints is None:
                 raise RepositoryError(400, "PostgreSQL native checkpoints are disabled.")
             from postgres_checkpoints import encode_checkpoint
 

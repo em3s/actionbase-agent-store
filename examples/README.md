@@ -326,8 +326,8 @@ within one member's history and resuming work in flight are outside this mode.
 
 ### Switch native runtimes within one conversation
 
-Use a fresh Actionbase member and the pinned PicoClaw launcher built above.
-Set `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
+Use a fresh member and the pinned PicoClaw launcher built above. For
+Actionbase, set `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
 `ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` to the matching private values on
 the demo and Agent Store hosts before starting them.
 
@@ -336,12 +336,21 @@ uv run examples/nanobot_web.py --member-id 303 --mixed-native \
   --runtime "picoclaw=$runner_dir/picoclaw-native"
 ```
 
+For PostgreSQL, set your private DSN as described in
+[Run with PostgreSQL](#run-with-postgresql). The database coordinates turn
+admission and stores the native checkpoints.
+
+```sh
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 303 --mixed-native \
+  --runtime "picoclaw=$runner_dir/picoclaw-native"
+```
+
 Alternate between nanobot and PicoClaw in the runtime selector. Each resumes
 its own native state and receives completed user and assistant messages from
 turns handled by the other runtime. Native state and tool history stay with
 their originating runtime. Reopen the same member with `--mixed-native` after
-a restart. The mode supports those two runtimes on Actionbase and cannot be
-combined with `--native-runtime` or `--tenant-native-runtime`.
+a restart. Use `--mixed-native` on its own when selecting a native mode.
 
 ### Check local state isolation on macOS
 

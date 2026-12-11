@@ -3,9 +3,12 @@
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import re
 from time import monotonic
 
 from browser_use_checkpoint import BrowserUseCheckpointTransport
+from claw_adapters.picoclaw_snapshot import MAX_STATE_BYTES
+from mixed_checkpoint import FORMATS, MAX_PAGE_BYTES, MAX_PAGE_TURNS, restore_mixed_tail
 from nanobot_checkpoint import (
     MAX_DISPLAY_BYTES,
     MAX_EVENT_BYTES,
@@ -16,6 +19,7 @@ from nanobot_checkpoint import (
     _event_id,
     checkpoint_attachment,
 )
+from nanobot_session import MAX_COMPLETED_TURN_BYTES
 from repository import RepositoryError
 
 
@@ -108,22 +112,125 @@ class _PostgresCheckpointReads:
         if record is None:
             raise CheckpointError(409, "stale", "The native checkpoint does not match the stored turn.")
         payload, runtime, format_name, state, digest = record
-        try:
-            payload = json.loads(payload)
-        except (UnicodeError, ValueError, RecursionError):
-            raise CheckpointError(503, "invalid", "The stored conversation turn is invalid.") from None
-        if not isinstance(payload, dict) or payload.get("runtime") != self.runtime:
+        if _stored_payload(payload).get("runtime") != self.runtime:
             raise CheckpointError(409, "stale", "The native checkpoint does not match the stored turn.")
-        if runtime is None:
-            raise CheckpointError(409, "absent", "This turn has no native session checkpoint.")
-        if runtime != self.runtime or format_name != self.format:
-            raise CheckpointError(409, "unsupported", "The native checkpoint format is unavailable.")
-        if len(state) > self.state_bytes or not compare_digest(sha256(state).digest(), digest):
-            raise CheckpointError(503, "invalid", "The native checkpoint failed its integrity check.")
+        return _checkpoint_state(runtime, format_name, state, digest, self.runtime, self.format, self.state_bytes)
+
+
+def _stored_payload(payload):
+    try:
+        value = json.loads(payload)
+    except (UnicodeError, ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise CheckpointError(503, "invalid", "The stored conversation turn is invalid.")
+    return value
+
+
+def _checkpoint_state(runtime, format_name, state, digest, expected_runtime, expected_format, limit):
+    if runtime is None:
+        raise CheckpointError(409, "absent", "This turn has no native session checkpoint.")
+    if runtime != expected_runtime or format_name != expected_format:
+        raise CheckpointError(409, "unsupported", "The native checkpoint format is unavailable.")
+    if (not isinstance(state, bytes) or not isinstance(digest, bytes)
+            or not 1 <= len(state) <= limit or not compare_digest(sha256(state).digest(), digest)):
+        raise CheckpointError(503, "invalid", "The native checkpoint failed its integrity check.")
+    try:
+        return json.loads(state)
+    except (UnicodeError, ValueError, RecursionError):
+        raise CheckpointError(503, "invalid", "The native checkpoint failed its integrity check.") from None
+
+
+class PostgresMixedCheckpoints:
+    """Resume a bounded private native tail while holding its member grant."""
+
+    def __init__(self, repository):
+        self._repository = repository
+
+    def load_mixed(self, runtime, through_turn, identity, owner):
+        if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
+                or not _event_id(identity["requestId"]) or not isinstance(identity["inputHash"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"]) or not _event_id(owner)):
+            raise CheckpointError(409, "stale", "The native restore does not match the admitted turn.")
+
+        def read_page(before, deadline):
+            return self._read_page(runtime, through_turn, identity, owner, before, deadline)
+
+        return restore_mixed_tail(runtime, through_turn, read_page)
+
+    def _require_lease(self, connection, identity, owner, through_turn):
+        record = connection.execute("""
+            SELECT member.head
+            FROM agent_demo.turn_attempts AS attempt
+            JOIN agent_demo.members AS member USING (member_id)
+            WHERE attempt.member_id = %s AND attempt.request_id = %s AND attempt.input_hash = %s
+                AND attempt.owner_token = %s AND attempt.through_turn = %s
+                AND attempt.status IN ('ready', 'running') AND attempt.deadline > clock_timestamp()
+        """, (self._repository.member_id, identity["requestId"], identity["inputHash"], owner, through_turn)).fetchone()
+        if record is None or record[0] > through_turn:
+            raise CheckpointError(409, "stale", "The native restore does not match the admitted turn.")
+        if record[0] < through_turn:
+            raise CheckpointError(503, "pending", "The native checkpoint has not been durably applied yet.")
+
+    def _read_page(self, runtime, through_turn, identity, owner, before, deadline):
+        last = through_turn if before is None else before - 1
+        first = max(1, last - MAX_PAGE_TURNS + 1)
         try:
-            return json.loads(state)
-        except (UnicodeError, ValueError, RecursionError):
-            raise CheckpointError(503, "invalid", "The native checkpoint failed its integrity check.") from None
+            with self._repository.connection() as connection:
+                remaining = _time_remaining(deadline)
+                connection.execute("SELECT set_config('statement_timeout', %s, true)",
+                                   (str(max(1, min(5000, int(remaining * 1000)))),))
+                # Same lock order as completion and expiry. Recheck the database
+                # clock after reading because the lease can expire under the lock.
+                connection.execute("SELECT member_id FROM agent_demo.members WHERE member_id = %s FOR UPDATE",
+                                   (self._repository.member_id,))
+                self._require_lease(connection, identity, owner, through_turn)
+                rows = connection.execute("""
+                    SELECT turn.turn, turn.event_id, turn.payload,
+                        checkpoint.runtime, checkpoint.format, checkpoint.state, checkpoint.digest
+                    FROM agent_demo.turns AS turn
+                    LEFT JOIN agent_demo.checkpoints AS checkpoint USING (member_id, event_id)
+                    WHERE turn.member_id = %s AND turn.turn BETWEEN %s AND %s
+                    ORDER BY turn.turn DESC
+                """, (self._repository.member_id, first, last)).fetchall() if last else []
+                if [row[0] for row in rows] != list(range(last, first - 1, -1)):
+                    raise CheckpointError(503, "pending", "The durable conversation tail is incomplete.")
+                page = self._checked_page(runtime, through_turn, rows)
+                self._require_lease(connection, identity, owner, through_turn)
+        except RepositoryError:
+            raise CheckpointError(503, "unavailable", "PostgreSQL could not read the native conversation tail.") from None
+        _time_remaining(deadline)
+        return page, len(_encode(page))
+
+    @staticmethod
+    def _checked_page(runtime, through_turn, rows):
+        format_name = FORMATS[runtime]
+        limit = MAX_COMPLETED_TURN_BYTES if runtime == "nanobot" else MAX_STATE_BYTES
+        checkpoint, gap, oldest = None, [], 0
+        remaining = MAX_PAGE_BYTES - 1024  # Reserve the envelope and separators.
+        for turn, event_id, source, stored_runtime, stored_format, state, digest in rows:
+            if not _event_id(event_id):
+                raise CheckpointError(503, "invalid", "The stored conversation turn is invalid.")
+            payload = _stored_payload(source)
+            matched = payload.get("runtime") == runtime
+            if matched:
+                decoded = _checkpoint_state(stored_runtime, stored_format, state, digest, runtime, format_name, limit)
+                record = {"runtime": runtime, "format": format_name, "turnNumber": turn, "eventId": event_id,
+                          "state": decoded}
+            else:
+                record = {"turn": turn, "eventId": event_id, "payload": payload}
+            remaining -= len(_encode(record)) + 1
+            if remaining < 0:
+                if not oldest:
+                    raise CheckpointError(413, "limit", "The mixed native continuation exceeds its restore limit.")
+                break
+            oldest = turn
+            if matched:
+                checkpoint = record
+                break
+            gap.append(record)
+        return {"throughTurn": through_turn, "runtime": runtime, "format": format_name, "checkpoint": checkpoint,
+                "gap": gap[::-1], "beforeTurn": oldest if oldest > 1 else None}
 
 
 class _PostgresNanobotCheckpoints(_PostgresCheckpointReads, NanobotCheckpointTransport):
