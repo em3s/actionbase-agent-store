@@ -2,15 +2,17 @@ package com.kakao.actionbase.agentstore
 
 import com.fasterxml.jackson.databind.JsonNode
 import java.security.MessageDigest
+import java.time.Clock
 import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 internal const val ADMISSION_TOKEN_SETTING = "ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN"
+internal const val ADMISSION_LEASE_SETTING = "ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS"
 internal const val MAX_ADMISSION_REQUEST_BYTES = MAX_CHECKPOINT_EVENT_BYTES + 1024
 
-internal fun managedAdmissionSchema(): JsonNode = json.createObjectNode().apply {
+internal fun managedAdmissionSchema(includeLease: Boolean = true): JsonNode = json.createObjectNode().apply {
     put("type", "edge")
     put("direction", "OUT")
     putObject("source").put("type", "long")
@@ -24,6 +26,14 @@ internal fun managedAdmissionSchema(): JsonNode = json.createObjectNode().apply 
     properties.addObject().put("name", "cached").put("type", "boolean").put("nullable", true)
     properties.addObject().put("name", "has_effects").put("type", "boolean").put("nullable", false)
     properties.addObject().put("name", "workspace_revision").put("type", "long").put("nullable", true)
+    if (includeLease) properties.addObject().put("name", "lease_deadline_ms").put("type", "long").put("nullable", true)
+}
+
+internal fun configuredAdmissionLeaseMillis(): Long {
+    val raw = System.getenv(ADMISSION_LEASE_SETTING) ?: "75"
+    val seconds = raw.toLongOrNull()
+    require(seconds != null && seconds in 1..3600) { "$ADMISSION_LEASE_SETTING must be between 1 and 3600" }
+    return seconds * 1000
 }
 
 internal class TurnAdmission(
@@ -33,6 +43,8 @@ internal class TurnAdmission(
     private val head: ConversationHead,
     private val ingress: ConversationIngress,
     private val checkpointsEnabled: Boolean,
+    private val leaseDurationMillis: Long,
+    private val clock: Clock = Clock.systemUTC(),
 ) {
     private val authorization = BearerAuthorization(token)
     private val prefix = mutableEdgePrefix(catalog.table(MANAGED_DATABASE, MANAGED_ADMISSION_TABLE), catalog.tenant)
@@ -51,7 +63,9 @@ internal class TurnAdmission(
         return locks[(id % locks.size).toInt()].withLock {
             when (action) {
                 "claim" -> claim(scope, body)
+                "recover" -> recover(scope, body)
                 "start" -> start(scope, body)
+                "renew" -> renew(scope, body)
                 "complete" -> complete(scope, body)
                 "release" -> release(scope, body)
                 else -> throw HttpFailure(404, "Unknown admission route")
@@ -69,29 +83,33 @@ internal class TurnAdmission(
             ) {
                 throw HttpFailure(409, "Turn attempt owner is not running")
             }
+            requireLiveLease(scope.lease(active))
             scope.effect(active)
         }
     }
 
     private fun claim(scope: Member, body: JsonNode): Map<String, Any> {
-        requireFields(body, identityFields + "throughTurn")
-        val identity = identity(body)
-        val through = body.path("throughTurn")
-        require(through.isIntegralNumber && through.canConvertToLong() && through.longValue() in 0 until Long.MAX_VALUE) {
-            "Invalid admission turn cursor"
-        }
-        val expected = through.longValue()
-        val record = scope.load(scope.requestTarget(identity.requestId))
-        if (record != null) {
-            checkIdentity(record.attempt, identity)
-            if (record.attempt.throughTurn != expected) changedIdentity()
-            if (record.attempt.status == Phase.COMPLETED) return record.attempt.receipt()
-        }
+        val request = claimRequest(body)
+        val (identity, expected) = request
+        val record = scope.requestRecord(request)
+        if (record?.status == Phase.COMPLETED) return record.receipt()
+        if (record?.status == Phase.INTERRUPTED) return record.interrupted()
 
         var active = scope.load(CURRENT)
         if (active?.attempt?.status == Phase.STAGED && active.attempt.identity.requestId != identity.requestId) {
             publish(scope, active, checkPreviouslyAccepted = true)
             active = scope.load(CURRENT)
+        }
+        if (active != null && active.attempt.status in renewablePhases) {
+            val lease = scope.lease(active)
+            if (lease != null && lease.deadline <= clock.millis()) {
+                active = retireExpired(scope, active, lease)
+                val fenced = active.attempt
+                if (fenced.status == Phase.INTERRUPTED && fenced.identity.requestId == identity.requestId) {
+                    checkRequest(fenced, request)
+                    return fenced.interrupted()
+                }
+            }
         }
         if (active != null && active.attempt.status in unresolvedPhases) {
             if (active.attempt.identity.requestId != identity.requestId) {
@@ -104,8 +122,8 @@ internal class TurnAdmission(
                 Phase.RUNNING -> throw HttpFailure(409, "Turn attempt is already running")
                 Phase.READY -> {
                     val renewed = active.attempt.copy(ownerToken = newToken())
-                    scope.save(active, renewed)
-                    return renewed.grant()
+                    scope.save(active, renewed, leaseChange = LeaseChange(scope.lease(active), nextDeadline()))
+                    return withLease(renewed.grant())
                 }
                 else -> error("Unexpected turn attempt phase")
             }
@@ -114,19 +132,80 @@ internal class TurnAdmission(
         val actual = head.read(scope.id.toString()).getValue("throughTurn")
         if (actual != expected) throw HttpFailure(409, "Conversation head changed")
         val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY, ownerToken = newToken())
-        scope.save(active, attempt, saveRequest = true)
-        return attempt.grant()
+        scope.save(active, attempt, saveRequest = true, leaseChange = LeaseChange(null, nextDeadline()))
+        return withLease(attempt.grant())
+    }
+
+    private fun recover(scope: Member, body: JsonNode): Map<String, Any> {
+        val request = claimRequest(body)
+        val record = scope.requestRecord(request)
+        when (record?.status) {
+            Phase.COMPLETED -> return record.receipt()
+            Phase.INTERRUPTED, Phase.RELEASED -> return record.interrupted()
+            else -> Unit
+        }
+        val active = scope.load(CURRENT)
+        if (active == null || active.attempt.identity.requestId != request.identity.requestId) {
+            throw HttpFailure(409, "No matching turn attempt to recover")
+        }
+        checkRequest(active.attempt, request)
+        return when (active.attempt.status) {
+            Phase.COMPLETED -> active.attempt.receipt()
+            Phase.INTERRUPTED, Phase.RELEASED -> active.attempt.interrupted()
+            Phase.STAGED -> publish(scope, active, checkPreviouslyAccepted = true)
+            Phase.READY, Phase.RUNNING -> {
+                val lease = scope.lease(active)
+                if (lease != null && lease.deadline <= clock.millis()) {
+                    return retireExpired(scope, active, lease).attempt.interrupted()
+                }
+                if (active.attempt.status == Phase.RUNNING) throw HttpFailure(409, "Turn attempt is already running")
+                throw HttpFailure(409, "Another turn attempt is unresolved")
+            }
+        }
+    }
+
+    private fun retireExpired(scope: Member, active: Stored, lease: Lease): Stored {
+        val phase = if (active.attempt.hasEffects) Phase.INTERRUPTED else Phase.RELEASED
+        val fenced = active.attempt.copy(status = phase, ownerToken = null)
+        return scope.save(active, fenced, saveRequest = true, leaseChange = LeaseChange(lease, null))
     }
 
     private fun start(scope: Member, body: JsonNode): Map<String, Any> {
         requireFields(body, ownerFields)
         val active = scope.owned(body)
+        val lease = scope.lease(active)
         when (active.attempt.status) {
-            Phase.READY -> scope.save(active, active.attempt.copy(status = Phase.RUNNING))
-            Phase.RUNNING -> Unit // The exact owner may recover a lost response before running the model.
+            Phase.READY -> {
+                if (lease != null) requireLiveLease(lease)
+                scope.save(active, active.attempt.copy(status = Phase.RUNNING),
+                    leaseChange = LeaseChange(lease, nextDeadline()))
+            }
+            // The exact owner may recover a lost response before running the model.
+            Phase.RUNNING -> {
+                requireLiveLease(lease)
+                if (!scope.renew(active, lease, renewedDeadline(lease))) {
+                    throw HttpFailure(409, "Turn admission changed concurrently")
+                }
+            }
             else -> throw HttpFailure(409, "Turn attempt cannot start")
         }
-        return mapOf("status" to "running")
+        return withLease(mapOf("status" to "running"))
+    }
+
+    private fun renew(scope: Member, body: JsonNode): Map<String, Any> {
+        requireFields(body, ownerFields)
+        repeat(32) {
+            val active = scope.owned(body)
+            val phase = active.attempt.status
+            if (phase !in renewablePhases) throw HttpFailure(409, "Turn attempt cannot renew")
+            val lease = scope.lease(active)
+            // Missing leases are v4 state. Only its exact owner can establish a deadline.
+            if (lease != null) requireLiveLease(lease)
+            if (scope.renew(active, lease, renewedDeadline(lease))) {
+                return withLease(mapOf("status" to phase.name.lowercase(java.util.Locale.ROOT)))
+            }
+        }
+        throw HttpFailure(409, "Turn admission changed concurrently")
     }
 
     private fun release(scope: Member, body: JsonNode): Map<String, Any> {
@@ -139,7 +218,10 @@ internal class TurnAdmission(
         if (phase != Phase.READY && !safeRunningRelease) {
             throw HttpFailure(409, "Turn attempt cannot be safely released")
         }
-        scope.save(active, active.attempt.copy(status = Phase.RELEASED, ownerToken = null), saveRequest = true)
+        val lease = scope.lease(active)
+        if (lease != null) requireLiveLease(lease)
+        scope.save(active, active.attempt.copy(status = Phase.RELEASED, ownerToken = null), saveRequest = true,
+            leaseChange = LeaseChange(lease, null))
         return mapOf("status" to "released")
     }
 
@@ -168,7 +250,10 @@ internal class TurnAdmission(
             return publish(scope, active, checkPreviouslyAccepted = true)
         }
 
-        val staged = scope.save(active, attempt.copy(status = Phase.STAGED, event = event, workspaceRevision = workspaceRevision))
+        val lease = scope.lease(active)
+        requireLiveLease(lease)
+        val staged = scope.save(active, attempt.copy(status = Phase.STAGED, event = event, workspaceRevision = workspaceRevision),
+            leaseChange = LeaseChange(lease, null))
         return publish(scope, staged, checkPreviouslyAccepted = false)
     }
 
@@ -208,9 +293,25 @@ internal class TurnAdmission(
         return false
     }
 
-    private enum class Phase { READY, RUNNING, STAGED, COMPLETED, RELEASED }
+    private enum class Phase { READY, RUNNING, STAGED, COMPLETED, RELEASED, INTERRUPTED }
 
     private data class Identity(val requestId: String, val inputHash: String)
+
+    private data class ClaimRequest(val identity: Identity, val throughTurn: Long)
+
+    private fun claimRequest(body: JsonNode): ClaimRequest {
+        requireFields(body, identityFields + "throughTurn")
+        val through = body.path("throughTurn")
+        require(through.isIntegralNumber && through.canConvertToLong() && through.longValue() in 0 until Long.MAX_VALUE) {
+            "Invalid admission turn cursor"
+        }
+        return ClaimRequest(identity(body), through.longValue())
+    }
+
+    private fun checkRequest(attempt: Attempt, request: ClaimRequest) {
+        checkIdentity(attempt, request.identity)
+        if (attempt.throughTurn != request.throughTurn) changedIdentity()
+    }
 
     private data class Attempt(
         val identity: Identity,
@@ -229,6 +330,8 @@ internal class TurnAdmission(
             "status" to "ready", "ownerToken" to checkNotNull(ownerToken), "eventId" to eventId, "turnNumber" to turnNumber,
         )
 
+        fun interrupted(): Map<String, Any> = mapOf("status" to "interrupted", "turnNumber" to turnNumber, "hasEffects" to hasEffects)
+
         fun receipt(): Map<String, Any> = buildMap {
             put("status", "completed")
             put("eventId", eventId)
@@ -240,17 +343,47 @@ internal class TurnAdmission(
 
     private data class Stored(val attempt: Attempt, val version: Long, val bytes: ByteArray)
 
+    private data class Lease(val deadline: Long, val bytes: ByteArray)
+
+    /** Null deadline clears the lease. Null prior lease compares as an absent row. */
+    private data class LeaseChange(val prior: Lease?, val deadline: Long?)
+
+    private fun nextDeadline(): Long = clock.millis() + leaseDurationMillis
+
+    private fun renewedDeadline(lease: Lease?): Long = maxOf(nextDeadline(), lease?.deadline ?: 0L)
+
+    private fun requireLiveLease(lease: Lease?) {
+        if (lease == null) throw HttpFailure(409, "Turn attempt lease must be renewed")
+        if (lease.deadline <= clock.millis()) throw HttpFailure(409, "Turn attempt lease expired")
+    }
+
+    private fun withLease(response: Map<String, Any>): Map<String, Any> = response + mapOf(
+        "leaseDurationMs" to leaseDurationMillis, "renewAfterMs" to leaseDurationMillis / 3,
+    )
+
     private inner class Member(val id: Long) {
         private val source = json.nodeFactory.numberNode(id)
         private val memberPrefix = prefix + scalarKey("long", source)
         private val currentKey = rowKey(CURRENT)
+        private val leaseKey = rowKey(LEASE)
 
-        fun requestTarget(requestId: String): String = "request:$requestId"
+        private fun requestTarget(requestId: String): String = "request:$requestId"
+
+        fun requestRecord(request: ClaimRequest): Attempt? = load(requestTarget(request.identity.requestId))
+            ?.attempt?.also { checkRequest(it, request) }
 
         fun owned(body: JsonNode): Stored {
             val identity = identity(body)
-            val active = load(CURRENT) ?: throw HttpFailure(409, "No active turn attempt")
+            val active = load(CURRENT)
+            if (active?.attempt?.identity?.requestId != identity.requestId) {
+                val saved = load(requestTarget(identity.requestId))?.attempt
+                if (saved?.identity == identity && saved.status == Phase.INTERRUPTED) {
+                    throw HttpFailure(409, "Turn attempt was interrupted")
+                }
+            }
+            if (active == null) throw HttpFailure(409, "No active turn attempt")
             checkIdentity(active.attempt, identity)
+            if (active.attempt.status == Phase.INTERRUPTED) throw HttpFailure(409, "Turn attempt was interrupted")
             if (active.attempt.ownerToken != body.text("ownerToken")) throw HttpFailure(409, "Turn attempt owner changed")
             return active
         }
@@ -275,39 +408,81 @@ internal class TurnAdmission(
             }
         }
 
+        fun lease(active: Stored): Lease? {
+            val bytes = storage.get(leaseKey) ?: return null
+            return try {
+                val edge = conversationEventReader.readTree(bytes)
+                val properties = edge.path("properties")
+                val deadline = properties.path("lease_deadline_ms")
+                check(edge.path("source").longValue() == id && edge.path("target").textValue() == LEASE &&
+                    properties.text("status") == LEASE &&
+                    properties.text("request_id") == active.attempt.identity.requestId &&
+                    properties.text("owner_token") == active.attempt.ownerToken &&
+                    deadline.isIntegralNumber && deadline.canConvertToLong() && deadline.longValue() > 0)
+                Lease(deadline.longValue(), bytes)
+            } catch (_: Exception) {
+                throw HttpFailure(503, "Stored turn lease is unavailable")
+            }
+        }
+
+        fun renew(active: Stored, lease: Lease?, deadline: Long): Boolean =
+            storage.compareAndWrite(
+                listOf(StorageGuard(currentKey, active.bytes), StorageGuard(leaseKey, lease?.bytes)),
+                listOf(encodeLease(active.attempt, deadline)),
+            )
+
         fun effect(active: Stored): AdmissionEffect {
             val row = encode(CURRENT, active.version + 1, active.attempt.copy(hasEffects = true))
             return AdmissionEffect(StorageGuard(currentKey, active.bytes), row)
         }
 
-        fun save(before: Stored?, attempt: Attempt, saveRequest: Boolean = false): Stored {
+        fun save(
+            before: Stored?,
+            attempt: Attempt,
+            saveRequest: Boolean = false,
+            leaseChange: LeaseChange? = null,
+        ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
-            val rows = if (saveRequest) {
-                listOf(current, encode(requestTarget(attempt.identity.requestId), version, attempt.copy(ownerToken = null)))
-            } else listOf(current)
-            if (!storage.compareAndWrite(currentKey, before?.bytes, rows)) {
+            val rows = buildList {
+                add(current)
+                if (saveRequest) add(encode(requestTarget(attempt.identity.requestId), version, attempt.copy(ownerToken = null)))
+                leaseChange?.deadline?.let { add(encodeLease(attempt, it)) }
+            }
+            val guards = buildList {
+                add(StorageGuard(currentKey, before?.bytes))
+                if (leaseChange != null) add(StorageGuard(leaseKey, leaseChange.prior?.bytes))
+            }
+            val delete = if (leaseChange != null && leaseChange.deadline == null && leaseChange.prior != null) {
+                listOf(leaseKey)
+            } else emptyList()
+            if (!storage.compareAndWrite(guards, rows, delete)) {
                 throw HttpFailure(409, "Turn admission changed concurrently")
             }
             return Stored(attempt, version, current.value)
         }
 
+        private fun encodeLease(attempt: Attempt, deadline: Long): StorageRow =
+            encode(LEASE, deadline, attempt, leaseDeadline = deadline)
+
         private fun rowKey(target: String): ByteArray =
             memberPrefix + scalarKey("string", json.nodeFactory.textNode(target))
 
-        private fun encode(target: String, version: Long, attempt: Attempt): StorageRow {
+        private fun encode(target: String, version: Long, attempt: Attempt, leaseDeadline: Long? = null): StorageRow {
             val properties = json.createObjectNode()
                 .put("request_id", attempt.identity.requestId)
                 .put("input_hash", attempt.identity.inputHash)
                 .put("through_turn", attempt.throughTurn)
                 .put("event_id", attempt.eventId)
-                .put("status", attempt.status.name)
+                .put("status", if (leaseDeadline == null) attempt.status.name else LEASE)
                 .put("owner_token", attempt.ownerToken)
                 .put("event", attempt.event?.let(json::writeValueAsString))
                 .put("has_effects", attempt.hasEffects)
             if (attempt.cached == null) properties.putNull("cached") else properties.put("cached", attempt.cached)
             if (attempt.workspaceRevision == null) properties.putNull("workspace_revision")
             else properties.put("workspace_revision", attempt.workspaceRevision)
+            if (leaseDeadline == null) properties.putNull("lease_deadline_ms")
+            else properties.put("lease_deadline_ms", leaseDeadline)
             val edge = mutableEdgeState(version, source, json.nodeFactory.textNode(target), properties)
             return StorageRow(rowKey(target), json.writeValueAsBytes(edge))
         }
@@ -339,9 +514,11 @@ internal class TurnAdmission(
 
     companion object {
         private const val CURRENT = "current"
+        private const val LEASE = "lease"
         private val identityFields = setOf("requestId", "inputHash")
         private val ownerFields = identityFields + "ownerToken"
         private val hashPattern = Regex("[0-9a-f]{64}")
-        private val unresolvedPhases = setOf(Phase.READY, Phase.RUNNING, Phase.STAGED)
+        private val renewablePhases = setOf(Phase.READY, Phase.RUNNING)
+        private val unresolvedPhases = renewablePhases + Phase.STAGED
     }
 }

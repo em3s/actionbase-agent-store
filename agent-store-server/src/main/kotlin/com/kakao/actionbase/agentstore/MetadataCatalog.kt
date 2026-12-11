@@ -23,7 +23,8 @@ internal class MetadataCatalog(
         val initialVersion = "1".toByteArray(UTF_8)
         val memoryVersion = "2".toByteArray(UTF_8)
         val sessionVersion = "3".toByteArray(UTF_8)
-        val version = "4".toByteArray(UTF_8)
+        val admissionVersion = "4".toByteArray(UTF_8)
+        val version = "5".toByteArray(UTF_8)
         val definitions = mapOf(
             MANAGED_WORKSPACE_TABLE to managedWorkspaceSchema(),
             MANAGED_CONVERSATION_TABLE to managedConversationSchema(),
@@ -33,18 +34,19 @@ internal class MetadataCatalog(
         )
         val databaseDefinition = descriptor(json.createObjectNode().put("comment", "Agent Store managed schema"))
             .put("database", database)
+        fun tableRow(name: String, schema: JsonNode): StorageRow {
+            val normalized = normalizeSchema(schema)
+            val table = descriptor(json.createObjectNode().put("comment", "Agent Store managed table"))
+                .put("type", normalized.text("type"))
+                .put("database", database)
+                .put("table", name)
+                .put("mode", "SYNC")
+                .put("storage", "datastore://$database/$name")
+            table.set<JsonNode>("schema", normalized)
+            return StorageRow(key("table", database, name), json.writeValueAsBytes(table))
+        }
         val rows = listOf(StorageRow(key("database", database), json.writeValueAsBytes(databaseDefinition))) +
-            definitions.map { (name, schema) ->
-                val normalized = normalizeSchema(schema)
-                val table = descriptor(json.createObjectNode().put("comment", "Agent Store managed table"))
-                    .put("type", normalized.text("type"))
-                    .put("database", database)
-                    .put("table", name)
-                    .put("mode", "SYNC")
-                    .put("storage", "datastore://$database/$name")
-                table.set<JsonNode>("schema", normalized)
-                StorageRow(key("table", database, name), json.writeValueAsBytes(table))
-            }
+            definitions.map { (name, schema) -> tableRow(name, schema) }
         changeCatalog {
             val installed = storage.get(versionKey)
             if (installed == null) {
@@ -53,6 +55,13 @@ internal class MetadataCatalog(
                     storage.scan(key("alias", database), null, 1).isNotEmpty()
                 ) throw HttpFailure(409, "Managed database name conflicts with existing metadata")
                 CatalogChange(Unit, rows = rows + StorageRow(versionKey, version))
+            } else if (installed.contentEquals(admissionVersion)) {
+                val oldAdmission = tableRow(MANAGED_ADMISSION_TABLE, managedAdmissionSchema(includeLease = false))
+                val (updated, unchanged) = rows.partition { it.key.contentEquals(oldAdmission.key) }
+                if ((unchanged + oldAdmission).any { !storage.get(it.key).contentEquals(it.value) }) {
+                    throw HttpFailure(409, "Managed schema version or metadata does not match")
+                }
+                CatalogChange(Unit, rows = updated + StorageRow(versionKey, version))
             } else if (installed.contentEquals(initialVersion) || installed.contentEquals(memoryVersion) ||
                 installed.contentEquals(sessionVersion)
             ) {

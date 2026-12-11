@@ -95,7 +95,7 @@ fun main(args: Array<String>) {
             "Turn admission, session checkpoint and relay apply tokens must be distinct"
         }
         val writer = requireNotNull(ingress) { "Turn admission requires Kafka conversation writes" }
-        TurnAdmission(token, storage, catalog, conversationHead, writer, checkpointEndpoint != null)
+        TurnAdmission(token, storage, catalog, conversationHead, writer, checkpointEndpoint != null, configuredAdmissionLeaseMillis())
     }
     val relayFailed = AtomicBoolean(false)
     val apply: (ByteArray) -> Unit = { bytes -> applyRelayEvent(bytes, storage, api::apply) }
