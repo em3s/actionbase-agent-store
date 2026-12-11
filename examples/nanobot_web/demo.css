@@ -139,7 +139,8 @@ button:disabled { opacity: .55; cursor: default; }
 .trace-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .trace-component { flex: none; color: var(--lane-accent); font-weight: 700; }
 .trace-component[data-component="Client → Server"] { color: #91bcff; }
-.trace-component[data-component="Server → Actionbase"] { color: #85dcef; }
+.trace-component[data-component="Server → Actionbase"],
+.trace-component[data-component="Server → PostgreSQL"] { color: #85dcef; }
 .trace-component[data-component="Model"] { color: #f2a8dc; }
 .trace-component[data-component="Tool"] { color: #f4b685; }
 .trace-component[data-component="Runtime"] { color: #b4c5ff; }
@@ -147,13 +148,15 @@ button:disabled { opacity: .55; cursor: default; }
 .trace-component[data-component="Kafka"] { color: #cbb2ff; }
 .trace-component[data-component="Redis"] { color: #ffa29e; }
 .trace-component[data-component="Streaming worker"] { color: #b9d77f; }
-.trace-component[data-component="SlateDB"] { color: #85d9ba; }
+.trace-component[data-component="SlateDB"],
+.trace-component[data-component="PostgreSQL"] { color: #85d9ba; }
 .trace-component[data-component="nanobot" i] { color: #b4c5ff; }
 .trace-component[data-component="openclaw" i] { color: #89d9e2; }
 .trace-component[data-component="zeroclaw" i] { color: #d4c1a9; }
 .trace-component[data-component="picoclaw" i] { color: #e0b8f2; }
 .trace-component[data-component="hermes" i] { color: #eeb491; }
 .trace-component[data-component="nanoclaw" i] { color: #c1d3a2; }
+.trace-component[data-component="Browser Use"] { color: #b4c5ff; }
 .trace-action { color: var(--text-2); }
 .trace-outcome { color: var(--lane-accent); font-size: .7rem; opacity: .9; }
 .trace-clock { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; padding-left: 8px; color: var(--subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }

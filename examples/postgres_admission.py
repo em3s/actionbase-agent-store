@@ -1,0 +1,253 @@
+"""Durable turn admission for a member using the PostgreSQL repository."""
+
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+import re
+from uuid import uuid4
+
+from psycopg import Error
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from repository import RepositoryError
+from turn_admission import AdmissionError, EVENT_ID, _failure
+
+
+LEASE_ENV = "ACTIONBASE_AGENT_STORE_ADMISSION_LEASE_SECONDS"
+ACTIVE = {"ready", "running"}
+
+
+def initialize_admission(connection):
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS agent_demo.turn_attempts (
+            member_id bigint NOT NULL,
+            request_id text NOT NULL,
+            input_hash text NOT NULL,
+            through_turn bigint NOT NULL,
+            event_id text NOT NULL,
+            status text NOT NULL,
+            owner_token text,
+            deadline timestamptz,
+            has_effects boolean NOT NULL DEFAULT false,
+            completion_hash text,
+            receipt jsonb,
+            PRIMARY KEY (member_id, request_id)
+        )
+    """)
+    connection.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS turn_attempts_active_member
+        ON agent_demo.turn_attempts (member_id) WHERE status IN ('ready', 'running')
+    """)
+
+
+class PostgresAdmission:
+    def __init__(self, repository, *, lease_seconds=None):
+        lease_seconds = int(os.getenv(LEASE_ENV, "75")) if lease_seconds is None else lease_seconds
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
+            raise ValueError(f"{LEASE_ENV} must be between 1 and 3600")
+        self.repository = repository
+        self.member = repository.member_id
+        self.lease_seconds = lease_seconds
+        self.schedule = {"leaseDurationMs": lease_seconds * 1000, "renewAfterMs": lease_seconds * 1000 // 3}
+
+    @contextmanager
+    def _transaction(self, *, timeout=None):
+        try:
+            with self.repository.connection(write=True) as connection:
+                if timeout is not None:
+                    milliseconds = max(1, int(min(timeout, 5) * 1000))
+                    connection.execute("SELECT set_config('statement_timeout', %s, true)", (str(milliseconds),))
+                head, _ = self.repository.lock_member(connection)
+                yield connection, head
+        except RepositoryError as error:
+            raise AdmissionError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
+        except Error:
+            raise AdmissionError(503, "PostgreSQL could not confirm turn admission.",
+                                 delivery_uncertain=True) from None
+
+    @staticmethod
+    def _identity(identity, through_turn=None):
+        if (not isinstance(identity, dict) or identity.keys() != {"requestId", "inputHash"}
+                or not isinstance(identity["requestId"], str) or not EVENT_ID.fullmatch(identity["requestId"])
+                or not isinstance(identity["inputHash"], str) or not re.fullmatch(r"[0-9a-f]{64}", identity["inputHash"])
+                or (through_turn is not None and
+                    (type(through_turn) is not int or not 0 <= through_turn < 2**63 - 1))):
+            raise AdmissionError(400, "Invalid turn request identity or cursor.")
+        return identity["requestId"], identity["inputHash"]
+
+    def _find(self, connection, request_id):
+        with connection.cursor(row_factory=dict_row) as cursor:
+            return cursor.execute("""
+                SELECT *, deadline > clock_timestamp() AS live FROM agent_demo.turn_attempts
+                WHERE member_id = %s AND request_id = %s
+            """, (self.member, request_id)).fetchone()
+
+    def _active(self, connection):
+        with connection.cursor(row_factory=dict_row) as cursor:
+            return cursor.execute("""
+                SELECT *, deadline > clock_timestamp() AS live FROM agent_demo.turn_attempts
+                WHERE member_id = %s AND status IN ('ready', 'running')
+            """, (self.member,)).fetchone()
+
+    @staticmethod
+    def _check(row, input_hash, through_turn=None):
+        if row["input_hash"] != input_hash or (through_turn is not None and row["through_turn"] != through_turn):
+            raise AdmissionError(409, "Turn request identity does not match.")
+
+    def _retire(self, connection, row):
+        status = "interrupted" if row["has_effects"] else "released"
+        connection.execute("""
+            UPDATE agent_demo.turn_attempts SET status = %s, owner_token = NULL, deadline = NULL
+            WHERE member_id = %s AND request_id = %s
+        """, (status, self.member, row["request_id"]))
+        return {**row, "status": status}
+
+    @staticmethod
+    def _terminal(row):
+        if row["status"] == "completed":
+            return row["receipt"]
+        return {"status": "interrupted", "turnNumber": row["through_turn"] + 1, "hasEffects": row["has_effects"]}
+
+    def claim(self, identity, through_turn):
+        request_id, input_hash = self._identity(identity, through_turn)
+        with self._transaction() as (connection, head):
+            row = self._find(connection, request_id)
+            if row is not None:
+                self._check(row, input_hash, through_turn)
+                if row["status"] in {"completed", "interrupted"}:
+                    return self._terminal(row)
+            active = self._active(connection)
+            if active is not None and not active["live"]:
+                retired = self._retire(connection, active)
+                if retired["request_id"] == request_id and retired["status"] == "interrupted":
+                    return self._terminal(retired)
+                active = None
+            if active is not None:
+                if active["request_id"] != request_id:
+                    raise _failure(409, "claim", "Another turn attempt is unresolved")
+                if active["status"] == "running":
+                    raise _failure(409, "claim", "Turn attempt is already running")
+            if head != through_turn:
+                raise _failure(409, "claim", "Conversation head changed")
+            event_id = "attempt:" + sha256(f"{self.member}:{request_id}".encode("ascii")).hexdigest()
+            owner = str(uuid4())
+            connection.execute("""
+                INSERT INTO agent_demo.turn_attempts
+                    (member_id, request_id, input_hash, through_turn, event_id, status, owner_token, deadline)
+                VALUES (%s, %s, %s, %s, %s, 'ready', %s, clock_timestamp() + %s * interval '1 second')
+                ON CONFLICT (member_id, request_id) DO UPDATE SET
+                    status = 'ready', owner_token = EXCLUDED.owner_token, deadline = EXCLUDED.deadline
+            """, (self.member, request_id, input_hash, through_turn, event_id, owner, self.lease_seconds))
+            return {"status": "ready", "ownerToken": owner, "eventId": event_id,
+                    "turnNumber": through_turn + 1, **self.schedule}
+
+    def recover(self, identity, through_turn):
+        request_id, input_hash = self._identity(identity, through_turn)
+        with self._transaction() as (connection, _):
+            row = self._find(connection, request_id)
+            if row is None:
+                raise _failure(409, "recover", "No matching turn attempt to recover")
+            self._check(row, input_hash, through_turn)
+            if row["status"] not in ACTIVE:
+                return self._terminal(row)
+            if not row["live"]:
+                return self._terminal(self._retire(connection, row))
+            message = "Turn attempt is already running" if row["status"] == "running" else "Another turn attempt is unresolved"
+            raise _failure(409, "recover", message)
+
+    @staticmethod
+    def _require_owner(row, owner, statuses):
+        if row is None or row["owner_token"] != owner or not row["live"] or row["status"] not in statuses:
+            raise AdmissionError(409, "The turn no longer has its execution grant.", reason="lease-ended")
+
+    def _renew(self, identity, owner, statuses, timeout=None):
+        request_id, input_hash = self._identity(identity)
+        with self._transaction(timeout=timeout) as (connection, _):
+            row = self._find(connection, request_id)
+            self._require_owner(row, owner, statuses)
+            self._check(row, input_hash)
+            connection.execute("""
+                UPDATE agent_demo.turn_attempts
+                SET status = 'running', deadline = clock_timestamp() + %s * interval '1 second'
+                WHERE member_id = %s AND request_id = %s
+            """, (self.lease_seconds, self.member, request_id))
+        return self.schedule["renewAfterMs"] / 1000
+
+    def start(self, identity, owner):
+        return self._renew(identity, owner, ACTIVE)
+
+    def renew(self, identity, owner, *, timeout):
+        return self._renew(identity, owner, {"running"}, timeout)
+
+    def release(self, identity, owner):
+        request_id, input_hash = self._identity(identity)
+        with self._transaction() as (connection, _):
+            row = self._find(connection, request_id)
+            self._require_owner(row, owner, ACTIVE)
+            self._check(row, input_hash)
+            if row["has_effects"]:
+                raise _failure(409, "release", "Turn attempt cannot be safely released")
+            self._retire(connection, row)
+
+    def complete(self, identity, owner, through_turn, event, checkpoint, workspace_revision=None):
+        request_id, input_hash = self._identity(identity, through_turn)
+        if (workspace_revision is not None and
+                (type(workspace_revision) is not int or not 0 <= workspace_revision < 2**63)):
+            raise AdmissionError(400, "Invalid workspace revision receipt.")
+        try:
+            encoded = json.dumps([event, checkpoint, workspace_revision], sort_keys=True,
+                                 ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+        except (TypeError, ValueError, RecursionError):
+            raise AdmissionError(400, "Invalid admitted turn event.") from None
+        digest = sha256(encoded).hexdigest()
+        with self._transaction() as (connection, _):
+            row = self._find(connection, request_id)
+            if row is not None:
+                self._check(row, input_hash, through_turn)
+                if row["status"] == "completed":
+                    if row["completion_hash"] != digest:
+                        raise AdmissionError(409, "The completed turn differs from this request.")
+                    return self._terminal(row)
+            self._require_owner(row, owner, {"running"})
+            if (not isinstance(event, dict) or event.get("eventId") != row["event_id"]
+                    or type(event.get("turnNumber")) is not int or event["turnNumber"] != through_turn + 1
+                    or not isinstance(event.get("payload"), dict) or event["payload"].get("requestId") != request_id):
+                raise AdmissionError(409, "Turn event does not match its admission.")
+            _, appended = self.repository.append_in_transaction(connection, event, checkpoint)
+            receipt = {"status": "completed", "eventId": row["event_id"],
+                       "turnNumber": through_turn + 1, "cached": appended["cached"]}
+            if workspace_revision is not None:
+                receipt["workspaceRevision"] = workspace_revision
+            connection.execute("""
+                UPDATE agent_demo.turn_attempts SET status = 'completed', owner_token = NULL, deadline = NULL,
+                    completion_hash = %s, receipt = %s
+                WHERE member_id = %s AND request_id = %s
+            """, (digest, Jsonb(receipt), self.member, request_id))
+            return receipt
+
+    def _managed(self, owner, write, *, workspace=False, deleting=False):
+        with self._transaction() as (connection, _):
+            row = self._active(connection)
+            try:
+                self._require_owner(row, owner, {"running"})
+            except AdmissionError:
+                if workspace:
+                    raise AdmissionError(412, "This turn no longer authorizes the managed workspace edit.") from None
+                raise
+            result = write(connection)
+            if not deleting or result["removed"]:
+                connection.execute("""
+                    UPDATE agent_demo.turn_attempts SET has_effects = true
+                    WHERE member_id = %s AND request_id = %s
+                """, (self.member, row["request_id"]))
+            return result
+
+    def replace_workspace(self, owner, snapshot):
+        return self._managed(owner, lambda conn: self.repository.replace_workspace_in_transaction(conn, snapshot),
+                             workspace=True)
+
+    def write_memory(self, owner, method, *, fields, query):
+        return self._managed(owner, lambda conn: self.repository.write_memory_in_transaction(conn, method, fields, query),
+                             deleting=method == "DELETE")

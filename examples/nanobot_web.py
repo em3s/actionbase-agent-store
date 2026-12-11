@@ -37,10 +37,11 @@ from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_argu
 
 from demo_markdown import format_history
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
-from nanobot_turn import DemoModel, request
+from nanobot_turn import DemoModel
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
+from repository import ActionbaseRepository, MemberRepository, RepositoryError, RepositoryMemory
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
 from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat, request_fingerprint
@@ -283,11 +284,9 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
     ]}, receipt, completed_turn
 
 
-class RequestError(Exception):
+class RequestError(RepositoryError):
     def __init__(self, status, message, *, delivery_uncertain=False, interrupted_effects=None):
-        super().__init__(message)
-        self.status = status
-        self.delivery_uncertain = delivery_uncertain
+        super().__init__(status, message, delivery_uncertain=delivery_uncertain)
         self.interrupted_effects = interrupted_effects
 
 
@@ -319,36 +318,34 @@ def explorer_parameters(query):
 
 
 class Conversation:
-    def __init__(self, base_url, member_id, external_runtimes=None, provider=None, *, checkpoints=None, admission=None):
-        base_url = base_url.rstrip("/")
-        api = f"{base_url}/agent-store/v1"
-        conversation_url = f"{api}/conversations/{member_id}"
-        self.turns_url = f"{conversation_url}/turns"
-        self.head_url = f"{conversation_url}/head"
-        self.workspace_url = f"{api}/workspaces/{member_id}"
-        self.memories_url = f"{api}/memories/{member_id}"
-        self.explorer_url = f"{base_url}/graph/v3/databases/agent_store"
-        self.member_id = member_id
+    def __init__(self, repository: MemberRepository, external_runtimes=None, provider=None):
+        self.repository = repository
+        self.member_id = repository.member_id
+        self.backend = repository.backend
+        self.storage_name = "Actionbase" if self.backend == "actionbase" else "PostgreSQL"
+        self.storage_component = f"Demo → {self.storage_name}"
+        self.graph_enabled = callable(getattr(repository, "graph_get", None))
         self.through_turn = None
         self.pending = None
         self.lock = Lock()
         self.external_runtimes = external_runtimes or {}
         self.provider = provider
-        self.checkpoints = checkpoints
-        self.checkpoint_runtime = checkpoints.runtime if checkpoints is not None else None
-        self.admission = admission
+        self.checkpoints = getattr(repository, "checkpoints", None)
+        self.checkpoint_runtime = self.checkpoints.runtime if self.checkpoints is not None else None
+        self.admission = getattr(repository, "admission", None)
         self.local_admission = None
-        self.trace = DemoTrace(member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
+        self.trace = DemoTrace(self.member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
     def read_workspace(self):
-        _, snapshot = request(self.workspace_url)
+        snapshot = self.repository.read_workspace()
         decode_workspace(snapshot)
         return snapshot
 
     def explore(self, query):
+        self.require_graph()
         if not query:
-            _, database = request(self.explorer_url)
-            _, descriptors = request(f"{self.explorer_url}/tables")
+            database = self.repository.graph_get()
+            descriptors = self.repository.graph_get("/tables")
             if not isinstance(database, dict) or database.get("database") != "agent_store" or not isinstance(descriptors, list):
                 raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned invalid explorer metadata.")
             tables = [descriptor for name in EXPLORER_OPERATIONS for descriptor in descriptors
@@ -366,7 +363,7 @@ class Conversation:
                 or (cursor is not None and (table != "conversation_turns" or not EXPLORER_CURSOR.fullmatch(cursor)))):
             raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer table or cursor.")
 
-        table_url = f"{self.explorer_url}/tables/{table}/edges"
+        table_url = f"/tables/{table}/edges"
         if table == "workspace":
             path = "get"
             upstream = {"source": self.member_id, "target": "workspace"}
@@ -376,7 +373,7 @@ class Conversation:
             if cursor is not None:
                 upstream["offset"] = cursor
         try:
-            _, payload = request(f"{table_url}/{path}?{urlencode(upstream)}")
+            payload = self.repository.graph_get(f"{table_url}/{path}?{urlencode(upstream)}")
         except HTTPError as error:
             error.close()
             if cursor is not None and error.code == HTTPStatus.BAD_REQUEST:
@@ -384,6 +381,10 @@ class Conversation:
             raise
 
         return self.explorer_page(table, payload, {"workspace"} if table == "workspace" else None)
+
+    def require_graph(self):
+        if not self.graph_enabled:
+            raise RequestError(HTTPStatus.NOT_IMPLEMENTED, "The Database Explorer is unavailable for this backend.")
 
     def explorer_page(self, table, payload, targets=None):
         member = str(self.member_id)
@@ -403,8 +404,7 @@ class Conversation:
     def explore_memories(self, runtime):
         if runtime not in EXPLORER_MEMORY_RUNTIMES:
             raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer memory runtime.")
-        query = urlencode({"runtime": runtime, "limit": EXPLORER_PAGE_SIZE})
-        _, recalled = request(f"{self.memories_url}?{query}")
+        recalled = self.repository.recall_memory({"runtime": runtime, "limit": EXPLORER_PAGE_SIZE})
         entries = recalled.get("memories") if isinstance(recalled, dict) else None
         if not isinstance(entries, list) or len(entries) > EXPLORER_PAGE_SIZE or any(
             not isinstance(entry, dict) or not isinstance(entry.get("key"), str) for entry in entries
@@ -414,7 +414,7 @@ class Conversation:
         if not targets:
             return {"table": "memory_entries", "rows": [], "nextCursor": None}
         query = urlencode({"source": self.member_id} | {f"target[{i}]": target for i, target in enumerate(targets)})
-        _, payload = request(f"{self.explorer_url}/tables/memory_entries/edges/get?{query}")
+        payload = self.repository.graph_get(f"/tables/memory_entries/edges/get?{query}")
         return self.explorer_page("memory_entries", payload, set(targets))
 
     def edit_explorer_memory(self, method, runtime, body):
@@ -429,14 +429,14 @@ class Conversation:
         if method == "DELETE":
             params["key"] = body["key"]
         try:
-            _, updated = request(f"{self.memories_url}?{urlencode(params)}", method=method,
-                                 body=body if method == "POST" else None)
+            if method == "DELETE":
+                return self.repository.forget_memory(params)
+            return self.repository.store_memory(body, params)
         except HTTPError as error:
             error.close()
             if error.code == HTTPStatus.BAD_REQUEST:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid memory key, content, or category.") from None
             raise
-        return updated
 
     def edit_workspace_file(self, method, body):
         keys = {"revision", "file"} if method == "DELETE" else {"revision", "file", "content"}
@@ -468,22 +468,12 @@ class Conversation:
             decode_workspace(snapshot)
         except (UnicodeError, ValueError) as error:
             raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
-        try:
-            _, updated = request(self.workspace_url, body=snapshot, method="PUT")
-        except HTTPError as error:
-            error.close()
-            if error.code == HTTPStatus.CONFLICT:
-                raise RequestError(HTTPStatus.CONFLICT, "Workspace changed. Reload and try again.") from None
-            if error.code == HTTPStatus.BAD_REQUEST:
-                raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid workspace update.") from None
-            raise
-        return updated
+        return self.repository.replace_workspace(snapshot)
 
     def ensure_cursor(self):
-        if self.through_turn is not None and self.admission is None:
+        if self.through_turn is not None and self.admission is None and self.backend == "actionbase":
             return
-        _, head = request(self.head_url)
-        cursor = head["throughTurn"]
+        cursor = self.repository.head()
         if type(cursor) is not int or not 0 <= cursor < 2**63:
             raise RuntimeError("Agent Store returned an invalid conversation head")
         self.through_turn = cursor
@@ -493,12 +483,13 @@ class Conversation:
     def read_window(self, turn_number=None):
         if self.through_turn == 0:
             return []
-        query = f"limit={WINDOW_SIZE}&throughTurn={self.through_turn}"
-        path = f"/agent-store/v1/conversations/{self.member_id}/turns?{query}"
-        headers = {"X-Actionbase-Trace-Turn": str(turn_number)} if turn_number is not None else None
-        with self.trace.step("Demo → Actionbase", "GET turn window", method="GET", path=path,
-                             turnNumber=turn_number) as observed:
-            status, body = request(f"{self.turns_url}?{query}", headers=headers)
+        action = "Read turn window"
+        detail = {}
+        if self.backend == "actionbase":
+            action = "GET turn window"
+            detail = {"method": "GET", "path": self.repository.turn_window_path(self.through_turn, WINDOW_SIZE)}
+        with self.trace.step(self.storage_component, action, turnNumber=turn_number, **detail) as observed:
+            status, body = self.repository.read_window(self.through_turn, WINDOW_SIZE, trace_turn=turn_number)
             observed["status"] = status
             if self.checkpoints is None:
                 observed["response"] = body
@@ -510,7 +501,7 @@ class Conversation:
         with self.lock:
             self.ensure_cursor()
             live_enabled = self.provider is not None
-            return {
+            result = {
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
                 "turns": format_history(self.read_window()),
@@ -521,6 +512,9 @@ class Conversation:
                 ],
                 "runtimes": [self.runtime_option(name, label) for name, label in RUNTIME_NAMES.items()],
             }
+            if self.backend != "actionbase":
+                result.update(backend=self.backend, capabilities={"graph": self.graph_enabled})
+            return result
 
     def runtime_option(self, name, label):
         enabled = (name == self.checkpoint_runtime if self.checkpoint_runtime is not None
@@ -597,7 +591,7 @@ class Conversation:
                 label = RUNTIME_NAMES[runtime]
                 raise RequestError(HTTPStatus.CONFLICT, f"This native {label} history is outside the supported window.")
             try:
-                with self.trace.step("Demo → Actionbase", f"Restore native {runtime} session", runtime=runtime,
+                with self.trace.step(self.storage_component, f"Restore native {runtime} session", runtime=runtime,
                                      mode="completed-native", turnNumber=turn_number) as restored:
                     if runtime == "picoclaw":
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
@@ -619,6 +613,8 @@ class Conversation:
         completed_turn = None
 
         def model_trace(component, action, detail):
+            if self.backend != "actionbase" and component == "Runtime" and action == "Commit Actionbase workspace":
+                action = f"Commit {self.storage_name} workspace"
             if self.checkpoints is not None and component in {"Model", "Tool"}:
                 fields = {"callId", "durationMs", "mode", "model", "name", "nativeName", "requestId", "status"}
                 safe = {key: detail[key] for key in detail.keys() & fields}
@@ -633,8 +629,8 @@ class Conversation:
                                 turnNumber=turn_number, contextTurns=len(history)) as observed,
                 runtime_workspace(workspace_state) as workspace,
             ):
-                model_trace("Runtime", "Restore Actionbase workspace", {
-                    "source": "Actionbase", "revision": workspace.revision,
+                model_trace("Runtime", f"Restore {self.storage_name} workspace", {
+                    "source": self.storage_name, "revision": workspace.revision,
                     "files": sorted(workspace.files), "freshScratch": not any(workspace.root.iterdir()),
                 })
                 runtime_trace = workspace.trace_callback(model_trace)
@@ -657,9 +653,9 @@ class Conversation:
                     )
                 elif runtime == "zeroclaw" and provider is not None:
                     _, executable = self.external_runtimes[runtime]
-                    event_id, payload = zeroclaw.run_memory_turn(
+                    event_id, payload = zeroclaw.run_turn(
                         message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
-                        memory_url=self.memories_url, write_memory=write_memory,
+                        memory=RepositoryMemory(self.repository, write_memory),
                     )
                 else:
                     run_turn, executable = self.external_runtimes[runtime]
@@ -691,7 +687,7 @@ class Conversation:
         attempt = self.local_admission
         if attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
             try:
-                with self.trace.step("Demo → Actionbase", "Claim turn", mode="admitted",
+                with self.trace.step(self.storage_component, "Claim turn", mode="admitted",
                                      turnNumber=through_turn + 1) as observed:
                     grant = self.admission.claim(identity, through_turn)
                     observed["status"] = grant["status"]
@@ -798,7 +794,9 @@ class Conversation:
         event, workspace_receipt, checkpoint = attempt.result
         workspace_revision = workspace_receipt["revision"] if workspace_receipt is not None else None
         try:
-            with self.trace.step("Demo → Actionbase", "POST turn", method="POST", mode="admitted",
+            action = "POST turn" if self.backend == "actionbase" else "Append turn"
+            detail = {"method": "POST"} if self.backend == "actionbase" else {}
+            with self.trace.step(self.storage_component, action, mode="admitted", **detail,
                                  turnNumber=event["turnNumber"], eventId=event["eventId"]) as observed:
                 try:
                     receipt = self.admission.complete(attempt.identity, attempt.owner, attempt.through_turn,
@@ -841,14 +839,14 @@ class Conversation:
             self.pending = (turn_request, *result)
         _, event, workspace_receipt, completed_turn = self.pending
         trace_request = {"request": event} if self.checkpoints is None else {"mode": "completed-native"}
+        action = "POST turn" if self.backend == "actionbase" else "Append turn"
+        if self.backend == "actionbase":
+            trace_request["method"] = "POST"
         try:
-            with self.trace.step("Demo → Actionbase", "POST turn", method="POST",
+            with self.trace.step(self.storage_component, action,
                                  turnNumber=turn_number, eventId=event["eventId"], **trace_request) as observed:
                 try:
-                    if self.checkpoints is None:
-                        status, ack = request(self.turns_url, body=event)
-                    else:
-                        status, ack = self.checkpoints.append(event, completed_turn)
+                    status, ack = self.repository.append(event, completed_turn)
                 except ValueError:
                     raise RequestError(HTTPStatus.BAD_GATEWAY, "Agent Store returned an invalid acknowledgment.",
                                        delivery_uncertain=True) from None
@@ -862,11 +860,14 @@ class Conversation:
             else:
                 self.pending = None
             raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
-        except (OSError, HTTPException, RequestError) as error:
+        except RepositoryError as error:
+            self.through_turn = None
+            if not error.delivery_uncertain:
+                self.pending = None
+            raise
+        except (OSError, HTTPException) as error:
             # The Kafka append may have succeeded before the response failed.
             self.through_turn = None
-            if isinstance(error, RequestError):
-                raise
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
                                "Turn acknowledgment unavailable. Reload history before sending another message.",
                                delivery_uncertain=True) from error
@@ -906,12 +907,13 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
             try:
                 self.check_origin()
                 action()
-            except RequestError as error:
+            except RepositoryError as error:
                 body = {"error": str(error)}
                 if error.delivery_uncertain:
                     body["deliveryUncertain"] = True
-                if error.interrupted_effects is not None:
-                    body.update(interrupted=True, managedChangesPreserved=error.interrupted_effects)
+                interrupted_effects = getattr(error, "interrupted_effects", None)
+                if interrupted_effects is not None:
+                    body.update(interrupted=True, managedChangesPreserved=interrupted_effects)
                 self.json_reply(error.status, body)
             except (URLError, TimeoutError):
                 self.json_reply(HTTPStatus.SERVICE_UNAVAILABLE, {
@@ -995,6 +997,7 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
             resource, _, query = path.partition("?")
             if resource != "/api/explorer":
                 raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
+            scoped.require_graph()
             params = explorer_parameters(query)
             if params == {"table": "conversation_turns"}:
                 raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "Conversation turns are read-only.")
@@ -1115,6 +1118,8 @@ def configure_tenant_native_runtimes(parser, settings, tenants):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("actionbase", "postgres"), default="actionbase",
+                        help="Select the demo repository. PostgreSQL uses ACTIONBASE_DEMO_POSTGRES_DSN.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--port", type=int, default=8090)
     routing = parser.add_mutually_exclusive_group()
@@ -1144,7 +1149,8 @@ def main():
     runtimes = configure_runtimes(parser, args.runtime)
     tenant_ids = configure_tenants(parser, args.tenant)
     bindings = configure_tenant_native_runtimes(parser, args.tenant_native_runtime, tenant_ids)
-    if (args.native_runtime or bindings) and os.getenv(TOKEN_ENV) is None:
+    native_requested = bool(args.native_runtime or bindings)
+    if args.backend == "actionbase" and native_requested and os.getenv(TOKEN_ENV) is None:
         option = "--tenant-native-runtime" if bindings else "--native-runtime"
         parser.error(f"{option} requires {TOKEN_ENV}")
     fallback_runtime = args.native_runtime or "nanobot"
@@ -1162,11 +1168,23 @@ def main():
         except ValueError as error:
             parser.error(str(error))
 
+    if args.backend == "postgres":
+        from postgres_repository import PostgresRepository
+
+        dsn = os.getenv("ACTIONBASE_DEMO_POSTGRES_DSN")
+
+        def scoped_repository(member, native_runtime):
+            return PostgresRepository(dsn, member, checkpoints_runtime=native_runtime if native_requested else None,
+                                      admission=True)
+    else:
+        def scoped_repository(member, native_runtime):
+            transport = CHECKPOINT_TRANSPORTS[native_runtime]
+            checkpoints = transport.from_environment(args.base_url, member)
+            admission = TurnAdmission.from_environment(args.base_url, member)
+            return ActionbaseRepository(args.base_url, member, checkpoints=checkpoints, admission=admission)
+
     def scoped_conversation(member, native_runtime):
-        transport = CHECKPOINT_TRANSPORTS[native_runtime]
-        checkpoints = transport.from_environment(args.base_url, member)
-        admission = TurnAdmission.from_environment(args.base_url, member)
-        return Conversation(args.base_url, member, runtimes, provider, checkpoints=checkpoints, admission=admission)
+        return Conversation(scoped_repository(member, native_runtime), runtimes, provider)
 
     conversation = None
     try:
@@ -1174,7 +1192,7 @@ def main():
         if not tenants:
             member = args.member_id if args.member_id is not None else (uuid4().int % (2**63 - 1)) + 1
             conversation = scoped_conversation(member, fallback_runtime)
-    except ValueError as error:
+    except (ValueError, RepositoryError, CheckpointError) as error:
         parser.error(str(error))
     handler = create_handler(conversation, tenants=tenants, tenant_access=tenant_access)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:

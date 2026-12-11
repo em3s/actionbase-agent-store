@@ -13,9 +13,9 @@
   <main class="shell">
     <header>
       <div>
-        <p class="eyebrow">Actionbase Agent Store</p>
+        <p class="eyebrow" id="backend-name">Actionbase Agent Store</p>
         <h1>Agent chat</h1>
-        <p class="intro">Switch runtimes while keeping the same conversation in Actionbase.</p>
+        <p class="intro" id="backend-intro">Switch runtimes while keeping the same conversation in Actionbase.</p>
       </div>
       <button type="button" class="secondary" id="reload">Reload history</button>
     </header>
@@ -84,7 +84,7 @@
               <section class="trace-lane pipeline-lane" aria-labelledby="pipeline-lane-title">
                 <h3 id="pipeline-lane-title">Data pipeline</h3>
                 <ol id="pipeline-events"></ol>
-                <p class="trace-lane-empty" hidden>No pipeline events yet.</p>
+                <p class="trace-lane-empty" id="pipeline-empty" hidden>No pipeline events yet.</p>
               </section>
             </div>
             <p id="trace-empty" class="trace-empty" role="status">Loading events…</p>
@@ -113,6 +113,7 @@
             </div>
           </section>
           <section id="capabilities-view" role="tabpanel" aria-labelledby="capabilities-tab" hidden>
+            <p id="capability-backend" class="capability-legend" hidden>Verification results shown here are for Actionbase.</p>
             <p id="capability-legend" class="capability-legend">
               <span><b class="capability-mark verified">O</b> Verified</span>
               <span><b class="capability-mark partial">△</b> Partial</span>

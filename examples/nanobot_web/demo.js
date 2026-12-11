@@ -11,6 +11,8 @@ const runtimeNote = document.querySelector("#runtime-note");
 const canUseLiveMode = window.isSecureContext && (
   location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
 );
+let backendSource = "Actionbase";
+let graphAvailable;
 let throughTurn = null;
 let busy = false;
 let pendingTurn;
@@ -84,6 +86,7 @@ const modelResultActions = new Set(["demo.response", "Completion received", "Com
 const componentLabels = new Map([
   ["Browser → Demo", "Client → Server"],
   ["Demo → Actionbase", "Server → Actionbase"],
+  ["Demo → PostgreSQL", "Server → PostgreSQL"],
 ]);
 const traceTurnLimit = 100;
 let tracedTurnNumbers = [];
@@ -164,7 +167,7 @@ function applyWorkspaceSnapshot({revision, files}) {
   if (workspaceRevision !== null && revision <= workspaceRevision) return false;
   workspaceRevision = revision;
   workspaceSavedFiles = files;
-  workspaceSource.textContent = `Actionbase · Revision ${revision}`;
+  workspaceSource.textContent = `${backendSource} · Revision ${revision}`;
   showWorkspaceFiles();
   return true;
 }
@@ -174,7 +177,7 @@ async function refreshWorkspace() {
   if (!workspaceIsVisible() || workspaceSaving) return;
   const controller = new AbortController();
   workspacePoll = controller;
-  if (workspaceRevision === null) workspaceStatus.textContent = "Loading from Actionbase…";
+  if (workspaceRevision === null) workspaceStatus.textContent = `Loading from ${backendSource}…`;
   try {
     const result = await call("api/workspace", {
       cache: "no-store",
@@ -191,7 +194,7 @@ async function refreshWorkspace() {
   } catch (error) {
     if (workspacePoll === controller) {
       workspacePollFailed = true;
-      workspaceStatus.textContent = "Could not check Actionbase. Retrying automatically.";
+      workspaceStatus.textContent = `Could not check ${backendSource}. Retrying automatically.`;
     }
   } finally {
     if (workspacePoll === controller) {
@@ -207,7 +210,7 @@ async function saveWorkspace() {
   cancelWorkspacePoll();
   workspaceSaving = true;
   updateWorkspaceControls();
-  workspaceStatus.textContent = "Saving to Actionbase…";
+  workspaceStatus.textContent = `Saving to ${backendSource}…`;
   const edits = Object.fromEntries(workspaceDraft);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -359,7 +362,7 @@ async function loadExplorerRows({preserveDraft = false} = {}) {
   cancelExplorerRead();
   const controller = new AbortController();
   databaseRead = controller;
-  databaseStatus.textContent = "Reading Actionbase rows…";
+  databaseStatus.textContent = `Reading ${backendSource} rows…`;
   updateExplorerControls();
   try {
     const result = await call(explorerUrl(databaseTable, databaseCursors.at(-1)), {
@@ -373,9 +376,9 @@ async function loadExplorerRows({preserveDraft = false} = {}) {
       if (databaseTable === "workspace") fillWorkspaceEditor();
       if (databaseTable === "memory_entries") fillMemoryEditor();
     }
-    databaseStatus.textContent = "Rows loaded from Actionbase.";
+    databaseStatus.textContent = `Rows loaded from ${backendSource}.`;
   } catch (error) {
-    if (databaseRead === controller) databaseStatus.textContent = "Could not read Actionbase rows.";
+    if (databaseRead === controller) databaseStatus.textContent = `Could not read ${backendSource} rows.`;
   } finally {
     if (databaseRead === controller) {
       databaseRead = undefined;
@@ -407,6 +410,11 @@ function selectExplorerTable(descriptor) {
 async function openExplorer() {
   if (databaseWriting) return;
   cancelExplorerRead();
+  if (!graphAvailable) {
+    databaseStatus.textContent = graphAvailable === undefined
+      ? "Checking database capabilities…" : `Graph Explorer is unavailable on ${backendSource}.`;
+    return;
+  }
   const controller = new AbortController();
   databaseRead = controller;
   databaseStatus.textContent = "Reading managed tables…";
@@ -447,7 +455,7 @@ async function writeExplorerRow(remove) {
   if (databaseWriting || databaseRead) return;
   const workspace = databaseTable === "workspace";
   const item = workspace ? databaseFile.value : databaseKey.value;
-  if (remove && !window.confirm(`Delete ${item} from this member’s Actionbase data?`)) return;
+  if (remove && !window.confirm(`Delete ${item} from this member’s ${backendSource} data?`)) return;
   const method = remove ? "DELETE" : (workspace && typeof selectedWorkspaceFile() === "string" ? "PUT" : "POST");
   const body = workspace
     ? {revision: databasePage.rows[0]?.version ?? 0, file: item}
@@ -466,7 +474,7 @@ async function writeExplorerRow(remove) {
       signal: AbortSignal.timeout(5000),
     });
     await loadExplorerRows();
-    databaseStatus.textContent = remove ? "Deleted from Actionbase." : "Saved to Actionbase.";
+    databaseStatus.textContent = `${remove ? "Deleted from" : "Saved to"} ${backendSource}.`;
   } catch (error) {
     if (error.status === 409) {
       await loadExplorerRows({preserveDraft: true});
@@ -618,6 +626,24 @@ function render(turns) {
   messages.scrollTop = messages.scrollHeight;
 }
 
+function renderBackend(state) {
+  const postgres = state.backend === "postgres";
+  const supportsGraph = state.capabilities?.graph ?? !postgres;
+  const graphChanged = supportsGraph !== graphAvailable;
+  backendSource = postgres ? "PostgreSQL" : "Actionbase";
+  graphAvailable = supportsGraph;
+  const name = postgres ? "PostgreSQL · Agent chat" : "Actionbase Agent Store";
+  document.title = name;
+  document.querySelector("#backend-name").textContent = postgres ? backendSource : name;
+  document.querySelector("#backend-intro").textContent = `Switch runtimes while keeping the same conversation in ${backendSource}.`;
+  document.querySelector("#capability-backend").hidden = !postgres;
+  document.querySelector("#pipeline-lane-title").textContent = postgres ? "PostgreSQL storage" : "Data pipeline";
+  document.querySelector("#pipeline-empty").textContent = postgres ? "No PostgreSQL events yet." : "No pipeline events yet.";
+  if (workspaceRevision === null) workspaceSource.textContent = backendSource;
+  if (!databaseMetadata) databaseName.textContent = backendSource;
+  if (graphChanged && !databaseView.hidden) openExplorer();
+}
+
 async function refresh() {
   setStatus("Reading history…");
   const attempts = 8;
@@ -631,6 +657,7 @@ async function refresh() {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
+  renderBackend(state);
   throughTurn = state.throughTurn;
   reconcileSubmittedMessage(state);
   member.textContent = `Member ${state.memberId}`;
@@ -643,7 +670,7 @@ async function refresh() {
   if (pendingTurn?.delivery === "accepted") {
     setStatus("Turn accepted. Reload history to see the reply.");
   } else {
-    setStatus(count === 1 ? "1 turn from Agent Store." : `${count} turns from Agent Store.`);
+    setStatus(`${count} ${count === 1 ? "turn" : "turns"} from ${backendSource === "Actionbase" ? "Agent Store" : backendSource}.`);
   }
 }
 
@@ -703,7 +730,7 @@ form.addEventListener("submit", async (event) => {
     if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
     await refresh();
     if (!pendingTurn && Number.isSafeInteger(result.workspaceRevision)) {
-      setStatus(`Workspace saved to Actionbase · Revision ${result.workspaceRevision}`);
+      setStatus(`Workspace saved to ${backendSource} · Revision ${result.workspaceRevision}`);
     }
   } catch (error) {
     if (workspaceIsVisible() && !workspaceSaving) refreshWorkspace();
@@ -756,7 +783,8 @@ function inspectTrace(event, row) {
 }
 
 function isPipelineStep({component, action}) {
-  return pipelineComponents.has(component) || (component === "Actionbase" && action === "merge");
+  return pipelineComponents.has(component) || (component === "Actionbase" && action === "merge")
+    || component === "Server → PostgreSQL" || component === "PostgreSQL";
 }
 
 function traceOutcome({component, action, detail}) {
@@ -768,6 +796,9 @@ function traceOutcome({component, action, detail}) {
   }
   if (component === "Actionbase" && action === "merge" && Number.isInteger(detail.servedFromRedis)) {
     return `Redis ${detail.servedFromRedis} · SlateDB ${detail.servedFromSlateDB}`;
+  }
+  if (component === "Server → PostgreSQL" || component === "PostgreSQL") {
+    return typeof detail.status === "string" ? detail.status : undefined;
   }
   return undefined;
 }
@@ -875,15 +906,20 @@ function agentEventStatus(events) {
 }
 
 function renderAgentActivity(reset = false) {
+  const runtimeByLabel = new Map(Array.from(runtimeMetadata.values(), (info) => [info.label.toLowerCase(), info]));
+  const findRuntime = (name) => {
+    const key = name?.toLowerCase();
+    return runtimeMetadata.get(key) ?? runtimeByLabel.get(key);
+  };
   const runtimeEvents = traceEvents.filter(({action}) => action.startsWith("Run turn "));
   const modelEvents = traceEvents.filter(({component}) => component === "Model");
   const toolEvents = traceEvents.filter(({component}) => component === "Tool");
   const nativeEvents = traceEvents.filter(({component, action}) => !action.startsWith("Run turn ")
-    && (component === "Runtime" || runtimeMetadata.has(component.toLowerCase())));
+    && (component === "Runtime" || findRuntime(component)));
   const latestRun = runtimeEvents.at(-1);
   const runtimeID = latestRun?.component ?? traceEvents.find(({detail}) => typeof detail.runtime === "string")?.detail.runtime
     ?? nativeEvents.find(({component}) => component !== "Runtime")?.component;
-  const runtimeInfo = runtimeMetadata.get(runtimeID?.toLowerCase());
+  const runtimeInfo = findRuntime(runtimeID);
   const startedAt = traceEvents[0]?.at;
   const snapshot = JSON.stringify([activeTraceTurn, startedAt, runtimeID, runtimeInfo, runtimeEvents, modelEvents, toolEvents, nativeEvents]);
   if (!reset && snapshot === agentSnapshot) return;

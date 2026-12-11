@@ -1,14 +1,15 @@
 # Run the chat demo with your agent runtime
 
-Start the [Agent Store services](../README.md#example-save-a-nanobot-turn).
 The chat demo includes nanobot by default. Each configured runtime loads
-context from Agent Store before a turn and saves the completed exchange
-through the same API. Choose **Local stub** for a deterministic demo.
+saved context before a turn and saves the completed exchange. The default
+backend is [Actionbase](../README.md#example-save-a-nanobot-turn). You can also
+[run the demo with PostgreSQL](#run-with-postgresql). Choose **Local stub**
+for a deterministic demo.
 
 ## Runtime setup
 
-See the [runtime capability matrix](runtime-capabilities.md) for verified
-recovery, memory integration, and filesystem isolation by runtime.
+See the [runtime capability matrix](runtime-capabilities.md) for Actionbase
+checks covering recovery, memory integration, and filesystem isolation.
 
 | Runtime | Tested version | What to pass to `--runtime` |
 | --- | --- | --- |
@@ -45,6 +46,7 @@ mailbox and runtime files. Actionbase holds the saved workspace and conversation
 
 ## Start the demo
 
+Start the [Agent Store services](../README.md#example-save-a-nanobot-turn).
 Set the executable paths for the runtimes you installed and pass those
 flags to the demo. Each configured runtime appears in the selector, and
 the chat attributes replies to the runtime that produced them.
@@ -62,6 +64,32 @@ Open `http://127.0.0.1:8090`. Choose **Local stub**, send a message, then ask
 what you said. Press Enter to send or Shift+Enter for a newline. Reload
 history to read the stored conversation through Agent Store.
 
+### Run with PostgreSQL
+
+Use an existing PostgreSQL database and a role that can create the
+`agent_demo` schema and write its tables. The demo initializes its tables at
+startup.
+
+```sh
+export ACTIONBASE_DEMO_POSTGRES_DSN='postgresql://127.0.0.1:5432/agent_demo'
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 101
+```
+
+Use your private DSN when the database requires credentials. The demo writes
+directly to PostgreSQL. The timeline shows PostgreSQL operations. The
+Kafka, Redis, and SlateDB pipeline belongs to Actionbase, and the v3 Graph
+Explorer is unavailable on PostgreSQL.
+
+Use the same database and member ID to reopen a conversation. For a shared
+process, use `--tenant NAME=MEMBER_ID` and the same optional
+`--tenant-auth-file` as the Actionbase demo. PostgreSQL coordinates turn
+writers by member by default. Add `--native-runtime nanobot` to persist and
+restore completed native sessions, or use `--tenant-native-runtime` to choose
+a supported runtime for each route. PostgreSQL uses the database connection
+for admission and checkpoints. Native PicoClaw requires the
+[pinned session runner](#resume-completed-picoclaw-sessions).
+
 ## Workspace and restart recovery
 
 Open **Workspace** in the inspector to edit `AGENTS.md`, `SOUL.md`,
@@ -71,9 +99,10 @@ the edited files in the latest snapshot and preserves other files. If
 concurrent updates prevent a save, the editor keeps your draft so you can
 try again. A workspace read failure stops the turn.
 
-The editor uses `GET` and `PUT /agent-store/v1/workspaces/{member}`. The
-snapshot contains `revision` and `files`. A fresh runtime uses the saved
-profile and recent conversation as context. Use synthetic content for demos.
+The workspace snapshot contains `revision` and `files`. With Actionbase,
+the demo uses `GET` and `PUT /agent-store/v1/workspaces/{member}`. A fresh
+runtime uses the saved profile and recent conversation as context. Use
+synthetic content for demos.
 In live mode, the selected model provider receives the turn context.
 
 ### Save memory from a runtime
@@ -100,7 +129,8 @@ See the [capability matrix](runtime-capabilities.md) for verification scope.
 
 ### Browse managed tables
 
-Open **Database** in the inspector and choose a table under `agent_store`.
+With Actionbase, open **Database** in the inspector and choose a table
+under `agent_store`.
 Expand **Table schema** for the v3 schema or a row to inspect its stored
 properties.
 
@@ -115,7 +145,7 @@ The browser uses the active demo member for each action.
 
 Omit `--member-id` to open a new demo conversation. To reopen an existing
 one after restarting, pass the member ID printed at startup as `--member-id`.
-The demo discovers the last accepted turn through
+In Actionbase mode, the demo discovers the last accepted turn through
 `GET /agent-store/v1/conversations/{member}/head`. If the turn is accepted
 and the history is still catching up, the chat shows a waiting state. Use
 **Reload history** to check again.
@@ -192,9 +222,10 @@ uv run --no-env-file contracts/hosted_tenant_browser.py --kafka-bin "$KAFKA_HOME
 
 ### Coordinate writers across demo processes
 
-Opt in when independent demo processes need to write for the same member.
-Configure them to use the same Agent Store authority and give that authority
-and every participating demo process the same private token before startup.
+On Actionbase, opt in when independent demo processes need to write for the
+same member. Configure them to use the same Agent Store authority. Give
+that authority and every participating demo process the same private token
+before startup.
 For a disposable local setup, generate the token in the shell launching them.
 
 ```sh
@@ -300,10 +331,10 @@ their own container isolation.
 
 ## Inspect a turn
 
-Set `ACTIONBASE_AGENT_STORE_TRACE_FILE` to the same absolute JSONL path in
-the Agent Store, external worker, and web demo environments before starting
-them. Use a private local file, for example `mktemp` with a restrictive
-umask. Embedded workers use the server's setting.
+For the Actionbase pipeline, set `ACTIONBASE_AGENT_STORE_TRACE_FILE` to the
+same absolute JSONL path in the Agent Store, external worker, and web demo
+environments before starting them. Use a private local file, for example
+`mktemp` with a restrictive umask. Embedded workers use the server's setting.
 
 **Timeline** shows elapsed time. **Logs** shows wall-clock timestamps.
 Both views separate the request path from the data pipeline.
