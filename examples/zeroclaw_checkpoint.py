@@ -13,13 +13,14 @@ from uuid import uuid4
 
 from claw_adapters.demo_tool import demo_tool_server
 from claw_adapters.stub_model import openai_stub
-from claw_adapters.zeroclaw_calendar import CalendarRead, ScopedReads, TOOLS as CALENDAR_TOOLS
+from claw_adapters.zeroclaw_calendar import CalendarProposal, CalendarRead, ScopedTools
 from claw_adapters.zeroclaw_keyed_memory import KeyedMemoryRead, TOOLS as KEYED_MEMORY_TOOLS, result_text
 from nanobot_checkpoint import (
     CheckpointError, MAX_CHAIN_SECONDS, SessionCheckpointTransport, _encode, checkpoint_attachment,
 )
 from zeroclaw_snapshot import (
-    CALENDAR_FORMAT, CALENDAR_TOOL_NAME, FORMAT, MEMORY_FORMAT, MEMORY_TOOL_NAME, MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
+    CALENDAR_APPROVAL_FORMAT, CALENDAR_FORMAT, FORMAT, MEMORY_FORMAT, MEMORY_TOOL_NAME,
+    MAX_STATE_BYTES, TOOL_NAME, _CALL_ID, unique_fields, validate_snapshot,
 )
 
 
@@ -35,12 +36,15 @@ class ZeroClawCheckpointTransport(SessionCheckpointTransport):
 
     keyed_memory = False
     calendar = False
+    calendar_proposal = False
 
     def read_accepted_state(self, turn, event_id, deadline):
         formats = []
-        if self.calendar:
+        if self.calendar_proposal:
+            formats.append(CALENDAR_APPROVAL_FORMAT)
+        if self.calendar or self.calendar_proposal:
             formats.append(CALENDAR_FORMAT)
-        if self.keyed_memory or self.calendar:
+        if self.keyed_memory or self.calendar or self.calendar_proposal:
             formats.append(MEMORY_FORMAT)
         for format_name in (*formats, FORMAT):
             try:
@@ -197,7 +201,7 @@ def _run_with_progress(argv, *, cwd, env, path, progress, protected):
 
 
 def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, trace=None, workspace=None,
-                      progress=None, recall_memory=None, read_calendar=None):
+                      progress=None, recall_memory=None, read_calendar=None, propose_calendar=None):
     """Run a completed turn, optionally observing provisional native progress."""
     if not isinstance(message, str) or not message.strip():
         raise ValueError("ZeroClaw requires a nonempty user message.")
@@ -207,11 +211,15 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         raise ValueError("ZeroClaw keyed memory requires a scoped read callback.")
     if read_calendar is not None and not callable(read_calendar):
         raise ValueError("ZeroClaw calendar requires a scoped read callback.")
+    if propose_calendar is not None and not callable(propose_calendar):
+        raise ValueError("ZeroClaw calendar approval requires a scoped proposal callback.")
     if prior is not None:
         validate_snapshot(prior)
-        if prior["format"] == CALENDAR_FORMAT and read_calendar is None:
+        if prior["format"] == CALENDAR_APPROVAL_FORMAT and propose_calendar is None:
+            raise ValueError("A calendar approval checkpoint requires its scoped proposal profile.")
+        if prior["format"] == CALENDAR_FORMAT and read_calendar is None and propose_calendar is None:
             raise ValueError("A calendar checkpoint requires its scoped read profile.")
-        if prior["format"] == MEMORY_FORMAT and recall_memory is None and read_calendar is None:
+        if prior["format"] == MEMORY_FORMAT and recall_memory is None and read_calendar is None and propose_calendar is None:
             raise ValueError("A keyed-memory checkpoint requires its scoped read profile.")
     command = which(executable)
     if command is None:
@@ -234,30 +242,49 @@ def run_snapshot_turn(message, turns, executable, *, prior=None, provider=None, 
         }
         live_options = {"native_live_progress": True} if progress is not None else {}
         protected = (str(root), str(root.resolve()), provider.api_key if provider is not None else "")
-        app_tools = []
+        groups = {}
         if recall_memory is not None:
-            app_tools.append(("agent_store", MEMORY_TOOL_NAME, KEYED_MEMORY_TOOLS,
-                              KeyedMemoryRead(recall_memory, protected=protected)))
-        if read_calendar is not None:
-            app_tools.append(("app", CALENDAR_TOOL_NAME, CALENDAR_TOOLS,
-                              CalendarRead(read_calendar, protected=protected)))
-        format_name = CALENDAR_FORMAT if read_calendar else MEMORY_FORMAT if recall_memory else FORMAT
-        bridge = ScopedReads([item[3] for item in app_tools])
+            memory = KeyedMemoryRead(recall_memory, protected=protected)
+            groups["agent_store"] = [(KEYED_MEMORY_TOOLS[0], memory)]
+        calendar_tools = [
+            cls(callback, protected=protected)
+            for cls, callback in ((CalendarRead, read_calendar), (CalendarProposal, propose_calendar))
+            if callback is not None
+        ]
+        if calendar_tools:
+            groups["app"] = [(tool.mcp_tools[0], tool) for tool in calendar_tools]
+        if propose_calendar is not None:
+            format_name = CALENDAR_APPROVAL_FORMAT
+        elif read_calendar is not None:
+            format_name = CALENDAR_FORMAT
+        elif recall_memory is not None:
+            format_name = MEMORY_FORMAT
+        else:
+            format_name = FORMAT
+        configured_tools = [tool for group in groups.values() for _, tool in group]
+        bridge = ScopedTools(configured_tools) if configured_tools else None
         try:
             with ExitStack() as stack:
                 model_url = stack.enter_context(openai_stub(
                     message, turns, provider=provider, trace=trace, workspace=workspace, tools_enabled=True,
                     native_zeroclaw=True, native_snapshot=prior, **live_options,
-                    tool_bridge=bridge if app_tools else None,
+                    tool_bridge=bridge,
                 ))
                 tool_url = stack.enter_context(demo_tool_server(turns, trace, native_name=TOOL_NAME))
                 tools, servers, app_config = [TOOL_NAME], ["demo"], ""
-                for namespace, tool_name, specs, reader in app_tools:
+                for namespace, group in groups.items():
+                    by_name = {spec["name"]: tool for spec, tool in group}
+
+                    def dispatch(name, arguments, *, handlers=by_name):
+                        if name not in handlers:
+                            raise ValueError("The tool is outside the configured namespace.")
+                        return handlers[name].dispatch(name, arguments)
+
                     url = stack.enter_context(demo_tool_server(
-                        [], workspace_tools=specs, workspace_dispatch=reader.dispatch,
+                        [], workspace_tools=[spec for spec, _ in group], workspace_dispatch=dispatch,
                         include_stats=False, workspace_result_text=result_text,
                     ))
-                    tools.append(tool_name)
+                    tools.extend(name for _, tool in group for name in tool.native_names)
                     servers.append(namespace)
                     app_config += f'''
 [[mcp.servers]]

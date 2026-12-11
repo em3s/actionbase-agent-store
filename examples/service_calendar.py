@@ -1,4 +1,4 @@
-"""Bounded, operator-configured callback for an application-owned Calendar read."""
+"""Bounded, operator-configured Calendar read and approval proposal callbacks."""
 
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -57,33 +57,33 @@ def _shutdown(socket):
 
 
 @dataclass(frozen=True)
-class CalendarCallback:
+class _CalendarCallback:
     _target: SplitResult = field(repr=False)
     _token: str = field(repr=False)
 
-    def read(self, request_id, through_turn, tool_call_id, arguments):
-        from zeroclaw_snapshot import calendar_arguments, calendar_result
+    @property
+    def token_digest(self):
+        return sha256(self._token.encode("ascii")).digest()
 
+    def _invoke(self, request_id, through_turn, tool_call_id, arguments, validate_arguments, validate_result):
         try:
             if (not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id)
                     or type(through_turn) is not int or not 0 <= through_turn < 2**63 - 1
                     or not isinstance(tool_call_id, str) or not TOOL_CALL_ID.fullmatch(tool_call_id)):
                 raise ValueError
-            arguments = calendar_arguments(arguments)
+            arguments = validate_arguments(arguments)
+            if self._token in tool_call_id or any(self._token in text for text in arguments.values()):
+                raise ValueError
             body = json.dumps({
                 "requestId": request_id, "throughTurn": through_turn, "toolCallId": tool_call_id,
                 "arguments": arguments,
-            }, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
         except (ValueError, TypeError, RecursionError):
             raise CalendarCallbackError("Invalid Calendar callback request.") from None
 
         for _ in range(2):
             try:
-                value = self._post(body)
-                result = calendar_result(value, arguments)
-                if any(self._token in text for event in result["events"] for text in event.values()):
-                    raise ValueError
-                return result
+                return validate_result(self._post(body), arguments)
             except (OSError, HTTPException, _RetryableResponse):
                 continue
             except (ValueError, TypeError, RecursionError):
@@ -138,7 +138,34 @@ class CalendarCallback:
             connection.close()
 
 
+class CalendarCallback(_CalendarCallback):
+    def read(self, request_id, through_turn, tool_call_id, arguments):
+        from zeroclaw_snapshot import calendar_arguments, calendar_result
+
+        def checked_result(value, arguments):
+            result = calendar_result(value, arguments)
+            if any(self._token in text for event in result["events"] for text in event.values()):
+                raise ValueError
+            return result
+
+        return self._invoke(request_id, through_turn, tool_call_id, arguments, calendar_arguments, checked_result)
+
+
+class CalendarProposalCallback(_CalendarCallback):
+    def propose(self, request_id, through_turn, tool_call_id, arguments):
+        from zeroclaw_snapshot import calendar_proposal_arguments, calendar_proposal_result
+
+        def checked_result(value, _arguments):
+            return calendar_proposal_result(value)
+
+        return self._invoke(
+            request_id, through_turn, tool_call_id, arguments, calendar_proposal_arguments, checked_result,
+        )
+
+
 class CalendarCallbacks:
+    callback_type = CalendarCallback
+
     @classmethod
     def from_file(cls, path, scopes, *, reserved_tokens=(), reserved_digests=()):
         try:
@@ -172,6 +199,10 @@ class CalendarCallbacks:
                 target = _validate_url(settings_value["url"])
             except ValueError:
                 raise ValueError("Invalid Calendar callback URL.") from None
-            callbacks[scope] = CalendarCallback(target, token)
+            callbacks[scope] = cls.callback_type(target, token)
             tokens.add(token)
         return callbacks
+
+
+class CalendarProposalCallbacks(CalendarCallbacks):
+    callback_type = CalendarProposalCallback

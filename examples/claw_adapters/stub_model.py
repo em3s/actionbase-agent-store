@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from hermes_snapshot import TOOL_NAME as HERMES_STATS_TOOL, provider_context as hermes_provider_context
 from openclaw_snapshot import TOOL_NAME as OPENCLAW_TOOL_NAME, TOOLS as OPENCLAW_TOOLS
+from zeroclaw_snapshot import CALENDAR_PROPOSAL_TOOL_NAME as ZEROCLAW_PROPOSAL_TOOL
 from zeroclaw_snapshot import CALENDAR_TOOL_NAME as ZEROCLAW_CALENDAR_TOOL, MEMORY_TOOL_NAME as ZEROCLAW_MEMORY_TOOL, TOOL_NAME as ZEROCLAW_STATS_TOOL
 from zeroclaw_snapshot import provider_context as zeroclaw_provider_context, unique_fields as zero_unique_fields
 
@@ -291,6 +292,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     supplemental_specs = {item["name"]: item for item in tool_bridge.specs} if tool_bridge else {}
     zero_memory_enabled = native_zeroclaw and ZEROCLAW_MEMORY_TOOL in supplemental_names
     zero_calendar_enabled = native_zeroclaw and ZEROCLAW_CALENDAR_TOOL in supplemental_names
+    zero_proposal_enabled = native_zeroclaw and ZEROCLAW_PROPOSAL_TOOL in supplemental_names
     repeat_error = ("The demo permits one read-only tool call per turn."
                     if native_memory_context is None and tool_bridge is None
                     else "The demo permits one tool call per turn.")
@@ -430,7 +432,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
             # existing normalization for non-native demo adapters.
             identity = "call" + sha256(identity.encode()).hexdigest()[:24]
         argument_text = json.dumps(arguments)
-        if zero_memory_enabled and name == ZEROCLAW_MEMORY_TOOL:
+        if native_zeroclaw and name in {ZEROCLAW_MEMORY_TOOL, ZEROCLAW_PROPOSAL_TOOL}:
             argument_text = json.dumps(arguments, ensure_ascii=False).replace("[", "\\u005b")
         known = {
             "id": identity, "type": "function",
@@ -574,7 +576,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 elif native_zeroclaw:
                     current, zeroclaw_outbound = zeroclaw_provider_context(
                         messages, native_snapshot, message, allow_memory=zero_memory_enabled,
-                        allow_calendar=zero_calendar_enabled,
+                        allow_calendar=zero_calendar_enabled, allow_calendar_proposal=zero_proposal_enabled,
                     )
                 elif not native_picoclaw:
                     _verify_messages(messages, history, message)

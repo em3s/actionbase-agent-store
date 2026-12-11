@@ -101,6 +101,7 @@ class RuntimeTurn:
     progress: Callable[[dict], None] | None = None
     recall_memory: Callable[[dict], dict] | None = None
     read_calendar: Callable[[str, dict], dict] | None = None
+    propose_calendar: Callable[[str, dict], dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,8 @@ def bind_completed_adapter(runtime, executable) -> RuntimeAdapter:
                     options["recall_memory"] = turn.recall_memory
                 if turn.read_calendar is not None:
                     options["read_calendar"] = turn.read_calendar
+                if turn.propose_calendar is not None:
+                    options["propose_calendar"] = turn.propose_calendar
             return snapshot_runner(turn.message, turn.history, executable, prior=turn.prior,
                                    provider=turn.provider, trace=turn.trace, workspace=turn.workspace, **options)
 

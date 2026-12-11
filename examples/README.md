@@ -267,6 +267,38 @@ disposable Actionbase authority, tokens, and PostgreSQL DSN described above.
 uv run --no-env-file contracts/calendar_callback.py --backend both --runner "$zeroclaw_native"
 ```
 
+##### Propose a timed Calendar event
+
+Use `--service-calendar-proposal-file FILE` with fixed ZeroClaw owner/agent
+bindings and `--service-provider live`. The private JSON file maps selected
+`owner/agent` scopes to a trusted `{url, token}` callback. Use a separate
+generated bearer for each scope, distinct from execution and Calendar read
+credentials. Use HTTPS, or HTTP on a literal loopback address for a fixture.
+
+A turn can make one `app__calendar_propose` call. The host sends a JSON
+`POST` with the callback bearer and
+`{requestId, throughTurn, toolCallId, arguments: {title, start, end}}`.
+The title must be nonblank and at most 256 UTF-8 bytes. Start and end must
+be RFC 3339 timestamps representing a positive elapsed duration of no more
+than 24 hours. The only successful callback result is HTTP 200 with
+`{status: "approval_required", approvalId}`, where `approvalId` is a
+32-character lowercase hexadecimal string.
+
+The host may retry a transport or transient server failure once with an
+identical body. The app owns the pending proposal and reuses its receipt
+for an exact retry. Reject changed arguments for the same invocation.
+The service rejects malformed or declined replies and additional tool
+calls. The app checks the exact accepted turn before presenting a proposal
+for approval, and performs the external Calendar change after the user
+approves. The native checkpoint records the proposal and its receipt.
+
+Use the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions) and the
+disposable Actionbase authority, tokens, and PostgreSQL DSN described above.
+
+```sh
+uv run --no-env-file contracts/calendar_proposal.py --backend both --runner "$zeroclaw_native"
+```
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set

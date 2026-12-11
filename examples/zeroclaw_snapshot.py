@@ -8,12 +8,15 @@ import re
 FORMAT = "zeroclaw-0.9.0-snapshot-v1"
 MEMORY_FORMAT = "zeroclaw-0.9.0-memory-snapshot-v1"
 CALENDAR_FORMAT = "zeroclaw-0.9.0-calendar-snapshot-v1"
+CALENDAR_APPROVAL_FORMAT = "zeroclaw-0.9.0-calendar-approval-snapshot-v1"
 MAX_STATE_BYTES = 128 * 1024
 MAX_HISTORY = 256
 TOOL_NAME = "demo__conversation_stats"
 MEMORY_TOOL_NAME = "agent_store__memory_get"
 CALENDAR_TOOL_NAME = "app__calendar_list"
+CALENDAR_PROPOSAL_TOOL_NAME = "app__calendar_propose"
 _CALL_ID = re.compile(r"[A-Za-z0-9_:-]{1,128}")
+_APPROVAL_ID = re.compile(r"[0-9a-f]{32}")
 _MEDIA = re.compile(r"\[(?:IMAGE|FILE|VIDEO|AUDIO):", re.I)
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TIMESTAMP = re.compile(
@@ -106,29 +109,54 @@ def calendar_result(value, arguments):
     return value
 
 
-def _tool_call(call, allow_memory, allow_calendar):
+def calendar_proposal_arguments(value):
+    if not isinstance(value, dict) or value.keys() != {"title", "start", "end"}:
+        raise ValueError("Invalid calendar proposal.")
+    if not _memory_text(value["title"], 256).strip():
+        raise ValueError("Calendar proposal requires a title.")
+    start_seconds, start_fraction = _calendar_time(value["start"])
+    end_seconds, end_fraction = _calendar_time(value["end"])
+    elapsed = (end_seconds - start_seconds) * 1_000_000_000 + end_fraction - start_fraction
+    if not 0 < elapsed <= 86_400 * 1_000_000_000:
+        raise ValueError("Calendar proposal must span more than zero and up to 24 hours.")
+    return value
+
+
+def calendar_proposal_result(value):
+    if (not isinstance(value, dict) or value.keys() != {"status", "approvalId"}
+            or value["status"] != "approval_required" or not isinstance(value["approvalId"], str)
+            or not _APPROVAL_ID.fullmatch(value["approvalId"])):
+        raise ValueError("Invalid calendar proposal approval result.")
+    return value
+
+
+def _tool_call(call, allowed):
     if (not isinstance(call, dict) or call.keys() != {"id", "name", "arguments"}
             or not isinstance(call["id"], str) or not _CALL_ID.fullmatch(call["id"])):
         raise ValueError("Unexpected ZeroClaw native tool.")
     name, raw = call["name"], call["arguments"]
     if name == TOOL_NAME:
         arguments = _arguments(raw)
-    elif allow_memory and name == MEMORY_TOOL_NAME:
+    elif name == MEMORY_TOOL_NAME and name in allowed:
         _memory_text(raw, 2048)
         fields = json.loads(raw, object_pairs_hook=unique_fields)
         if not isinstance(fields, dict) or fields.keys() != {"key"}:
             raise ValueError("Invalid ZeroClaw memory arguments.")
         arguments = json.dumps({"key": memory_key(fields["key"])}, sort_keys=True)
-    elif allow_calendar and name == CALENDAR_TOOL_NAME:
+    elif name == CALENDAR_TOOL_NAME and name in allowed:
         _memory_text(raw, 256)
         fields = calendar_arguments(json.loads(raw, object_pairs_hook=unique_fields))
+        arguments = json.dumps(fields, sort_keys=True)
+    elif name == CALENDAR_PROPOSAL_TOOL_NAME and name in allowed:
+        _memory_text(raw, 2048)
+        fields = calendar_proposal_arguments(json.loads(raw, object_pairs_hook=unique_fields))
         arguments = json.dumps(fields, sort_keys=True)
     else:
         raise ValueError("Unexpected ZeroClaw native tool.")
     return {"id": call["id"], "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
-def _assistant(content, allow_memory, allow_calendar):
+def _assistant(content, allowed):
     try:
         value = json.loads(content, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
@@ -145,7 +173,7 @@ def _assistant(content, allow_memory, allow_calendar):
             or not isinstance(value["tool_calls"], list) or len(value["tool_calls"]) != 1):
         raise ValueError("Invalid ZeroClaw assistant tool frame.")
     return {"role": "assistant", "content": (_text(value["content"]) or None) if value["content"] is not None else None,
-            "tool_calls": [_tool_call(value["tool_calls"][0], allow_memory, allow_calendar)]}
+            "tool_calls": [_tool_call(value["tool_calls"][0], allowed)]}
 
 
 def _tool_result(content, call):
@@ -155,6 +183,10 @@ def _tool_result(content, call):
             or result.get("attachments", []) != [] or result["tool_call_id"] != call["id"]):
         raise ValueError("Unexpected ZeroClaw tool result.")
     name = call["function"]["name"]
+    if name == CALENDAR_PROPOSAL_TOOL_NAME:
+        text = _memory_text(result["content"], 512)
+        calendar_proposal_result(json.loads(text, object_pairs_hook=unique_fields))
+        return {"role": "tool", "tool_call_id": call["id"], "content": text}
     if name == CALENDAR_TOOL_NAME:
         text = _memory_text(result["content"], MAX_STATE_BYTES)
         calendar_result(json.loads(text, object_pairs_hook=unique_fields), json.loads(call["function"]["arguments"]))
@@ -183,9 +215,17 @@ def _tool_result(content, call):
     return {"role": "tool", "tool_call_id": call["id"], "content": text}
 
 
+_FORMAT_TOOLS = {
+    FORMAT: frozenset(),
+    MEMORY_FORMAT: frozenset({MEMORY_TOOL_NAME}),
+    CALENDAR_FORMAT: frozenset({MEMORY_TOOL_NAME, CALENDAR_TOOL_NAME}),
+    CALENDAR_APPROVAL_FORMAT: frozenset({MEMORY_TOOL_NAME, CALENDAR_TOOL_NAME, CALENDAR_PROPOSAL_TOOL_NAME}),
+}
+
+
 def validate_snapshot(state):
     if (not isinstance(state, dict) or state.keys() != {"format", "version", "history", "history_has_trim_breadcrumb"}
-            or state["format"] not in (FORMAT, MEMORY_FORMAT, CALENDAR_FORMAT)
+            or not isinstance(state["format"], str) or state["format"] not in _FORMAT_TOOLS
             or type(state["version"]) is not int or state["version"] != 2
             or state["history_has_trim_breadcrumb"] is not False
             or not isinstance(state["history"], list) or not 2 <= len(state["history"]) <= MAX_HISTORY):
@@ -194,13 +234,11 @@ def validate_snapshot(state):
         raise OverflowError("The ZeroClaw snapshot exceeds its size limit.")
     messages, ids = [], set()
     need, call = "user", None
-    allow_calendar = state["format"] == CALENDAR_FORMAT
-    allow_memory = state["format"] in (MEMORY_FORMAT, CALENDAR_FORMAT)
+    allowed = _FORMAT_TOOLS[state["format"]]
     for row in state["history"]:
         if not isinstance(row, dict) or row.keys() != {"role", "content"} or row["role"] != need:
             raise ValueError("Invalid ZeroClaw native message order.")
-        opaque = allow_memory and (need == "assistant" or
-                                   need == "tool" and call["function"]["name"] in (MEMORY_TOOL_NAME, CALENDAR_TOOL_NAME))
+        opaque = allowed and (need == "assistant" or need == "tool" and call["function"]["name"] in allowed)
         content = _memory_text(row["content"], MAX_STATE_BYTES) if opaque else _text(row["content"])
         if need == "user":
             if not content.strip():
@@ -209,7 +247,7 @@ def validate_snapshot(state):
         elif need == "tool":
             frame, need = _tool_result(content, call), "assistant"
         else:
-            frame = _assistant(content, allow_memory, allow_calendar)
+            frame = _assistant(content, allowed)
             if frame.get("tool_calls"):
                 if call is not None:
                     raise ValueError("Only one ZeroClaw tool call per turn is supported.")
@@ -228,14 +266,14 @@ def validate_snapshot(state):
     return messages
 
 
-def _provider_frame(row, allow_memory, allow_calendar):
+def _provider_frame(row, allowed):
     if not isinstance(row, dict):
         raise ValueError("Invalid ZeroClaw provider frame.")
     role, content = row.get("role"), row.get("content")
     if (role == "tool" and row.keys() - {"name"} == {"role", "content", "tool_call_id"}
-            and (row.get("name", TOOL_NAME) == TOOL_NAME or allow_memory and row.get("name") == MEMORY_TOOL_NAME
-                 or allow_calendar and row.get("name") == CALENDAR_TOOL_NAME)):
-        return {"role": role, "content": _memory_text(content, MAX_STATE_BYTES) if allow_memory or allow_calendar else _text(content),
+            and isinstance(row.get("name", TOOL_NAME), str)
+            and (row.get("name", TOOL_NAME) == TOOL_NAME or row["name"] in allowed)):
+        return {"role": role, "content": _memory_text(content, MAX_STATE_BYTES) if allowed else _text(content),
                 "tool_call_id": row["tool_call_id"]}
     if (role == "assistant" and row.keys() - {"content"} == {"role", "tool_calls"}
             and isinstance(row["tool_calls"], list) and len(row["tool_calls"]) == 1):
@@ -245,23 +283,26 @@ def _provider_frame(row, allow_memory, allow_calendar):
             raise ValueError("Invalid ZeroClaw provider call.")
         text = _text(content) or None if content is not None else None
         return {"role": role, "content": text,
-                "tool_calls": [_tool_call({"id": call["id"], **call["function"]}, allow_memory, allow_calendar)]}
+                "tool_calls": [_tool_call({"id": call["id"], **call["function"]}, allowed)]}
     if role in {"user", "assistant"} and row.keys() == {"role", "content"}:
         return {"role": role, "content": _text(content)}
     raise ValueError("Invalid ZeroClaw provider frame.")
 
 
-def provider_context(messages, prior, message, *, allow_memory=False, allow_calendar=False):
+def provider_context(messages, prior, message, *, allow_memory=False, allow_calendar=False,
+                     allow_calendar_proposal=False):
     if (not isinstance(messages, list) or not messages or not isinstance(messages[0], dict)
             or messages[0].get("role") != "system"):
         raise ValueError("ZeroClaw did not reconstruct its system frame.")
     restored = validate_snapshot(prior) if prior is not None else []
     expected = [*restored, {"role": "user", "content": message}]
-    historical_memory = prior is not None and prior["format"] in (MEMORY_FORMAT, CALENDAR_FORMAT)
-    historical_calendar = prior is not None and prior["format"] == CALENDAR_FORMAT
+    historical = _FORMAT_TOOLS[prior["format"]] if prior is not None else frozenset()
+    current = {name for name, enabled in (
+        (MEMORY_TOOL_NAME, allow_memory), (CALENDAR_TOOL_NAME, allow_calendar),
+        (CALENDAR_PROPOSAL_TOOL_NAME, allow_calendar_proposal),
+    ) if enabled}
     outbound = [
-        _provider_frame(row, historical_memory if index < len(restored) else allow_memory,
-                        historical_calendar if index < len(restored) else allow_calendar)
+        _provider_frame(row, historical if index < len(restored) else current)
         for index, row in enumerate(messages[1:])
     ]
     if outbound[:len(expected)] != expected:

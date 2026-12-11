@@ -428,7 +428,8 @@ def explorer_parameters(query):
 
 class Conversation:
     def __init__(self, repository: MemberRepository, external_runtimes=None, provider=None, *,
-                 inflight_checkpoint=None, recovery_mode=None, service_keyed_memory=False, calendar_callback=None):
+                 inflight_checkpoint=None, recovery_mode=None, service_keyed_memory=False, calendar_callback=None,
+                 calendar_proposal_callback=None):
         self.repository = repository
         self.member_id = repository.member_id
         self.backend = repository.backend
@@ -450,10 +451,12 @@ class Conversation:
             self.checkpoints.keyed_memory = True
         self.admission = getattr(repository, "admission", None)
         self.calendar_callback = calendar_callback
-        if calendar_callback is not None:
+        self.calendar_proposal_callback = calendar_proposal_callback
+        if calendar_callback is not None or calendar_proposal_callback is not None:
             if not isinstance(self.checkpoints, ZeroClawCheckpointTransport) or self.admission is None:
                 raise ValueError("Calendar requires admitted fixed ZeroClaw execution.")
-            self.checkpoints.calendar = True
+            self.checkpoints.calendar = calendar_callback is not None
+            self.checkpoints.calendar_proposal = calendar_proposal_callback is not None
         self.mixed_checkpoints = getattr(repository, "mixed_checkpoints", None)
         if self.mixed_checkpoints is not None and (self.admission is None or self.checkpoints is not None):
             raise ValueError("Mixed native mode requires turn admission and its own checkpoint transport.")
@@ -815,24 +818,30 @@ class Conversation:
         native_state, history, workspace_state, native_gap = prepared
         workspace_receipt = None
         completed_turn = None
-        read_calendar = None
-        if self.calendar_callback is not None:
+        def admitted_calendar_tool(invoke):
             if admitted_attempt is None:
                 raise ValueError("Calendar requires an admitted turn.")
 
-            def read_calendar(tool_call_id, arguments):
+            def run(tool_call_id, arguments):
                 def confirm_lease():
                     self.admission.renew(admitted_attempt.identity, admitted_attempt.owner, timeout=2)
 
                 try:
                     confirm_lease()
-                    result = self.calendar_callback.read(
+                    result = invoke(
                         admitted_attempt.identity["requestId"], admitted_attempt.through_turn, tool_call_id, arguments,
                     )
                     confirm_lease()
                     return result
                 except AdmissionError:
                     raise ValueError("The calendar turn no longer has confirmed execution permission.") from None
+
+            return run
+
+        read_calendar = (admitted_calendar_tool(self.calendar_callback.read)
+                         if self.calendar_callback is not None else None)
+        propose_calendar = (admitted_calendar_tool(self.calendar_proposal_callback.propose)
+                            if self.calendar_proposal_callback is not None else None)
 
         def model_trace(component, action, detail):
             if self.backend != "actionbase" and component == "Runtime" and action == "Commit Actionbase workspace":
@@ -872,7 +881,7 @@ class Conversation:
                         message, history, native_state, provider, runtime_trace, workspace,
                         workspace_access=access, progress=progress,
                         recall_memory=self.repository.recall_memory if self.service_keyed_memory else None,
-                        read_calendar=read_calendar,
+                        read_calendar=read_calendar, propose_calendar=propose_calendar,
                     ))
                     event_id, payload = result.event_id, result.payload
                     workspace_receipt, completed_turn = result.workspace_receipt, result.checkpoint
@@ -1421,6 +1430,8 @@ def main():
                         help="Allow one exact keyed memory read in fixed ZeroClaw owner and agent service turns.")
     parser.add_argument("--service-calendar-file", type=Path, metavar="FILE",
                         help="Enable scoped read-only calendar callbacks for fixed ZeroClaw service agents.")
+    parser.add_argument("--service-calendar-proposal-file", type=Path, metavar="FILE",
+                        help="Enable scoped calendar approval requests for fixed ZeroClaw service agents.")
     parser.add_argument("--service-live-progress", action="store_true",
                         help="Allow opt-in SSE text previews for the fixed ZeroClaw service.")
     parser.add_argument("--service-provider", choices=("demo", "live"),
@@ -1462,9 +1473,11 @@ def main():
         tenant_ids, bindings = configure_service_agents(parser, args.service_agent)
     if args.service_keyed_memory and (not args.service_agent or set(bindings.values()) != {"zeroclaw"}):
         parser.error("--service-keyed-memory requires fixed ZeroClaw --service-agent bindings")
-    if args.service_calendar_file is not None and (not args.service_agent or args.service_provider != "live"
-                                                   or "zeroclaw" not in bindings.values()):
-        parser.error("--service-calendar-file requires fixed ZeroClaw --service-agent bindings and --service-provider live")
+    for option, path in (("--service-calendar-file", args.service_calendar_file),
+                         ("--service-calendar-proposal-file", args.service_calendar_proposal_file)):
+        if path is not None and (not args.service_agent or args.service_provider != "live"
+                                 or "zeroclaw" not in bindings.values()):
+            parser.error(f"{option} requires fixed ZeroClaw --service-agent bindings and --service-provider live")
     native_requested = bool(args.native_runtime or bindings)
     if args.service_provider is not None and args.service_auth_file is None:
         parser.error("--service-provider requires --service-auth-file")
@@ -1546,24 +1559,34 @@ def main():
             checkpoints = transport.from_environment(args.base_url, member)
             return ActionbaseRepository(args.base_url, member, checkpoints=checkpoints, admission=admission)
 
-    access, calendar_callbacks = None, {}
+    access, calendar_callbacks, proposal_callbacks = None, {}, {}
     if args.service_auth_file is not None:
         from agent_execution import ServiceAccess, create_service_handler
 
         reserved = (os.getenv(TOKEN_ENV), os.getenv(ADMISSION_TOKEN_ENV), provider.api_key if provider else None)
         try:
             access = ServiceAccess.from_file(args.service_auth_file, tenant_ids or {"default"}, reserved_tokens=reserved)
+            calendar_scopes = {scope for scope, runtime in bindings.items() if runtime == "zeroclaw"}
             if args.service_calendar_file is not None:
                 from service_calendar import CalendarCallbacks
 
                 calendar_callbacks = CalendarCallbacks.from_file(
-                    args.service_calendar_file, {scope for scope, runtime in bindings.items() if runtime == "zeroclaw"},
+                    args.service_calendar_file, calendar_scopes,
                     reserved_tokens=reserved, reserved_digests=access._digests.values(),
+                )
+            if args.service_calendar_proposal_file is not None:
+                from service_calendar import CalendarProposalCallbacks
+
+                proposal_callbacks = CalendarProposalCallbacks.from_file(
+                    args.service_calendar_proposal_file, calendar_scopes,
+                    reserved_tokens=reserved, reserved_digests=(
+                        *access._digests.values(), *(callback.token_digest for callback in calendar_callbacks.values()),
+                    ),
                 )
         except ValueError as error:
             parser.error(str(error))
 
-    def scoped_conversation(member, native_runtime, calendar_callback=None):
+    def scoped_conversation(member, native_runtime, scope=None):
         repository = scoped_repository(member, native_runtime)
         inflight = None
         if args.recovery_mode is not None:
@@ -1575,11 +1598,12 @@ def main():
                                                     os.environ[ADMISSION_TOKEN_ENV], format_name=format_name)
         return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight,
                             recovery_mode=args.recovery_mode, service_keyed_memory=args.service_keyed_memory,
-                            calendar_callback=calendar_callback)
+                            calendar_callback=calendar_callbacks.get(scope),
+                            calendar_proposal_callback=proposal_callbacks.get(scope))
 
     conversation = None
     try:
-        tenants = {name: scoped_conversation(member, tenant_runtimes[name], calendar_callbacks.get(name))
+        tenants = {name: scoped_conversation(member, tenant_runtimes[name], name)
                    for name, member in tenant_ids.items()}
         if not tenants:
             member = args.member_id if args.member_id is not None else (uuid4().int % (2**63 - 1)) + 1
