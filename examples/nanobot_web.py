@@ -20,6 +20,7 @@ from subprocess import SubprocessError
 from threading import Lock
 from time import monotonic
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode
 from uuid import uuid4
 
 from loguru import logger
@@ -37,11 +38,13 @@ from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import memory_sessions
-from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace, runtime_workspace
+from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
-from claw_adapters import hermes
+from claw_adapters import hermes, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
+from claw_adapters.picoclaw_memory import ResidentMemory
 from claw_adapters.provider import LiveProvider, ModelError
+from claw_adapters.zeroclaw_memory import NATIVE_NAMES as ZERO_MEMORY_NAMES, TOOL_SPECS as ZERO_MEMORY_SPECS
 
 
 ASSETS = {
@@ -56,6 +59,15 @@ SESSION_KEY = "web:demo"
 MAX_TOOL_ROUNDS = 4
 MAX_CALLS_PER_ROUND = 8
 TENANT_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+EXPLORER_PAGE_SIZE = 20
+EXPLORER_CURSOR = re.compile(r"[A-Za-z0-9_-]{1,2048}")
+EXPLORER_MEMORY_RUNTIMES = ("zeroclaw",)
+MAX_EXPLORER_MEMORY_BODY = 128 * 1024
+EXPLORER_OPERATIONS = {
+    "workspace": ("read", "create", "update", "delete"),
+    "conversation_turns": ("read",),
+    "memory_entries": ("read", "create", "update", "delete"),
+}
 RUNTIME_NAMES = {
     "nanobot": "nanobot",
     "openclaw": "OpenClaw",
@@ -72,6 +84,7 @@ RUNTIME_TOOL_CAPABILITIES = {
     "hermes": ("conversation_stats", ("demo", "live")),
     "nanoclaw": ("mcp__demo__conversation_stats", ("demo", "live")),
 }
+WORKSPACE_RUNTIME_ADAPTERS = {"hermes": hermes, "picoclaw": picoclaw}
 FILE_TOOL_POLICY = (
     "The managed workspace is stored in Actionbase. Read AGENTS.md, SOUL.md, IDENTITY.md, USER.md, and "
     "memory/MEMORY.md with read_file. When the user asks you to remember personal information, use the native "
@@ -248,13 +261,28 @@ class RequestError(Exception):
         self.status = status
 
 
+def explorer_parameters(query):
+    try:
+        if len(query) > 6200:
+            raise ValueError("Explorer query is too long")
+        params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+        if any(len(values) != 1 for values in params.values()):
+            raise ValueError("Repeated explorer parameter")
+        return {key: values[0] for key, values in params.items()}
+    except ValueError:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer parameters.") from None
+
+
 class Conversation:
     def __init__(self, base_url, member_id, external_runtimes=None, provider=None):
-        api = f"{base_url.rstrip('/')}/agent-store/v1"
+        base_url = base_url.rstrip("/")
+        api = f"{base_url}/agent-store/v1"
         conversation_url = f"{api}/conversations/{member_id}"
         self.turns_url = f"{conversation_url}/turns"
         self.head_url = f"{conversation_url}/head"
         self.workspace_url = f"{api}/workspaces/{member_id}"
+        self.memories_url = f"{api}/memories/{member_id}"
+        self.explorer_url = f"{base_url}/graph/v3/databases/agent_store"
         self.member_id = member_id
         self.through_turn = None
         self.pending = None
@@ -267,6 +295,124 @@ class Conversation:
         _, snapshot = request(self.workspace_url)
         decode_workspace(snapshot)
         return snapshot
+
+    def explore(self, query):
+        if not query:
+            _, database = request(self.explorer_url)
+            _, descriptors = request(f"{self.explorer_url}/tables")
+            if not isinstance(database, dict) or database.get("database") != "agent_store" or not isinstance(descriptors, list):
+                raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned invalid explorer metadata.")
+            tables = [descriptor for name in EXPLORER_OPERATIONS for descriptor in descriptors
+                      if isinstance(descriptor, dict) and descriptor.get("table") == name]
+            operations = {descriptor["table"]: EXPLORER_OPERATIONS[descriptor["table"]] for descriptor in tables}
+            return {"database": database, "tables": tables, "operations": operations,
+                    "memoryRuntimes": EXPLORER_MEMORY_RUNTIMES if "memory_entries" in operations else []}
+
+        params = explorer_parameters(query)
+        table = params.get("table")
+        if table == "memory_entries" and set(params) == {"table", "runtime"}:
+            return self.explore_memories(params["runtime"])
+        cursor = params.get("cursor")
+        if (table not in {"workspace", "conversation_turns"} or params.keys() - {"table", "cursor"}
+                or (cursor is not None and (table != "conversation_turns" or not EXPLORER_CURSOR.fullmatch(cursor)))):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer table or cursor.")
+
+        table_url = f"{self.explorer_url}/tables/{table}/edges"
+        if table == "workspace":
+            path = "get"
+            upstream = {"source": self.member_id, "target": "workspace"}
+        else:
+            path = "scan/by_turn"
+            upstream = {"start": self.member_id, "direction": "OUT", "limit": EXPLORER_PAGE_SIZE}
+            if cursor is not None:
+                upstream["offset"] = cursor
+        try:
+            _, payload = request(f"{table_url}/{path}?{urlencode(upstream)}")
+        except HTTPError as error:
+            error.close()
+            if cursor is not None and error.code == HTTPStatus.BAD_REQUEST:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer cursor.") from None
+            raise
+
+        return self.explorer_page(table, payload, {"workspace"} if table == "workspace" else None)
+
+    def explorer_page(self, table, payload, targets=None):
+        member = str(self.member_id)
+        rows = payload.get("edges") if isinstance(payload, dict) else None
+        maximum = 1 if table == "workspace" else EXPLORER_PAGE_SIZE
+        if not isinstance(rows, list) or len(rows) > maximum or any(
+            not isinstance(row, dict) or str(row.get("source")) != member for row in rows
+        ):
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned invalid explorer rows.")
+        if targets is not None and any(not isinstance(row.get("target"), str) or row["target"] not in targets for row in rows):
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned unexpected explorer targets.")
+        next_cursor = payload.get("offset") if table == "conversation_turns" else None
+        if next_cursor is not None and (not isinstance(next_cursor, str) or not EXPLORER_CURSOR.fullmatch(next_cursor)):
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned an invalid explorer cursor.")
+        return {"table": table, "rows": [row | {"source": member} for row in rows], "nextCursor": next_cursor}
+
+    def explore_memories(self, runtime):
+        if runtime not in EXPLORER_MEMORY_RUNTIMES:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer memory runtime.")
+        query = urlencode({"runtime": runtime, "limit": EXPLORER_PAGE_SIZE})
+        _, recalled = request(f"{self.memories_url}?{query}")
+        entries = recalled.get("memories") if isinstance(recalled, dict) else None
+        if not isinstance(entries, list) or len(entries) > EXPLORER_PAGE_SIZE or any(
+            not isinstance(entry, dict) or not isinstance(entry.get("key"), str) for entry in entries
+        ):
+            raise RequestError(HTTPStatus.BAD_GATEWAY, "Actionbase returned an invalid memory list.")
+        targets = [f"{runtime}:{entry['key']}" for entry in entries]
+        if not targets:
+            return {"table": "memory_entries", "rows": [], "nextCursor": None}
+        query = urlencode({"source": self.member_id} | {f"target[{i}]": target for i, target in enumerate(targets)})
+        _, payload = request(f"{self.explorer_url}/tables/memory_entries/edges/get?{query}")
+        return self.explorer_page("memory_entries", payload, set(targets))
+
+    def edit_explorer_memory(self, method, runtime, body):
+        if runtime not in EXPLORER_MEMORY_RUNTIMES:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer memory runtime.")
+        fields = set(body) if isinstance(body, dict) else set()
+        if ((method == "DELETE" and fields != {"key"}) or
+                (method == "POST" and fields not in ({"key", "content"}, {"key", "content", "category"})) or
+                not fields or not all(isinstance(value, str) for value in body.values())):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Specify a memory key and text fields.")
+        params = {"runtime": runtime}
+        if method == "DELETE":
+            params["key"] = body["key"]
+        try:
+            _, updated = request(f"{self.memories_url}?{urlencode(params)}", method=method,
+                                 body=body if method == "POST" else None)
+        except HTTPError as error:
+            error.close()
+            if error.code == HTTPStatus.BAD_REQUEST:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid memory key, content, or category.") from None
+            raise
+        return updated
+
+    def edit_workspace_file(self, method, body):
+        keys = {"revision", "file"} if method == "DELETE" else {"revision", "file", "content"}
+        if not isinstance(body, dict) or set(body) != keys or body.get("file") not in WORKSPACE_FILES:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Specify a managed workspace file and revision.")
+        name = body["file"]
+        revision = body["revision"]
+        proposed = {} if method == "DELETE" else {name: body["content"]}
+        try:
+            decode_workspace({"revision": revision, "files": proposed})
+        except (UnicodeError, ValueError):
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid workspace file content or revision.") from None
+
+        current = self.read_workspace()
+        if current["revision"] != revision:
+            raise RequestError(HTTPStatus.CONFLICT, "Workspace changed. Reload and try again.")
+        files = dict(current["files"])
+        if (method == "POST") == (name in files):
+            raise RequestError(HTTPStatus.CONFLICT, "The workspace file already exists." if method == "POST"
+                               else "The workspace file does not exist.")
+        if method == "DELETE":
+            del files[name]
+        else:
+            files.update(proposed)
+        return self.replace_workspace({"revision": revision, "files": files})
 
     def replace_workspace(self, snapshot):
         try:
@@ -335,10 +481,17 @@ class Conversation:
             "parameters": ConversationStats.parameters,
             "providers": providers,
         }] if providers else []
-        if name == "nanobot" and live_enabled:
-            tools += FILE_TOOL_INVENTORY
-        if name == "hermes" and live_enabled:
-            tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
+        if live_enabled:
+            if name == "nanobot":
+                tools += FILE_TOOL_INVENTORY
+            elif name == "hermes":
+                tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
+            elif name == "picoclaw":
+                tools.extend({**spec, "nativeName": ResidentMemory.native_names[spec["name"]], "providers": ["live"]}
+                             for spec in ResidentMemory.specs)
+            elif name == "zeroclaw":
+                tools.extend({**spec, "nativeName": ZERO_MEMORY_NAMES[spec["name"]], "providers": ["live"]}
+                             for spec in ZERO_MEMORY_SPECS)
         return {
             "id": name, "label": label, "enabled": enabled, "liveEnabled": live_enabled,
             "models": {
@@ -398,11 +551,17 @@ class Conversation:
                             message, history, provider, runtime_trace, workspace,
                             self.read_workspace, self.replace_workspace,
                         ))
-                    elif runtime == "hermes" and provider is not None:
+                    elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                         _, executable = self.external_runtimes[runtime]
-                        event_id, payload, workspace_receipt = hermes.run_workspace_turn(
+                        event_id, payload, workspace_receipt = WORKSPACE_RUNTIME_ADAPTERS[runtime].run_workspace_turn(
                             message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
                             read_workspace=self.read_workspace, replace_workspace=self.replace_workspace,
+                        )
+                    elif runtime == "zeroclaw" and provider is not None:
+                        _, executable = self.external_runtimes[runtime]
+                        event_id, payload = zeroclaw.run_memory_turn(
+                            message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
+                            memory_url=self.memories_url,
                         )
                     else:
                         run_turn, executable = self.external_runtimes[runtime]
@@ -511,6 +670,8 @@ def create_handler(conversation=None, *, tenants=None):
                     self.json_reply(HTTPStatus.OK, scoped.state())
                 elif path == "/api/workspace":
                     self.json_reply(HTTPStatus.OK, scoped.read_workspace())
+                elif path.partition("?")[0] == "/api/explorer":
+                    self.json_reply(HTTPStatus.OK, scoped.explore(path.partition("?")[2]))
                 elif path.partition("?")[0] == "/api/trace":
                     _, separator, query = path.partition("?")
                     scope = None
@@ -533,26 +694,54 @@ def create_handler(conversation=None, *, tenants=None):
                     raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
             self.guard(get)
 
+        def workspace_body(self, limit=MAX_WORKSPACE_REQUEST):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > limit:
+                    raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Workspace update is too large.")
+                if length <= 0 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("invalid workspace update")
+                return json.loads(self.rfile.read(length))
+            except (UnicodeError, ValueError):
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Send a workspace revision and files as JSON.") from None
+
+        def edit_explorer(self, scoped, path):
+            resource, _, query = path.partition("?")
+            if resource != "/api/explorer":
+                raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
+            params = explorer_parameters(query)
+            if params == {"table": "conversation_turns"}:
+                raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "Conversation turns are read-only.")
+            if params == {"table": "workspace"}:
+                body = self.workspace_body(MAX_FILE_BYTES * 6 + 1024)
+                result = scoped.edit_workspace_file(self.command, body)
+            elif set(params) == {"table", "runtime"} and params["table"] == "memory_entries":
+                if self.command not in {"POST", "DELETE"}:
+                    raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "Use POST to store a memory.")
+                body = self.workspace_body(MAX_EXPLORER_MEMORY_BODY)
+                result = scoped.edit_explorer_memory(self.command, params["runtime"], body)
+            else:
+                raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid explorer write scope.")
+            self.json_reply(HTTPStatus.OK, result)
+
         def do_PUT(self):
             def put():
                 scoped, path = self.route()
-                if path != "/api/workspace":
-                    raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if length > MAX_WORKSPACE_REQUEST:
-                        raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Workspace update is too large.")
-                    if length <= 0 or self.headers.get_content_type() != "application/json":
-                        raise ValueError("invalid workspace update")
-                    snapshot = json.loads(self.rfile.read(length))
-                except (UnicodeError, ValueError):
-                    raise RequestError(HTTPStatus.BAD_REQUEST, "Send a workspace revision and files as JSON.") from None
-                self.json_reply(HTTPStatus.OK, scoped.replace_workspace(snapshot))
+                if path == "/api/workspace":
+                    self.json_reply(HTTPStatus.OK, scoped.replace_workspace(self.workspace_body()))
+                else:
+                    self.edit_explorer(scoped, path)
             self.guard(put)
+
+        def do_DELETE(self):
+            self.guard(lambda: self.edit_explorer(*self.route()))
 
         def do_POST(self):
             def post():
                 scoped, path = self.route()
+                if path.partition("?")[0] == "/api/explorer":
+                    self.edit_explorer(scoped, path)
+                    return
                 if path != "/api/turns":
                     raise RequestError(HTTPStatus.NOT_FOUND, "Page not found.")
                 try:

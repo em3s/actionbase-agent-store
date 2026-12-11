@@ -68,6 +68,7 @@
             <button type="button" id="agent-tab" role="tab" aria-selected="false" aria-controls="agent-view" tabindex="-1" data-view="agent">Agent &amp; tools</button>
             <button type="button" id="workspace-tab" role="tab" aria-selected="false" aria-controls="workspace-view" tabindex="-1" data-view="workspace">Workspace</button>
             <button type="button" id="capabilities-tab" role="tab" aria-selected="false" aria-controls="capabilities-view" tabindex="-1" data-view="capabilities">Capabilities</button>
+            <button type="button" id="database-tab" role="tab" aria-selected="false" aria-controls="database-view" tabindex="-1" data-view="database">Database</button>
           </div>
           <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
             <div class="trace-columns" aria-hidden="true">
@@ -156,10 +157,10 @@
                   <tr><th scope="row">ZeroClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Native memory_store writes a scoped key to memory_entries." title="Verified. Native memory_store writes a scoped key to memory_entries.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Storing the same key overwrites its content and preserves creation time." title="Verified. Storing the same key overwrites its content and preserves creation time.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Native memory_forget deletes the scoped key." title="Verified. Native memory_forget deletes the scoped key.">O</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. Cold keyed recall is verified. Automatic recall and native ranking are not covered." title="Partial. Cold keyed recall is verified. Automatic recall and native ranking are not covered.">△</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
@@ -167,10 +168,10 @@
                   <tr><th scope="row">PicoClaw</th>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
                     <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
-                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native memory recall adapter." title="Absent. The demo has no native memory recall adapter.">X</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Native file tools write USER.md and resident memory/MEMORY.md through Actionbase." title="Verified. Native file tools write USER.md and resident memory/MEMORY.md through Actionbase.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Resident file edits and appends preserve the tested native results." title="Verified. Resident file edits and appends preserve the tested native results.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The chat adapter does not expose native file removal. The Database tab can delete a workspace file." title="Absent. The chat adapter does not expose native file removal. The Database tab can delete a workspace file.">X</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Native read_file restored resident memory after restart in standalone and shared processes." title="Verified. Native read_file restored resident memory after restart in standalone and shared processes.">O</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
                     <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
                     <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
@@ -201,6 +202,50 @@
               </table>
             </div>
             <p class="capability-note">Filesystem evidence covers strict nanobot execution, the optional macOS launcher, and NanoClaw guest isolation.</p>
+          </section>
+          <section id="database-view" role="tabpanel" aria-labelledby="database-tab" hidden>
+            <nav class="database-tree" aria-label="Managed database">
+              <h3 id="database-name">Actionbase</h3>
+              <div id="database-tables" aria-label="Managed tables"></div>
+            </nav>
+            <div class="database-body">
+              <details class="database-schema" hidden>
+                <summary>Table schema</summary>
+                <pre id="database-schema" tabindex="0"></pre>
+              </details>
+              <div class="database-results" hidden>
+                <div class="database-row-header">
+                  <h3 id="database-rows-title">Rows</h3>
+                  <span id="database-mode"></span>
+                </div>
+                <ol id="database-rows"></ol>
+                <nav class="database-pagination" aria-label="Conversation pages" hidden>
+                  <button type="button" id="database-prev">Previous</button>
+                  <button type="button" id="database-next">Next</button>
+                </nav>
+              </div>
+              <form id="database-editor" hidden>
+                <h3 id="database-editor-title">Edit row</h3>
+                <div class="database-editor-fields">
+                  <label id="database-file-field">File<select id="database-file">
+                    <option>AGENTS.md</option>
+                    <option>IDENTITY.md</option>
+                    <option>MEMORY.md</option>
+                    <option>SOUL.md</option>
+                    <option>USER.md</option>
+                  </select></label>
+                  <label id="database-runtime-field" hidden>Runtime<select id="database-runtime"></select></label>
+                  <label id="database-key-field" hidden>Key<input id="database-key" type="text" maxlength="128"></label>
+                  <label id="database-category-field" hidden>Category<input id="database-category" type="text" maxlength="128"></label>
+                </div>
+                <label>Content<textarea id="database-content" spellcheck="false"></textarea></label>
+                <div class="database-editor-actions">
+                  <button type="submit" id="database-save">Save</button>
+                  <button type="button" id="database-delete">Delete</button>
+                </div>
+              </form>
+            </div>
+            <p id="database-status" role="status">Open Database to load managed tables.</p>
           </section>
         </div>
       </aside>

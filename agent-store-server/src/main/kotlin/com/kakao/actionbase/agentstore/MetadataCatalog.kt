@@ -20,10 +20,12 @@ internal class MetadataCatalog(
     fun installManagedSchema() {
         val database = MANAGED_DATABASE
         val versionKey = key("catalog", "managed-schema", database)
-        val version = "1".toByteArray(UTF_8)
+        val previousVersion = "1".toByteArray(UTF_8)
+        val version = "2".toByteArray(UTF_8)
         val definitions = mapOf(
             MANAGED_WORKSPACE_TABLE to managedWorkspaceSchema(),
             MANAGED_CONVERSATION_TABLE to managedConversationSchema(),
+            MANAGED_MEMORY_TABLE to managedMemorySchema(),
         )
         val databaseDefinition = descriptor(json.createObjectNode().put("comment", "Agent Store managed schema"))
             .put("database", database)
@@ -47,6 +49,13 @@ internal class MetadataCatalog(
                     storage.scan(key("alias", database), null, 1).isNotEmpty()
                 ) throw HttpFailure(409, "Managed database name conflicts with existing metadata")
                 CatalogChange(Unit, rows = rows + StorageRow(versionKey, version))
+            } else if (installed.contentEquals(previousVersion)) {
+                val memoryKey = key("table", database, MANAGED_MEMORY_TABLE)
+                val (additions, existing) = rows.partition { it.key.contentEquals(memoryKey) }
+                if (storage.get(memoryKey) != null || existing.any { !storage.get(it.key).contentEquals(it.value) }) {
+                    throw HttpFailure(409, "Managed schema version or metadata does not match")
+                }
+                CatalogChange(Unit, rows = additions + StorageRow(versionKey, version))
             } else {
                 if (!installed.contentEquals(version) || rows.any { !storage.get(it.key).contentEquals(it.value) }) {
                     throw HttpFailure(409, "Managed schema version or metadata does not match")
@@ -380,6 +389,7 @@ internal class MetadataCatalog(
 internal const val MANAGED_DATABASE = "agent_store"
 internal const val MANAGED_WORKSPACE_TABLE = "workspace"
 internal const val MANAGED_CONVERSATION_TABLE = "conversation_turns"
+internal const val MANAGED_MEMORY_TABLE = "memory_entries"
 
 internal fun requireManagedWritable(database: String) {
     if (database == MANAGED_DATABASE) throw HttpFailure(403, "Use Agent Store APIs to change the managed database")

@@ -33,8 +33,12 @@ def conversation_stats(turns, arguments):
 
 
 @contextmanager
-def demo_tool_server(turns, trace=None, *, native_name=NAME):
-    """Expose only conversation_stats via a one-turn, loopback MCP endpoint."""
+def demo_tool_server(turns, trace=None, *, native_name=NAME, workspace_tools=(), workspace_dispatch=None):
+    """Expose conversation stats and optional scoped workspace tools via loopback MCP."""
+    workspace_names = {tool["name"] for tool in workspace_tools}
+    if workspace_names and (workspace_dispatch is None or NAME in workspace_names):
+        raise ValueError("Invalid workspace tool registration.")
+    max_request = 6 * 64 * 1024 + 8192 if workspace_names else 8192
     route = f"/{token_urlsafe(24)}"
 
     class Handler(BaseHTTPRequestHandler):
@@ -51,7 +55,7 @@ def demo_tool_server(turns, trace=None, *, native_name=NAME):
             self.connection.settimeout(5)
             try:
                 length = int(self.headers["Content-Length"])
-                if not 0 < length <= 8192:
+                if not 0 < length <= max_request:
                     raise ValueError
                 request = json.loads(self.rfile.read(length))
                 if not isinstance(request, dict):
@@ -77,7 +81,7 @@ def demo_tool_server(turns, trace=None, *, native_name=NAME):
                 result = {"tools": [{
                     "name": NAME, "description": DESCRIPTION, "inputSchema": PARAMETERS,
                     "annotations": {"readOnlyHint": True},
-                }]}
+                }, *workspace_tools]}
             elif method == "tools/call" and isinstance(params, dict) and params.get("name") == NAME:
                 arguments = params.get("arguments", {})
                 started = monotonic()
@@ -94,6 +98,14 @@ def demo_tool_server(turns, trace=None, *, native_name=NAME):
                             "durationMs": round((monotonic() - started) * 1000),
                         })
                     result = {"content": [{"type": "text", "text": json.dumps(stats)}]}
+            elif (method == "tools/call" and isinstance(params, dict)
+                    and isinstance(params.get("name"), str) and params["name"] in workspace_names):
+                try:
+                    value = workspace_dispatch(params["name"], params.get("arguments", {}))
+                except (UnicodeError, ValueError):
+                    result = {"isError": True, "content": [{"type": "text", "text": "Invalid workspace tool arguments."}]}
+                else:
+                    result = {"content": [{"type": "text", "text": json.dumps(value)}]}
             elif method == "ping":
                 result = {}
             else:

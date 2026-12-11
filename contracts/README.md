@@ -411,6 +411,9 @@ managed file tools. One member reads and patches an existing `USER.md`.
 Another writes a new `USER.md`. Both verify their own result in the editor,
 the workspace API, and the v3 edge. The fixture checks that a write to
 `AGENTS.md` is rejected and that the saved memory survives restart.
-The same fixture inputs and configuration are used in both topologies.
+In both topologies, each member also saves and recalls a Hermes memory,
+writes and reads a PicoClaw workspace document, and stores and recalls
+a keyed ZeroClaw memory. The fixture checks the saved v3 values and
+cold recovery. The same inputs and configuration are used in both topologies.
 Live model providers can return different wording or take different amounts
 of time.

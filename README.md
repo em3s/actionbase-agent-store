@@ -15,9 +15,10 @@ Hosted use requires tenant authentication and write coordination.
 The [runtime capability matrix](examples/runtime-capabilities.md) records
 which recovery and memory behaviors are verified.
 
-Actionbase stores workspace profiles in `agent_store.workspace` and durable
-turns in `agent_store.conversation_turns`. Both tables can be inspected
-through [the v3 graph API](contracts/README.md#workspace-state-and-conversation-recovery).
+Actionbase stores workspace profiles in `agent_store.workspace`, durable
+turns in `agent_store.conversation_turns`, and ZeroClaw's keyed memories
+in `agent_store.memory_entries`. Inspect them in the demo's
+[Database tab](examples/README.md#browse-managed-tables).
 
 ## How it works
 

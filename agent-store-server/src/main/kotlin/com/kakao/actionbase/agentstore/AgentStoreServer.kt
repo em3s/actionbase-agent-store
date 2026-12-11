@@ -71,6 +71,7 @@ fun main(args: Array<String>) {
     val catalog = MetadataCatalog(storage)
     catalog.installManagedSchema()
     val workspaces = AgentWorkspace(storage, catalog)
+    val memories = AgentMemory(storage, catalog)
     val conversationHead = ConversationHead(storage, relaySettings?.let {
         KafkaConversationHead(it.bootstrapServers, it.topic, it.groupId)
     })
@@ -97,7 +98,7 @@ fun main(args: Array<String>) {
             try {
                 val response = route(
                     exchange, api, mutable, catalog, mode, relayFailed.get(), conversationRead,
-                    ingress, externalApply, workspaces, conversationHead,
+                    ingress, externalApply, workspaces, memories, conversationHead,
                 )
                 if (response is StatusResponse) {
                     val body = response.body
@@ -168,6 +169,7 @@ private fun route(
     ingress: ConversationIngress?,
     externalApply: ExternalRelayApply?,
     workspaces: AgentWorkspace,
+    memories: AgentMemory,
     conversationHead: ConversationHead,
 ): Any {
     val path = exchange.requestURI.rawPath.split('/').drop(1).map { URLDecoder.decode(it.replace("+", "%2B"), UTF_8) }
@@ -182,6 +184,16 @@ private fun route(
         return when (method) {
             "GET" -> workspaces.read(path[3])
             "PUT" -> workspaces.replace(path[3], exchange.body(conversationEventReader, MAX_WORKSPACE_JSON_BYTES))
+            else -> throw HttpFailure(405, "Method not allowed")
+        }
+    }
+    if (path.size == 4 && path.take(3) == listOf("agent-store", "v1", "memories")) {
+        exchange.responseHeaders.set("Cache-Control", "no-store")
+        val params = exchange.queryParameters(rejectDuplicates = true)
+        return when (method) {
+            "GET" -> memories.recall(path[3], params)
+            "POST" -> memories.store(path[3], params, exchange.body(conversationEventReader, MAX_MEMORY_JSON_BYTES))
+            "DELETE" -> memories.forget(path[3], params)
             else -> throw HttpFailure(405, "Method not allowed")
         }
     }

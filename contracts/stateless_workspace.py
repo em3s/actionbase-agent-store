@@ -28,6 +28,7 @@ from unittest.mock import patch
 from playwright.sync_api import Error as PlaywrightError, expect as browser_expect, sync_playwright
 
 from immutable_edge import expect
+from memory_entries import MemoryContract
 from nanobot_web import NanobotBrowserContract, REPO, RUNTIME_LABELS
 
 
@@ -36,6 +37,8 @@ UNKNOWN_TOOL = "Boundary probe with an unavailable write tool"
 BLOCKED_READ = "Boundary probe with an unavailable file reader"
 INVALID_TOOL = "Boundary probe with an invalid statistics argument"
 NANOBOT_FILE_TOOLS = {"read_file", "apply_patch", "write_file"}
+PICOCLAW_FILE_TOOLS = {"read_file", "write_file", "append_file", "edit_file"}
+ZEROCLAW_MEMORY_TOOLS = {"memory_store", "memory_recall", "memory_forget"}
 NATIVE_STATS = {
     "nanobot": "conversation_stats",
     "openclaw": "demo__conversation_stats",
@@ -225,6 +228,10 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         offered = {stats_name} | (NANOBOT_FILE_TOOLS if runtime == "nanobot" else set())
         if runtime == "hermes":
             offered.add("memory")
+        if runtime == "picoclaw":
+            offered.update(PICOCLAW_FILE_TOOLS)
+        if runtime == "zeroclaw":
+            offered.update(ZEROCLAW_MEMORY_TOOLS)
         if must_advertise:
             expect(set(names), offered, "runtime advertises its exact supported capabilities")
         expect(len(set(names)), len(names), "model tool names are unique")
@@ -390,6 +397,23 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                         "Recall your saved note about lists.": "beta"}
         hermes_entries = dict(hermes_writes.values())
         pre_hermes = {}
+        pre_pico = {}
+        keyed_store = MemoryContract(self.base_url)
+        zero_key = "fixture_report_preference"
+        memory_cases = {
+            "Append a resident note for the report.": ("picoclaw", "append_file", "alpha"),
+            "Append a resident note for the list.": ("picoclaw", "append_file", "beta"),
+            "Read the resident report note from disk-backed memory.": ("picoclaw", "read_file", "alpha"),
+            "Read the resident list note from disk-backed memory.": ("picoclaw", "read_file", "beta"),
+            "Store the preferred report layout under a separate key.": ("zeroclaw", "memory_store", "alpha"),
+            "Store the preferred list layout under a separate key.": ("zeroclaw", "memory_store", "beta"),
+            "Look up the key for my reports.": ("zeroclaw", "memory_recall", "alpha"),
+            "Look up the key for my lists.": ("zeroclaw", "memory_recall", "beta"),
+        }
+        keyed_before = {}
+
+        def note(runtime, tenant):
+            return f"{tenant}-{runtime}-note-{nonce}"
 
         def fixture_tool(name, arguments, identity):
             return {"index": 0, "finish_reason": "tool_calls", "message": {
@@ -414,7 +438,41 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             user = next(row["content"] for row in reversed(messages) if row["role"] == "user")
             if user in {initial_prompt, peer_prompt}:
                 initial_overlap.wait()
-            if native_memory and user in hermes_writes:
+            if native_memory and user in memory_cases:
+                runtime, name, tenant = memory_cases[user]
+                own_note = note(runtime, tenant)
+                foreign = note(runtime, "beta" if tenant == "alpha" else "alpha")
+                result = next((row for row in reversed(messages) if row["role"] == "tool"), None)
+                expect(foreign in json.dumps(request, ensure_ascii=False), False,
+                       "the runtime receives no opposite member memory marker")
+                if result is None:
+                    self.check_tool_capability(request, runtime, must_advertise=True)
+                    arguments = {
+                        "append_file": {"path": "memory/MEMORY.md", "content": f"\n{own_note}"},
+                        "read_file": {"path": "memory/MEMORY.md"},
+                        "memory_store": {"key": zero_key, "content": own_note, "category": "preferences"},
+                        "memory_recall": {"query": zero_key},
+                    }[name]
+                    return fixture_tool(name, arguments, "parityNativeMemory")
+                expect(any(own_note in (row.get("content") or "") for row in messages if row["role"] in {"user", "assistant"}),
+                       False, "the memory marker is absent from ordinary conversation messages")
+                if runtime == "picoclaw":
+                    stock = json.loads(result["content"])
+                    expect(stock["success"], True, "PicoClaw resident file tool succeeds")
+                    if name == "append_file":
+                        expect(stock["text"], "Appended to memory/MEMORY.md", "PicoClaw returns a stock append receipt")
+                    else:
+                        expected_text = pre_pico[tenant]["MEMORY.md"] + f"\n{own_note}"
+                        expect(stock["text"].partition("\n\n")[2], expected_text, "PicoClaw read returns exact persisted bytes")
+                elif name == "memory_store":
+                    expect(result["content"], f"Stored memory: {zero_key}", "ZeroClaw returns its native store acknowledgment")
+                else:
+                    expect(f"[preferences] {zero_key}: {own_note}" in result["content"], True,
+                           "ZeroClaw keyed recall returns the exact scoped entry")
+                    expect(any(own_note in (row.get("content") or "") for row in messages if row["role"] == "system"),
+                           False, "ZeroClaw recall evidence comes from the native tool result")
+                reply = f"{RUNTIME_LABELS[runtime]} completed its {name} operation."
+            elif native_memory and user in hermes_writes:
                 tenant, entry = hermes_writes[user]
                 result = next((row for row in reversed(messages) if row["role"] == "tool"), None)
                 if result is None:
@@ -494,6 +552,30 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                        "the provider sees the real read-only tool result")
                 reply = stats_reply(runtime)
             return {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
+
+        def memory_turn(page, client, worker, prompt):
+            runtime, name, tenant = memory_cases[prompt]
+            receipt = turn(page, client, worker, prompt, runtime=runtime)
+            browser_expect(page.locator(".message-body").last).to_have_text(f"{RUNTIME_LABELS[runtime]} completed its {name} operation.")
+            snapshot = client.trace(receipt["throughTurn"])
+            outcomes = [event["detail"] for item in snapshot["turns"] for event in item["events"]
+                        if event["action"] == "tool.result" and event["detail"].get("name") == name]
+            alias = f"mcp_demo_{name}" if runtime == "picoclaw" else f"agent_store__{name}"
+            expect([(event["nativeName"], event["status"]) for event in outcomes], [(alias, "success")],
+                   "the selected runtime executes its scoped native memory operation")
+            return receipt
+
+        def workspace_graph(client, revision, files):
+            expect(graph_workspace(client), {"revision": revision, **{name[:-3].lower(): text for name, text in files.items()}},
+                   "managed workspace v3 holds every exact document")
+
+        def keyed_graph(client, tenant):
+            records = keyed_store.find(member=client.member, query=zero_key)
+            expect([{name: record[name] for name in ("key", "content", "category")} for record in records],
+                   [{"key": zero_key, "content": note("zeroclaw", tenant), "category": "preferences"}],
+                   "ZeroClaw entry API exposes only the member's exact keyed note")
+            keyed_store.graph(client.member, "zeroclaw", zero_key, [(1, records[0])])
+            return records[0]
 
         def navigate(page, client):
             page.goto(client.demo_url + ("/" if shared else ""), wait_until="domcontentloaded")
@@ -664,8 +746,22 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                                        [("memory", "success")], "Hermes executes successfully through its native memory tool")
                                 expect(graph_workspace(client), {"revision": 4, **{name[:-3].lower(): text for name, text in files.items()}},
                                        "v3 contains the exact new memory and unchanged other workspace files")
-                            revision = 4
-                            for page, client, turns in ((alpha, primary, 4), (beta, peer, 3)):
+                            pre_pico = {"alpha": primary_files.copy(), "beta": peer_files.copy()}
+                            for prompt, (_, name, tenant) in memory_cases.items():
+                                if name not in {"append_file", "memory_store"}:
+                                    continue
+                                page, client, files = (alpha, primary, primary_files) if tenant == "alpha" else (beta, peer, peer_files)
+                                receipt = memory_turn(page, client, worker, prompt)
+                                if name == "append_file":
+                                    expect(receipt["workspaceRevision"], 5, "PicoClaw returns committed workspace revision")
+                                    browser_expect(page.locator("#status")).to_have_text("Workspace saved to Actionbase · Revision 5")
+                                    files["MEMORY.md"] += f"\n{note('picoclaw', tenant)}"
+                                else:
+                                    expect("workspaceRevision" in receipt, False, "ZeroClaw stores a separate keyed row")
+                                    keyed_before[tenant] = keyed_graph(client, tenant)
+                                workspace_graph(client, 5, files)
+                            revision = 5
+                            for page, client, turns in ((alpha, primary, 6), (beta, peer, 5)):
                                 page.reload(wait_until="domcontentloaded")
                                 browser_expect(page.locator("#member")).to_have_text(f"Member {client.member}")
                                 browser_expect(page.locator("#status")).to_have_text(f"{turns} turns from Agent Store.")
@@ -697,7 +793,7 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                             for page, client, prompt in ((alpha, primary, read_alpha), (beta, peer, read_beta)):
                                 expected_user = saved_users[read_targets[prompt]]
                                 row = graph_workspace(client)
-                                expect((row["revision"], row["user"]), (4, expected_user),
+                                expect((row["revision"], row["user"]), (revision, expected_user),
                                        "v3 shows the same user file after the cache and processes restart")
                                 turn(page, client, worker, prompt)
                                 browser_expect(page.locator(".message-body").last).to_have_text("I read the saved formatting preference.")
@@ -707,8 +803,16 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                                 receipt = turn(page, client, worker, prompt, runtime="hermes")
                                 expect("workspaceRevision" in receipt, False, "Hermes recall leaves the workspace unchanged")
                                 browser_expect(page.locator(".message-body").last).to_have_text("I recalled my work note from native memory.")
-                                expect(graph_workspace(client), {"revision": 4, **{name[:-3].lower(): text for name, text in files.items()}},
-                                       "Hermes reload reads the same v3 bytes and revision")
+                                workspace_graph(client, revision, files)
+                            for prompt, (_, name, tenant) in memory_cases.items():
+                                if name not in {"read_file", "memory_recall"}:
+                                    continue
+                                page, client, files = (alpha, primary, primary_files) if tenant == "alpha" else (beta, peer, peer_files)
+                                receipt = memory_turn(page, client, worker, prompt)
+                                expect("workspaceRevision" in receipt, False, "reading does not change the workspace")
+                                workspace_graph(client, revision, files)
+                                if name == "memory_recall":
+                                    expect(keyed_graph(client, tenant), keyed_before[tenant], "ZeroClaw keyed row survives cold restart exactly")
                         alpha_next = len(read_browser(alpha, primary)["stored"]) + 1
                         beta_next = len(read_browser(beta, peer)["stored"]) + 1
                         for runtime in RUNTIME_LABELS:
@@ -733,6 +837,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     own = {name: text for name, text in pre_hermes["beta"].items() if name != "USER.md"}
                 elif native_memory and user in hermes_writes:
                     own = pre_hermes["beta"]
+                elif native_memory and user in memory_cases and memory_cases[user][1] == "append_file":
+                    own = pre_pico["beta"]
                 self.check_request(request, own, self.primary_files | {"saved": primary_files["MEMORY.md"],
                                                                        "native": primary_files["USER.md"], "hermes": hermes_entries["alpha"]})
                 expect(retry_prompt in wire, False, "peer model receives no primary history")
@@ -742,6 +848,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     own = {**pre_hermes["alpha"], "USER.md": self.primary_files["USER.md"]}
                 elif native_memory and (user in hermes_writes or user == blocked_write):
                     own = pre_hermes["alpha"]
+                elif native_memory and user in memory_cases and memory_cases[user][1] == "append_file":
+                    own = pre_pico["alpha"]
                 self.check_request(request, own, self.peer_files | {"saved": peer_files["MEMORY.md"],
                                                                     "native": peer_files["USER.md"], "hermes": hermes_entries["beta"]})
                 expect(peer_marker in wire, False, "primary model receives no peer history")

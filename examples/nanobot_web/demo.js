@@ -51,6 +51,32 @@ let workspaceSaving = false;
 let workspacePoll;
 let workspaceTimer;
 let workspacePollFailed = false;
+const databaseView = document.querySelector("#database-view");
+const databaseName = document.querySelector("#database-name");
+const databaseTables = document.querySelector("#database-tables");
+const databaseSchema = document.querySelector("#database-schema");
+const databaseRows = document.querySelector("#database-rows");
+const databaseRowsTitle = document.querySelector("#database-rows-title");
+const databaseMode = document.querySelector("#database-mode");
+const databasePrev = document.querySelector("#database-prev");
+const databaseNext = document.querySelector("#database-next");
+const databaseEditor = document.querySelector("#database-editor");
+const databaseEditorTitle = document.querySelector("#database-editor-title");
+const databaseFile = document.querySelector("#database-file");
+const databaseRuntime = document.querySelector("#database-runtime");
+const databaseKey = document.querySelector("#database-key");
+const databaseCategory = document.querySelector("#database-category");
+const databaseContent = document.querySelector("#database-content");
+const databaseSave = document.querySelector("#database-save");
+const databaseDelete = document.querySelector("#database-delete");
+const databaseStatus = document.querySelector("#database-status");
+let databaseMetadata;
+let databaseTable;
+let databasePage = {rows: [], nextCursor: null};
+let databaseLoaded = false;
+let databaseCursors = [null];
+let databaseRead;
+let databaseWriting = false;
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
 const modelRequestActions = new Set(["demo.request", "Request completion"]);
@@ -220,6 +246,255 @@ document.addEventListener("visibilitychange", () => {
   if (workspaceIsVisible()) refreshWorkspace();
   else cancelWorkspacePoll();
 });
+
+function explorerUrl(table, cursor) {
+  const params = new URLSearchParams();
+  if (table) params.set("table", table);
+  if (table === "memory_entries") params.set("runtime", databaseRuntime.value);
+  if (cursor) params.set("cursor", cursor);
+  return params.size ? `api/explorer?${params}` : "api/explorer";
+}
+
+function explorerOperations() {
+  return databaseMetadata?.operations?.[databaseTable] ?? [];
+}
+
+function selectedWorkspaceFile() {
+  const props = databasePage.rows[0]?.properties;
+  const property = databaseFile.value.slice(0, -3).toLowerCase();
+  return props?.[property];
+}
+
+function updateExplorerControls() {
+  const workspace = databaseTable === "workspace";
+  const memory = databaseTable === "memory_entries";
+  const operations = explorerOperations();
+  const workspacePresent = typeof selectedWorkspaceFile() === "string";
+  const busy = databaseWriting || Boolean(databaseRead);
+  const allowed = workspace
+    ? operations.includes(workspacePresent ? "update" : "create")
+    : memory && (operations.includes("create") || operations.includes("update"));
+  databaseEditor.hidden = !allowed && !operations.includes("delete");
+  databaseEditorTitle.textContent = workspace ? "Workspace file" : "Memory entry";
+  document.querySelector("#database-file-field").hidden = !workspace;
+  document.querySelector("#database-key-field").hidden = !memory;
+  document.querySelector("#database-category-field").hidden = !memory;
+  document.querySelector("#database-runtime-field").hidden = !memory;
+  databaseRuntime.disabled = busy;
+  for (const field of [databaseFile, databaseKey, databaseCategory, databaseContent]) field.disabled = busy;
+  databaseSave.disabled = busy || !databaseLoaded || !allowed || (memory && !databaseKey.value.trim());
+  databaseSave.textContent = workspace ? (workspacePresent ? "Update file" : "Create file") : "Save entry";
+  databaseDelete.disabled = busy || !databaseLoaded || !operations.includes("delete") ||
+    (workspace ? !workspacePresent : !databaseKey.value.trim());
+  databaseDelete.textContent = workspace ? "Delete file" : "Delete entry";
+  databasePrev.disabled = busy || databaseCursors.length <= 1;
+  databaseNext.disabled = busy || databasePage.nextCursor === null;
+  databasePrev.parentElement.hidden = databaseTable !== "conversation_turns";
+}
+
+function fillWorkspaceEditor() {
+  databaseContent.value = selectedWorkspaceFile() ?? "";
+  updateExplorerControls();
+}
+
+function fillMemoryEditor(properties = {}) {
+  databaseKey.value = properties.key ?? "";
+  databaseCategory.value = properties.category ?? "";
+  databaseContent.value = properties.content ?? "";
+  updateExplorerControls();
+}
+
+function renderExplorerRows() {
+  databaseRowsTitle.textContent = `Rows (${databasePage.rows.length})`;
+  databaseRows.replaceChildren();
+  if (!databasePage.rows.length) {
+    const empty = document.createElement("li");
+    empty.className = "database-empty";
+    empty.textContent = "No rows for this member.";
+    databaseRows.append(empty);
+  }
+  for (const row of databasePage.rows) {
+    const item = document.createElement("li");
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const body = document.createElement("pre");
+    summary.textContent = databaseTable === "memory_entries"
+      ? `${row.properties.key} · Revision ${row.version}`
+      : `${row.source} → ${row.target} · Version ${row.version}`;
+    body.textContent = JSON.stringify(row, null, 2);
+    body.tabIndex = 0;
+    details.append(summary, body);
+    if (databaseTable === "memory_entries" && explorerOperations().includes("update")) {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "database-edit-row";
+      edit.textContent = "Edit entry";
+      edit.addEventListener("click", () => {
+        if (databaseWriting || databaseRead) return;
+        fillMemoryEditor(row.properties);
+        databaseKey.focus();
+      });
+      details.append(edit);
+    }
+    item.append(details);
+    databaseRows.append(item);
+  }
+}
+
+function cancelExplorerRead() {
+  databaseRead?.abort();
+  databaseRead = undefined;
+}
+
+async function loadExplorerRows({preserveDraft = false} = {}) {
+  if (!databaseTable || databaseView.hidden) return;
+  cancelExplorerRead();
+  const controller = new AbortController();
+  databaseRead = controller;
+  databaseStatus.textContent = "Reading Actionbase rows…";
+  updateExplorerControls();
+  try {
+    const result = await call(explorerUrl(databaseTable, databaseCursors.at(-1)), {
+      cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    if (databaseRead !== controller) return;
+    databasePage = result;
+    databaseLoaded = true;
+    renderExplorerRows();
+    if (!preserveDraft) {
+      if (databaseTable === "workspace") fillWorkspaceEditor();
+      if (databaseTable === "memory_entries") fillMemoryEditor();
+    }
+    databaseStatus.textContent = "Rows loaded from Actionbase.";
+  } catch (error) {
+    if (databaseRead === controller) databaseStatus.textContent = "Could not read Actionbase rows.";
+  } finally {
+    if (databaseRead === controller) {
+      databaseRead = undefined;
+      updateExplorerControls();
+    }
+  }
+}
+
+function selectExplorerTable(descriptor) {
+  if (databaseWriting) return;
+  databaseTable = descriptor.table;
+  databasePage = {rows: [], nextCursor: null};
+  databaseLoaded = false;
+  databaseCursors = [null];
+  for (const button of databaseTables.children) {
+    button.setAttribute("aria-pressed", String(button.dataset.databaseTable === databaseTable));
+  }
+  databaseSchema.textContent = JSON.stringify(descriptor.schema, null, 2);
+  databaseSchema.parentElement.hidden = false;
+  databaseRows.parentElement.hidden = false;
+  databaseMode.textContent = explorerOperations().some((operation) => operation !== "read")
+    ? "Member-scoped editing" : "Browse only";
+  if (databaseTable === "workspace") fillWorkspaceEditor();
+  if (databaseTable === "memory_entries") fillMemoryEditor();
+  renderExplorerRows();
+  loadExplorerRows();
+}
+
+async function openExplorer() {
+  if (databaseWriting) return;
+  cancelExplorerRead();
+  const controller = new AbortController();
+  databaseRead = controller;
+  databaseStatus.textContent = "Reading managed tables…";
+  try {
+    const metadata = await call(explorerUrl(), {
+      cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    if (databaseRead !== controller) return;
+    databaseMetadata = metadata;
+    databaseName.textContent = metadata.database.database;
+    const runtimes = metadata.memoryRuntimes ?? [];
+    const previousRuntime = databaseRuntime.value;
+    databaseRuntime.replaceChildren(...runtimes.map((name) => new Option(name, name)));
+    if (runtimes.includes(previousRuntime)) databaseRuntime.value = previousRuntime;
+    databaseTables.replaceChildren(...metadata.tables.map((descriptor) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = descriptor.table;
+      button.dataset.databaseTable = descriptor.table;
+      button.addEventListener("click", () => selectExplorerTable(descriptor));
+      return button;
+    }));
+    databaseRead = undefined;
+    const initial = metadata.tables.find((table) => table.table === databaseTable) ?? metadata.tables[0];
+    if (initial) selectExplorerTable(initial);
+    else databaseStatus.textContent = "No managed tables found.";
+  } catch (error) {
+    if (databaseRead === controller) databaseStatus.textContent = "Could not read managed tables.";
+  } finally {
+    if (databaseRead === controller) {
+      databaseRead = undefined;
+      updateExplorerControls();
+    }
+  }
+}
+
+async function writeExplorerRow(remove) {
+  if (databaseWriting || databaseRead) return;
+  const workspace = databaseTable === "workspace";
+  const item = workspace ? databaseFile.value : databaseKey.value;
+  if (remove && !window.confirm(`Delete ${item} from this member’s Actionbase data?`)) return;
+  const method = remove ? "DELETE" : (workspace && typeof selectedWorkspaceFile() === "string" ? "PUT" : "POST");
+  const body = workspace
+    ? {revision: databasePage.rows[0]?.version ?? 0, file: item}
+    : {key: item};
+  if (!remove) {
+    body.content = databaseContent.value;
+    if (!workspace && databaseCategory.value) body.category = databaseCategory.value;
+  }
+  databaseWriting = true;
+  updateExplorerControls();
+  try {
+    await call(explorerUrl(databaseTable), {
+      method,
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    await loadExplorerRows();
+    databaseStatus.textContent = remove ? "Deleted from Actionbase." : "Saved to Actionbase.";
+  } catch (error) {
+    if (error.status === 409) {
+      await loadExplorerRows({preserveDraft: true});
+      databaseStatus.textContent = "Saved data changed. Review the latest row before saving again.";
+    } else {
+      databaseStatus.textContent = remove ? "Could not delete the row." : "Could not save. Your edit is still here.";
+    }
+  } finally {
+    databaseWriting = false;
+    updateExplorerControls();
+  }
+}
+
+databaseFile.addEventListener("change", fillWorkspaceEditor);
+databaseKey.addEventListener("input", updateExplorerControls);
+databaseRuntime.addEventListener("change", () => {
+  databaseCursors = [null];
+  databaseLoaded = false;
+  fillMemoryEditor();
+  loadExplorerRows();
+});
+databasePrev.addEventListener("click", () => {
+  if (databasePrev.disabled) return;
+  databaseCursors.pop();
+  loadExplorerRows();
+});
+databaseNext.addEventListener("click", () => {
+  if (databaseNext.disabled) return;
+  databaseCursors.push(databasePage.nextCursor);
+  loadExplorerRows();
+});
+databaseEditor.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!databaseSave.disabled) writeExplorerRow(false);
+});
+databaseDelete.addEventListener("click", () => writeExplorerRow(true));
 
 function updateRuntime() {
   const name = runtimeLabels.get(runtime.value);
@@ -790,16 +1065,23 @@ function selectTraceTab(tab) {
   const agent = traceMode === "agent";
   const workspace = traceMode === "workspace";
   const capabilities = traceMode === "capabilities";
-  traceView.hidden = agent || workspace || capabilities;
+  const database = traceMode === "database";
+  traceView.hidden = agent || workspace || capabilities || database;
   traceDetailsSection.hidden = traceView.hidden;
   agentView.hidden = !agent;
   workspaceView.hidden = !workspace;
   capabilitiesView.hidden = !capabilities;
+  databaseView.hidden = !database;
+  if (!database) cancelExplorerRead();
   if (workspace) {
     refreshWorkspace();
     return;
   }
   cancelWorkspacePoll();
+  if (database) {
+    openExplorer();
+    return;
+  }
   if (capabilities) return;
   if (agent) {
     renderAgentActivity();

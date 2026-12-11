@@ -76,17 +76,40 @@ snapshot contains `revision` and `files`. A fresh runtime uses the saved
 profile and recent conversation as context. Use synthetic content for demos.
 In live mode, the selected model provider receives the turn context.
 
-### Save memory from nanobot
+### Save memory from a runtime
 
 In model-backed mode, nanobot uses its native `read_file`, `apply_patch`,
 and `write_file` interfaces with Actionbase-backed workspace content.
 Read access covers the five managed documents. Writes are limited to
 `USER.md` and `memory/MEMORY.md` (shown as `MEMORY.md` in the editor).
 The demo confirms the Actionbase revision before reporting a successful save.
-The strict nanobot turn keeps the session in memory and creates no local
-session database or workspace document files. Other runtimes can restore
-the same saved profile and history. Native memory writes for those
-adapters remain future work.
+The strict nanobot turn keeps the session in memory.
+
+Hermes Agent uses its native memory tool to add, patch, and remove entries
+in the saved workspace. PicoClaw can read, write, edit, and append
+`USER.md` and `memory/MEMORY.md`, with one managed action per turn.
+PicoClaw's dated notes and session files are outside this integration.
+
+ZeroClaw uses `memory_store`, `memory_recall`, and `memory_forget` for
+keyed entries in `agent_store.memory_entries`, with one managed action
+per turn. The adapter uses literal matching and recency ordering.
+Native ranking and automatic recall are outside this integration.
+See the [capability matrix](runtime-capabilities.md) for verification scope.
+
+### Browse managed tables
+
+Open **Database** in the inspector and choose a table under `agent_store`.
+Expand **Table schema** for the v3 schema or a row to inspect its stored
+properties.
+
+- **workspace** creates, updates, or deletes one managed file at a time.
+  Each operation checks the displayed revision.
+- **memory_entries** lets you save or delete a ZeroClaw memory by key.
+  Rows show the saved content and category.
+- **conversation_turns** is browse-only. Use **Next** and **Previous** to
+  page through the member's durable turns.
+
+The browser uses the active demo member for each action.
 
 Omit `--member-id` to open a new demo conversation. To reopen an existing
 one after restarting, pass the member ID printed at startup as `--member-id`.
