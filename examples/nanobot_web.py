@@ -1352,6 +1352,10 @@ def main():
                          help="Enable /tenants/NAME/. Repeat to serve several members on one port.")
     parser.add_argument("--tenant-auth-file", type=Path, metavar="FILE",
                         help="Require Basic credentials from a private JSON file for the configured members.")
+    parser.add_argument("--service-auth-file", type=Path, metavar="FILE",
+                        help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
+    parser.add_argument("--service-provider", choices=("demo", "live"),
+                        help="Model mode for the service-only Agent execution listener (default: demo).")
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Enable an external runtime. Repeat for each executable.")
     parser.add_argument("--native-runtime", choices=CHECKPOINT_TRANSPORTS,
@@ -1383,6 +1387,15 @@ def main():
     tenant_ids = configure_tenants(parser, args.tenant)
     bindings = configure_tenant_native_runtimes(parser, args.tenant_native_runtime, tenant_ids)
     native_requested = bool(args.native_runtime or bindings)
+    if args.service_provider is not None and args.service_auth_file is None:
+        parser.error("--service-provider requires --service-auth-file")
+    if args.service_auth_file is not None:
+        if args.tenant_auth_file is not None or args.mixed_native or args.recovery_mode is not None:
+            parser.error("--service-auth-file requires fixed completed-native execution without browser authentication")
+        if not tenant_ids and args.member_id is None:
+            parser.error("--service-auth-file requires --member-id or --tenant")
+        if args.native_runtime is None and (not tenant_ids or bindings.keys() != tenant_ids.keys()):
+            parser.error("--service-auth-file requires a fixed native runtime for every configured member")
     if args.mixed_native:
         if native_requested:
             parser.error("--mixed-native cannot be combined with --native-runtime or --tenant-native-runtime")
@@ -1468,13 +1481,28 @@ def main():
             conversation = scoped_conversation(member, fallback_runtime)
     except (ValueError, RepositoryError, CheckpointError) as error:
         parser.error(str(error))
-    handler = create_handler(conversation, tenants=tenants, tenant_access=tenant_access)
+    if args.service_auth_file is not None:
+        from agent_execution import ServiceAccess, create_service_handler
+
+        scopes = tenants if tenants else {"default": conversation}
+        try:
+            access = ServiceAccess.from_file(args.service_auth_file, scopes, reserved_tokens=(
+                os.getenv(TOKEN_ENV), os.getenv(ADMISSION_TOKEN_ENV), provider.api_key if provider else None,
+            ))
+            handler = create_service_handler(scopes, access, args.service_provider or "demo")
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        handler = create_handler(conversation, tenants=tenants, tenant_access=tenant_access)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         url = f"http://127.0.0.1:{server.server_port}"
-        if conversation is not None:
-            print(f"Open {url} (member {conversation.member_id})", flush=True)
-        for name, tenant in tenants.items():
-            print(f"Open {url}/tenants/{name}/ (member {tenant.member_id})", flush=True)
+        if args.service_auth_file is not None:
+            print(f"Agent execution listening at {url}", flush=True)
+        else:
+            if conversation is not None:
+                print(f"Open {url} (member {conversation.member_id})", flush=True)
+            for name, tenant in tenants.items():
+                print(f"Open {url}/tenants/{name}/ (member {tenant.member_id})", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

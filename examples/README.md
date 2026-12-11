@@ -90,6 +90,47 @@ a supported runtime for each route. PostgreSQL uses the database connection
 for admission and checkpoints. Native PicoClaw requires the
 [pinned session runner](#resume-completed-picoclaw-sessions).
 
+### Serve completed turns to another service
+
+Start a dedicated loopback listener with `--service-auth-file FILE`, a fixed
+`--native-runtime`, and an explicit member binding. Repeated
+`--tenant NAME=MEMBER_ID` flags bind independent scopes to one process. A
+standalone process can use the same flag once, or use `--member-id ID` and the
+scope name `default`. The auth file is an owner-only JSON object mapping exactly
+these scope names to distinct generated URL-safe bearer tokens of at least
+43 characters. Keep it outside source control. The service listener serves
+only the execution API.
+
+For Actionbase, set the existing `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` and
+`ACTIONBASE_AGENT_STORE_ADMISSION_TOKEN` on the host and authority and configure
+`--base-url`. With PostgreSQL, use `--backend postgres`, the optional
+`psycopg[binary]==3.3.2` dependency, and `ACTIONBASE_DEMO_POSTGRES_DSN`.
+Select `--service-provider demo` for the local fixture model or
+`--service-provider live` with the live model environment described below.
+Configure the pinned native launcher for the selected runtime as usual.
+
+- Send `POST /agent-store/service/v1/scopes/{scope}/execute` with a JSON body
+  containing `requestId` (32 lowercase hex characters), `throughTurn` (the last
+  accepted turn, initially zero for a fresh member), and `message`. Use
+  `Authorization: Bearer <scope-token>`. Persist the request ID, cursor, and
+  message before sending and retain them unchanged on retries.
+- Read `GET /agent-store/service/v1/scopes/{scope}/turns/{requestId}?turn=N` with
+  the same credential and `N = throughTurn + 1`. This lookup does not execute
+  the runtime. HTTP 200 returns `status: accepted`, `requestId`, `turn`,
+  `eventId`, `runtime`, and public `messages` once both the exact accepted
+  turn and its private native checkpoint are readable. An identical POST
+  recovers the accepted result without rerunning the completed turn.
+- HTTP 503 with `status: unknown` indicates unconfirmed delivery or an
+  unavailable result. Read the exact receipt or retry the original POST.
+  HTTP 400/413 with `status: not_sent` identifies local validation before
+  execution. HTTP 409 identifies a rejected or interrupted attempt.
+  An interrupted response reports whether managed changes were preserved.
+
+The current profile returns final results. Live progress, cancellation, and
+product callbacks are outside this profile. Run the
+[scoped execution contract](../contracts/agent_execution.py) with
+`uv run --no-env-file contracts/agent_execution.py`.
+
 ## Workspace and restart recovery
 
 Open **Workspace** in the inspector to edit `AGENTS.md`, `SOUL.md`,

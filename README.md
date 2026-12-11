@@ -156,7 +156,10 @@ identity and the resolved tenant, member, agent, and session. That API would
 orchestrate turns through runtime adapters, stream results, and support resume.
 A member could own multiple independent agents, each with durable state that
 survives worker replacement. Sessions would scope each agent's conversations.
-The current demo exposes member-scoped state and chat routes.
+The current demo exposes member-scoped state and chat routes. An opt-in
+service-only API executes turns and reads exact receipts for completed turns.
+Live progress streaming and cancellation remain future work.
+[Service API setup](examples/README.md#serve-completed-turns-to-another-service)
 
 Agent Store targets overall request throughput comparable to Actionbase's
 reported production peak of about two million requests per minute. The
