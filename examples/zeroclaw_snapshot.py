@@ -1,0 +1,157 @@
+"""Validate the portable, text-only subset of ZeroClaw 0.9.0 native v2 history."""
+
+import json
+import re
+
+
+FORMAT = "zeroclaw-0.9.0-snapshot-v1"
+MAX_STATE_BYTES = 128 * 1024
+MAX_HISTORY = 256
+TOOL_NAME = "demo__conversation_stats"
+_CALL_ID = re.compile(r"[A-Za-z0-9_:-]{1,128}")
+_MEDIA = re.compile(r"\[(?:IMAGE|FILE|VIDEO|AUDIO):", re.I)
+
+
+def unique_fields(fields):
+    result = dict(fields)
+    if len(result) != len(fields):
+        raise ValueError("Duplicate ZeroClaw snapshot field.")
+    return result
+
+
+def _text(value):
+    if not isinstance(value, str) or _MEDIA.search(value):
+        raise ValueError("ZeroClaw snapshots require text-only messages.")
+    value.encode("utf-8")
+    return value
+
+
+def _arguments(text):
+    if not isinstance(text, str) or not 1 <= len(text) <= 128:
+        raise ValueError("Invalid ZeroClaw tool arguments.")
+    arguments = json.loads(text, object_pairs_hook=unique_fields)
+    if not isinstance(arguments, dict) or arguments.keys() - {"last_n"}:
+        raise ValueError("Invalid ZeroClaw tool arguments.")
+    last_n = arguments.get("last_n", 20)
+    if type(last_n) is not int or not 1 <= last_n <= 20:
+        raise ValueError("Invalid ZeroClaw tool window.")
+    return json.dumps(arguments, sort_keys=True)
+
+
+def _tool_call(call):
+    if (not isinstance(call, dict) or call.keys() != {"id", "name", "arguments"}
+            or not isinstance(call["id"], str) or not _CALL_ID.fullmatch(call["id"])
+            or call["name"] != TOOL_NAME):
+        raise ValueError("Unexpected ZeroClaw native tool.")
+    arguments = _arguments(call["arguments"])
+    return {"id": call["id"], "type": "function", "function": {"name": TOOL_NAME, "arguments": arguments}}
+
+
+def _assistant(content):
+    try:
+        value = json.loads(content, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        try:
+            relaxed = json.loads(content)
+        except (ValueError, RecursionError):
+            relaxed = None
+        if isinstance(relaxed, dict) and "tool_calls" in relaxed:
+            raise ValueError("Invalid ZeroClaw assistant tool frame.") from None
+        return {"role": "assistant", "content": content}
+    if not isinstance(value, dict) or "tool_calls" not in value:
+        return {"role": "assistant", "content": content}
+    if (value.keys() != {"content", "tool_calls"}
+            or not isinstance(value["tool_calls"], list) or len(value["tool_calls"]) != 1):
+        raise ValueError("Invalid ZeroClaw assistant tool frame.")
+    return {"role": "assistant", "content": (_text(value["content"]) or None) if value["content"] is not None else None,
+            "tool_calls": [_tool_call(value["tool_calls"][0])]}
+
+
+def _tool_result(content, call):
+    result = json.loads(content, object_pairs_hook=unique_fields)
+    if (not isinstance(result, dict) or result.keys() not in ({"tool_call_id", "content"},
+                                                             {"tool_call_id", "content", "attachments"})
+            or result.get("attachments", []) != [] or result["tool_call_id"] != call["id"]):
+        raise ValueError("Unexpected ZeroClaw tool result.")
+    text = _text(result["content"])
+    if len(text) > 256:
+        raise ValueError("Invalid ZeroClaw statistics result.")
+    stats = json.loads(text, object_pairs_hook=unique_fields)
+    limit = json.loads(call["function"]["arguments"]).get("last_n", 20)
+    if (not isinstance(stats, dict) or stats.keys() != {"turns", "userMessages", "assistantMessages"}
+            or any(type(value) is not int or not 0 <= value <= 20 for value in stats.values())
+            or stats["turns"] > limit):
+        raise ValueError("Invalid ZeroClaw statistics result.")
+    return {"role": "tool", "tool_call_id": call["id"], "content": text}
+
+
+def validate_snapshot(state):
+    if (not isinstance(state, dict) or state.keys() != {"format", "version", "history", "history_has_trim_breadcrumb"}
+            or state["format"] != FORMAT or type(state["version"]) is not int or state["version"] != 2
+            or state["history_has_trim_breadcrumb"] is not False
+            or not isinstance(state["history"], list) or not 2 <= len(state["history"]) <= MAX_HISTORY):
+        raise ValueError("Invalid ZeroClaw native session snapshot.")
+    if len(json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()) > MAX_STATE_BYTES:
+        raise OverflowError("The ZeroClaw snapshot exceeds its size limit.")
+    messages, ids = [], set()
+    need, call = "user", None
+    for row in state["history"]:
+        if not isinstance(row, dict) or row.keys() != {"role", "content"} or row["role"] != need:
+            raise ValueError("Invalid ZeroClaw native message order.")
+        content = _text(row["content"])
+        if need == "user":
+            if not content.strip():
+                raise ValueError("Empty ZeroClaw input.")
+            frame, need = {"role": "user", "content": content}, "assistant"
+        elif need == "tool":
+            frame, need = _tool_result(content, call), "assistant"
+        else:
+            frame = _assistant(content)
+            if frame.get("tool_calls"):
+                if call is not None:
+                    raise ValueError("Only one ZeroClaw tool call per turn is supported.")
+                call = frame["tool_calls"][0]
+                if call["id"] in ids:
+                    raise ValueError("Duplicate ZeroClaw tool call ID.")
+                ids.add(call["id"])
+                need = "tool"
+            else:
+                if not content.strip():
+                    raise ValueError("Empty ZeroClaw completion.")
+                call, need = None, "user"
+        messages.append(frame)
+    if need != "user":
+        raise ValueError("The ZeroClaw snapshot ends with an incomplete turn.")
+    return messages
+
+
+def _provider_frame(row):
+    if not isinstance(row, dict):
+        raise ValueError("Invalid ZeroClaw provider frame.")
+    role, content = row.get("role"), row.get("content")
+    if (role == "tool" and row.keys() - {"name"} == {"role", "content", "tool_call_id"}
+            and row.get("name", TOOL_NAME) == TOOL_NAME):
+        return {"role": role, "content": _text(content), "tool_call_id": row["tool_call_id"]}
+    if (role == "assistant" and row.keys() - {"content"} == {"role", "tool_calls"}
+            and isinstance(row["tool_calls"], list) and len(row["tool_calls"]) == 1):
+        call = row["tool_calls"][0]
+        if (not isinstance(call, dict) or call.keys() != {"id", "type", "function"} or call["type"] != "function"
+                or not isinstance(call["function"], dict) or call["function"].keys() != {"name", "arguments"}):
+            raise ValueError("Invalid ZeroClaw provider call.")
+        text = _text(content) or None if content is not None else None
+        return {"role": role, "content": text, "tool_calls": [_tool_call({"id": call["id"], **call["function"]})]}
+    if role in {"user", "assistant"} and row.keys() == {"role", "content"}:
+        return {"role": role, "content": _text(content)}
+    raise ValueError("Invalid ZeroClaw provider frame.")
+
+
+def provider_context(messages, prior, message):
+    if (not isinstance(messages, list) or not messages or not isinstance(messages[0], dict)
+            or messages[0].get("role") != "system"):
+        raise ValueError("ZeroClaw did not reconstruct its system frame.")
+    restored = validate_snapshot(prior) if prior is not None else []
+    expected = [*restored, {"role": "user", "content": message}]
+    outbound = [_provider_frame(row) for row in messages[1:]]
+    if outbound[:len(expected)] != expected:
+        raise ValueError("ZeroClaw did not restore its native checkpoint frames.")
+    return outbound[len(expected):], outbound

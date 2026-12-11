@@ -162,6 +162,7 @@ internal fun requireCheckpointScope(runtime: String, format: String) {
         "browser-use" -> BROWSER_USE_CHECKPOINT_FORMAT
         "openclaw" -> OPENCLAW_CHECKPOINT_FORMAT
         "hermes" -> HERMES_CHECKPOINT_FORMAT
+        "zeroclaw" -> ZEROCLAW_CHECKPOINT_FORMAT
         else -> null
     }
     if (format != supportedFormat) {
@@ -202,6 +203,8 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
         validateOpenClawCheckpoint(state)
     } else if (format == HERMES_CHECKPOINT_FORMAT) {
         validateHermesCheckpoint(state)
+    } else if (format == ZEROCLAW_CHECKPOINT_FORMAT) {
+        validateZeroClawCheckpoint(state)
     }
 }
 

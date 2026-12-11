@@ -400,6 +400,32 @@ history, including `conversation_stats` calls and results. The fixed mode
 exposes only that read-only tool. Use the standard Hermes adapter for
 [managed memory](#save-memory-from-a-runtime).
 
+### Resume completed ZeroClaw sessions
+
+Build the [pinned ZeroClaw 0.9.0 runner](claw_adapters/zeroclaw_native/README.md)
+and start with a fresh member. For Actionbase, set the same private
+`ACTIONBASE_AGENT_STORE_SESSION_TOKEN` on Agent Store and the demo. For
+PostgreSQL, use the [database setup](#run-with-postgresql).
+
+```sh
+zeroclaw_native="$(mktemp -d)/zeroclaw-native"
+examples/claw_adapters/zeroclaw_native/build.sh "$zeroclaw_native"
+
+uv run --no-env-file examples/nanobot_web.py --member-id 707 \
+  --native-runtime zeroclaw --runtime "zeroclaw=$zeroclaw_native"
+
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 707 \
+  --native-runtime zeroclaw --runtime "zeroclaw=$zeroclaw_native"
+```
+
+Each turn uses a fresh process and a temporary native session file. The
+private checkpoint retains up to 256 history entries and 128 KiB of
+completed text history, including read-only `conversation_stats` calls
+and results. The demo passes chat input verbatim, including whitespace and
+leading slashes. Use the standard ZeroClaw adapter for
+[managed memory](#save-memory-from-a-runtime).
+
 ### Run the Browser Use catalog
 
 Install Google Chrome and prepare a Python environment for the pinned runner.

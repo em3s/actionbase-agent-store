@@ -23,6 +23,7 @@ from nanobot_checkpoint import (
 )
 from nanobot_session import MAX_COMPLETED_TURN_BYTES
 from repository import RepositoryError
+from zeroclaw_checkpoint import ZeroClawCheckpointTransport
 
 
 def initialize_checkpoints(connection):
@@ -255,6 +256,10 @@ class _PostgresHermesCheckpoints(_PostgresCheckpointReads, HermesCheckpointTrans
     pass
 
 
+class _PostgresZeroClawCheckpoints(_PostgresCheckpointReads, ZeroClawCheckpointTransport):
+    pass
+
+
 def postgres_checkpoints(repository, runtime):
     if runtime == "nanobot":
         return _PostgresNanobotCheckpoints(repository)
@@ -266,4 +271,6 @@ def postgres_checkpoints(repository, runtime):
         return _PostgresOpenClawCheckpoints(repository)
     if runtime == "hermes":
         return _PostgresHermesCheckpoints(repository)
+    if runtime == "zeroclaw":
+        return _PostgresZeroClawCheckpoints(repository)
     raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")

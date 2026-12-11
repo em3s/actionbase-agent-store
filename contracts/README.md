@@ -700,6 +700,30 @@ exact private result without another tool call. It also checks member
 isolation, matching transcripts, and zero Actionbase traffic in PostgreSQL
 mode.
 
+### Native ZeroClaw checkpoints
+
+Build the [pinned and patched ZeroClaw 0.9.0 runner](../examples/README.md#resume-completed-zeroclaw-sessions).
+Configure the [Actionbase test services](#external-kafka-worker) and set
+`ACTIONBASE_DEMO_POSTGRES_DSN` to an
+[isolated test database](../examples/README.md#run-with-postgresql).
+
+```sh
+python3 -B contracts/zeroclaw_checkpoint.py \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+uv run --no-env-file contracts/zeroclaw_native_browser.py --layout both \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --runner "$zeroclaw_native" \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 --browser-channel chrome
+```
+
+The browser fixture checks the fixed single-shot mode with standalone and
+shared demos on both backends. The native v2 session preserves the exact
+browser text, including leading slashes, line breaks, and surrounding
+whitespace. After restart, it supplies the same private tool call ID and
+read-only statistics result without invoking the tool again. The fixture
+also checks member isolation and zero Actionbase traffic in PostgreSQL mode.
+The standard adapter continues to handle keyed memory.
+
 ### Browser Use on Actionbase and PostgreSQL
 
 Install Chrome and the pinned Browser Use interpreter using the

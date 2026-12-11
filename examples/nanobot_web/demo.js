@@ -15,6 +15,7 @@ let backendSource = "Actionbase";
 let graphAvailable;
 let throughTurn = null;
 let busy = false;
+let literalInput = false;
 let pendingTurn;
 let runtimeLabels = new Map([["nanobot", "nanobot"]]);
 let runtimeLiveEnabled = new Set();
@@ -659,6 +660,7 @@ async function refresh() {
   }
   renderBackend(state);
   throughTurn = state.throughTurn;
+  literalInput = state.literalInput === true;
   reconcileSubmittedMessage(state);
   member.textContent = `Member ${state.memberId}`;
   providerModes = state.providerModes ?? providerModes;
@@ -694,8 +696,9 @@ message.addEventListener("keydown", (event) => {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const text = message.value.trim();
-  if (send.disabled || !text) return;
+  const draft = message.value;
+  if (send.disabled || !draft.trim()) return;
+  const text = literalInput ? draft : draft.trim();
   const request = {message: text, throughTurn, runtime: runtime.value, provider: provider.value};
   const previous = pendingTurn?.request;
   const retry = pendingTurn?.deliveryUncertain && previous.throughTurn === request.throughTurn;

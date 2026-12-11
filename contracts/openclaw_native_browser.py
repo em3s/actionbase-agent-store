@@ -46,6 +46,11 @@ class NativeStatsBrowser(HeterogeneousBrowser):
     checkpoint_format = FORMAT
     tool_name = TOOL
     runtime_label = "OpenClaw"
+    native_call_id = NATIVE_ID
+
+    @staticmethod
+    def initial_prompt(alias):
+        return f"Use the native stats tool for {alias}."
 
     def __init__(self, args, logs, backend):
         super().__init__(args, logs)
@@ -121,7 +126,7 @@ class NativeStatsBrowser(HeterogeneousBrowser):
                 yield message["toolCallId"], "\n".join(block["text"] for block in message["content"])
 
     def run_browser(self, *, shared):
-        first = {alias: f"Use the native stats tool for {alias}." for alias in LABELS}
+        first = {alias: self.initial_prompt(alias) for alias in LABELS}
         follow = {alias: f"Recover the original native stats evidence for {alias}." for alias in LABELS}
         arguments = {alias: {"last_n": number} for number, alias in enumerate(LABELS, start=1)}
         request_ids = (token_hex(16), token_hex(16))
@@ -132,26 +137,32 @@ class NativeStatsBrowser(HeterogeneousBrowser):
         def historical(messages, alias):
             calls = [call for row in messages for call in row.get("tool_calls") or ()]
             results = [row for row in messages if row["role"] == "tool"]
-            expect([(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls],
-                   [(NATIVE_ID, self.tool_name, arguments[alias])], "exactly one original native assistant call")
-            expect([row["tool_call_id"] for row in results], [NATIVE_ID], "exactly one original native tool result")
-            return results[0]["content"]
+            expect([(call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls],
+                   [(self.tool_name, arguments[alias])], "exactly one original native assistant call")
+            identity = calls[0]["id"]
+            if self.native_call_id is not None:
+                expect(identity, self.native_call_id, "provider uses the expected canonical tool ID")
+            expect([row["tool_call_id"] for row in results], [identity], "exactly one original native tool result")
+            return identity, results[0]["content"]
 
         def respond(request):
             rows = request["messages"]
             user = next(row["content"] for row in reversed(rows) if row["role"] == "user")
             alias = next(alias for alias in LABELS if user in (first[alias], follow[alias]))
             foreign = next(other for other in LABELS if other != alias)
-            expect(first[foreign] in wire(rows) or follow[foreign] in wire(rows), False, "foreign display history does not reach model")
+            expect(any(row["role"] == "user" and row["content"] in (first[foreign], follow[foreign]) for row in rows),
+                   False, "foreign display history does not reach model")
             names = [entry["function"]["name"] for entry in request.get("tools") or ()]
             if user == follow[alias]:
+                expect([row["content"] for row in rows if row["role"] == "user"], [first[alias], follow[alias]],
+                       "cold provider receives the original user input with exact framing")
                 expect(historical(rows, alias) == saved_results[alias], True, "cold provider receives exact original MCP result")
                 expect(names, [self.tool_name], "only read-only stats remain available on a resumed turn")
                 return completion(COLD_REPLY)
             if any(row["role"] == "tool" for row in rows):
                 result = historical(rows, alias)
                 expect(names, [], "tool-bearing turn ends without exposing another invocation")
-                expect(all(token in result for token in ("turns", "userMessages", "assistantMessages")), True,
+                expect(all(token in result[1] for token in ("turns", "userMessages", "assistantMessages")), True,
                        "the actual read-only MCP returned its conversation statistics")
                 saved_results[alias] = result
                 return completion(FIRST_REPLY)
@@ -207,10 +218,13 @@ class NativeStatsBrowser(HeterogeneousBrowser):
                                 page.goto(client.demo_url + "/", wait_until="domcontentloaded")
                                 client.transcript(page, (first[alias], FIRST_REPLY) if step else ())
                                 page.locator("#provider").select_option("live")
-                                page.locator("#message").fill((first, follow)[step][alias])
+                                prompt = (first, follow)[step][alias]
+                                page.locator("#message").fill(prompt)
                                 with page.expect_response(client.demo_url + "/api/turns", timeout=50_000) as event:
                                     page.locator("#message").press("Enter")
                                 expect(event.value.status, 202, f"native {self.runtime_label} completed HTTP turn")
+                                expect(event.value.request.post_data_json["message"], prompt,
+                                       "browser sends the literal draft including input framing")
                                 offset += 1
                                 if self.actionbase:
                                     self.wait_offset(offset, worker)
@@ -223,18 +237,18 @@ class NativeStatsBrowser(HeterogeneousBrowser):
                                 expect([row["payload"]["requestId"] for row in rows], list(request_ids[:step + 1]),
                                        "the same per-phase ID is independently scoped")
                                 expect([row["payload"]["runtime"] for row in rows], [self.runtime_name] * (step + 1), "fixed native runtime route")
+                                expect([row["payload"]["messages"][0]["content"] for row in rows],
+                                       [first[alias], follow[alias]][:step + 1], "browser preserves the exact submitted user input")
                                 private = self.read_private(client, rows[-1])
                                 expect(private["format"], self.checkpoint_format, "typed native full snapshot")
                                 results = list(self.native_results(private))
-                                expect([call_id for call_id, _ in results], [NATIVE_ID],
-                                       "one historical tool result in durable snapshot")
-                                expect(results[0][1] == saved_results[alias], True,
-                                       "durable checkpoint retains exact provider tool-result text")
+                                expect(results == [saved_results[alias]], True,
+                                       "durable checkpoint retains exact provider tool ID and result")
                                 trace = page.request.get(client.demo_url + f"/api/trace?turn={step + 1}").json()
                                 events = [event for turn in trace["turns"] for event in turn["events"]]
                                 expect(sum(event.get("action") == "tool.call" for event in events), 0 if step else 1,
                                        "only the initial turn invokes the native read-only MCP")
-                                expect(NATIVE_ID in wire(state) or '"toolResult"' in wire(state), False, "display response omits private tool history")
+                                expect(saved_results[alias][0] in wire(state) or '"toolResult"' in wire(state), False, "display response omits private tool history")
                                 public = wire([state, trace])
                                 expect(any(secret and secret in public for secret in (self.session_token, self.admission_token,
                                                                                       os.getenv(DSN_ENV), os.getenv("PGPASSWORD"))),

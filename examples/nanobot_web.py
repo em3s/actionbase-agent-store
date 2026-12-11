@@ -57,6 +57,7 @@ from tenant_auth import BASIC_CHALLENGE, TenantAccess
 from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat, request_fingerprint
 from turn_admission import TOKEN_ENV as ADMISSION_TOKEN_ENV
 from workspace_file_tools import StagedWorkspaceWrite, WorkspaceFileTools, WorkspaceWriteError
+from zeroclaw_checkpoint import ZeroClawCheckpointTransport, run_snapshot_turn as run_zeroclaw_native_turn
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
 from claw_adapters.picoclaw_memory import ResidentMemory
@@ -99,7 +100,7 @@ RUNTIME_NAMES = {
 CHECKPOINT_TRANSPORTS = {
     "nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport,
     "openclaw": OpenClawCheckpointTransport, "browser-use": BrowserUseCheckpointTransport,
-    "hermes": HermesCheckpointTransport,
+    "hermes": HermesCheckpointTransport, "zeroclaw": ZeroClawCheckpointTransport,
 }
 RUNTIME_TOOL_CAPABILITIES = {
     "nanobot": ("conversation_stats", ("live",)),
@@ -634,6 +635,8 @@ class Conversation:
             }
             if self.backend != "actionbase":
                 result.update(backend=self.backend, capabilities={"graph": self.graph_enabled})
+            if self.checkpoint_runtime == "zeroclaw":
+                result["literalInput"] = True
             return result
 
     def runtime_option(self, name, label):
@@ -664,7 +667,7 @@ class Conversation:
             elif name == "picoclaw":
                 tools.extend({**spec, "nativeName": ResidentMemory.native_names[spec["name"]], "providers": ["live"]}
                              for spec in ResidentMemory.specs)
-            elif name == "zeroclaw":
+            elif name == "zeroclaw" and self.checkpoint_runtime != "zeroclaw":
                 tools.extend({**spec, "nativeName": ZERO_MEMORY_NAMES[spec["name"]], "providers": ["live"]}
                              for spec in ZERO_MEMORY_SPECS)
         return {
@@ -742,7 +745,7 @@ class Conversation:
                         restored["checkpointTurn"] = plan.checkpoint_turn
                         if runtime == "nanobot":
                             restored["gapMessages"] = len(native_gap)
-                    elif runtime in {"picoclaw", "openclaw", "hermes", "browser-use"}:
+                    elif runtime in {"picoclaw", "openclaw", "hermes", "zeroclaw", "browser-use"}:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
                         native_state = self.checkpoints.load_chain(turn_number - 1)
@@ -753,6 +756,8 @@ class Conversation:
                         restored["restoredEntries"] = len(native_state["entries"]) if native_state is not None else 0
                     elif runtime == "hermes":
                         restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
+                    elif runtime == "zeroclaw":
+                        restored["restoredMessages"] = len(native_state["history"]) if native_state is not None else 0
                     elif runtime == "browser-use":
                         restored["stage"] = native_state["task"]["stage"] if native_state is not None else "new"
                     else:
@@ -819,6 +824,12 @@ class Conversation:
                 elif self.checkpoint_runtime == "hermes":
                     _, executable = self.external_runtimes[runtime]
                     event_id, payload, workspace_receipt, completed_turn = run_hermes_native_turn(
+                        message, history, executable, prior=native_state, provider=provider,
+                        trace=runtime_trace, workspace=workspace,
+                    )
+                elif self.checkpoint_runtime == "zeroclaw":
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt, completed_turn = run_zeroclaw_native_turn(
                         message, history, executable, prior=native_state, provider=provider,
                         trace=runtime_trace, workspace=workspace,
                     )
@@ -1242,7 +1253,12 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
                     runtime = payload.get("runtime", scoped.checkpoint_runtime or "nanobot")
                     provider_mode = payload.get("provider", "demo")
                     request_id = payload.get("requestId")
-                    if not isinstance(message, str) or not 1 <= len(message.strip()) <= MAX_MESSAGE:
+                    literal_input = scoped.checkpoint_runtime == "zeroclaw"
+                    if not isinstance(message, str) or not message.strip():
+                        raise ValueError("invalid message")
+                    if not literal_input:
+                        message = message.strip()
+                    if len(message) > MAX_MESSAGE:
                         raise ValueError("invalid message")
                     if type(through_turn) is not int or through_turn < 0:
                         raise ValueError("invalid turn number")
@@ -1252,13 +1268,13 @@ def create_handler(conversation=None, *, tenants=None, tenant_access=None):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured runtime.")
                 if not isinstance(provider_mode, str) or provider_mode not in {"demo", "live"}:
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Select a configured model.")
-                if message.lstrip().startswith("/"):
+                if not literal_input and message.startswith("/"):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Send a chat message without a slash command.")
                 if payload.keys() - {"message", "throughTurn", "runtime", "provider", "requestId"}:
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Unexpected chat request fields.")
                 if "requestId" in payload and (not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id)):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Invalid chat request ID.")
-                result = scoped.append(message.strip(), through_turn, runtime, provider_mode, request_id)
+                result = scoped.append(message, through_turn, runtime, provider_mode, request_id)
                 self.json_reply(HTTPStatus.ACCEPTED, result)
             self.guard(post)
 
@@ -1383,6 +1399,8 @@ def main():
         parser.error("Native OpenClaw requires --runtime openclaw=EXECUTABLE with the pinned session runner")
     if "hermes" in selected_runtimes and "hermes" not in runtimes:
         parser.error("Native Hermes requires --runtime hermes=EXECUTABLE with the pinned session runner")
+    if "zeroclaw" in selected_runtimes and "zeroclaw" not in runtimes:
+        parser.error("Native ZeroClaw requires --runtime zeroclaw=EXECUTABLE with the pinned session runner")
     if "browser-use" in selected_runtimes:
         executable = which(str(args.browser_use_python.expanduser())) if args.browser_use_python is not None else None
         if not executable:

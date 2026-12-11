@@ -124,7 +124,13 @@ checkpoint after restart on either backend.
 [OpenClaw setup](examples/README.md#resume-completed-openclaw-sessions) ·
 [Hermes Agent setup](examples/README.md#resume-completed-hermes-agent-sessions) ·
 [OpenClaw contract](contracts/README.md#native-openclaw-checkpoints) ·
-[Hermes Agent contract](contracts/README.md#native-hermes-agent-checkpoints) ·
+[Hermes Agent contract](contracts/README.md#native-hermes-agent-checkpoints)
+
+The pinned ZeroClaw 0.9.0 single-shot mode preserves verbatim chat input
+and restores a completed read-only statistics result from its private v2
+session on either backend.
+[ZeroClaw setup](examples/README.md#resume-completed-zeroclaw-sessions) ·
+[ZeroClaw contract](contracts/README.md#native-zeroclaw-checkpoints) ·
 [Runtime capability matrix](examples/runtime-capabilities.md)
 
 ## Example: save a nanobot turn

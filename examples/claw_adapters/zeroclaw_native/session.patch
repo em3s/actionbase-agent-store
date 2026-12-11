@@ -1,0 +1,78 @@
+--- a/crates/zeroclaw-runtime/src/agent/loop_.rs
++++ b/crates/zeroclaw-runtime/src/agent/loop_.rs
+@@ -2233,7 +2233,11 @@
+         if let Some(msg) = message {
+             // ── Parse thinking directive from user message ─────────
+             let (thinking_directive, effective_msg) =
+-                match crate::agent::thinking::parse_thinking_directive(&msg) {
++                match session_state_file
++                    .is_none()
++                    .then(|| crate::agent::thinking::parse_thinking_directive(&msg))
++                    .flatten()
++                {
+                     Some((level, remaining)) => {
+                         ::zeroclaw_log::record!(
+                             INFO,
+@@ -2383,18 +2387,23 @@
+                 format!("{context}[{now}] {effective_msg}")
+             };
+ 
+-            let mut history = vec![
+-                ChatMessage::system(&system_prompt),
+-                ChatMessage::user(&enriched),
+-            ];
++            let (mut history, mut history_has_trim_breadcrumb) =
++                if let Some(path) = session_state_file.as_deref() {
++                    let (mut restored, has_crumb) =
++                        load_interactive_session_history_with_crumb(path, &system_prompt)?;
++                    restored.push(ChatMessage::user(&msg));
++                    (restored, has_crumb)
++                } else {
++                    (
++                        vec![ChatMessage::system(&system_prompt), ChatMessage::user(&enriched)],
++                        false,
++                    )
++                };
+             let execution_tree_budget = ExecutionTreeBudget::current()
+                 .map(|budget| budget.child())
+                 .or_else(|| {
+                     ExecutionTreeBudget::from_limit(agent.resolved.max_execution_tree_iterations)
+                 });
+-            // One-shot transcript: no prior trim ran, so no crumb exists.
+-            let mut history_has_trim_breadcrumb = false;
+-
+             // Compute per-turn excluded MCP tools from tool_filter_groups.
+             let excluded_tools = {
+                 let mut excluded = compute_excluded_mcp_tools(
+@@ -2586,7 +2595,20 @@
+                             project_cli_terminal_completion_error(e)
+                         });
+                     }
++                }
++            }
++
++            if let Some(path) = session_state_file.as_deref() {
++                if let Some(system) = history.first_mut()
++                    && system.role == "system"
++                {
++                    system.content.clone_from(&base_system_prompt);
+                 }
++                save_interactive_session_history_with_crumb(
++                    path,
++                    &history,
++                    history_has_trim_breadcrumb,
++                )?;
+             }
+ 
+             // After successful multi-step execution, attempt autonomous skill creation.
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1246,7 +1246,7 @@
+         #[arg(short, long)]
+         message: Option<String>,
+ 
+-        /// Load and save interactive session state in this JSON file
++        /// Load and save completed session state in this JSON file
+         #[arg(long)]
+         session_state_file: Option<PathBuf>,
+ 
