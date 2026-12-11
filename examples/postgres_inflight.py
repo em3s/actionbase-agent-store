@@ -29,6 +29,10 @@ class PostgresInflightCheckpoint:
         self._format = WRITE_FORMAT if recover_write else FORMAT
         self._reject_secrets = reject_secrets
 
+    @property
+    def format_name(self):
+        return self._format
+
     def _bound_attempt(self, connection, fields, event_id, head):
         row = self._admission._find(connection, fields["requestId"])
         if (row is None or not row["live"] or row["status"] != "running"

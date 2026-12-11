@@ -10,6 +10,9 @@ multi-edge mutations and reads, query execution, prepared queries and aliases,
 and the generic datastore descriptor. HBase-specific datastore administration,
 queue v1 and aggregation v1 are outside this surface.
 
+The demo host's runtime boundary defines required state operations by feature
+and deployment topology. [Runtime adapter contract](runtime-adapter.md)
+
 ## Immutable-edge append and scan
 
 `immutable_edge.py` exercises database and table creation, unordered bulk

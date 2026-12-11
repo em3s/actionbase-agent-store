@@ -1,11 +1,14 @@
 # Actionbase Agent Store
 
-Actionbase Agent Store gives Claw and custom agent runtimes one member-scoped
-API for workspace, conversation history, and memory. A runtime can restart
-with an empty workspace and load the member's saved context. The store uses
-Redis for recent turns and Kafka to buffer writes and replay them into SlateDB.
-The goal is one database for stateless, multi-tenant agent services, including
-application state.
+Actionbase Agent Store gives agent runtimes one member-scoped state API.
+Conversation turns are append-only, while workspace documents and memory can
+be updated. Redis serves recent turns, and Kafka buffers writes for replay
+into SlateDB.
+
+The demo host runs Claw through runtime adapters and binds member state to
+Actionbase or a standalone PostgreSQL database. Each enabled feature requires
+specific storage operations and guarantees for its deployment topology.
+[Runtime adapter contract](contracts/runtime-adapter.md)
 
 This is an experimental personal project developed separately from official
 Actionbase releases. Actionbase v3 API parity is in progress.
@@ -145,6 +148,15 @@ Graph contracts cover database, table and alias operations, immutable-edge
 writes and range operations, and mutable-edge inserts and point reads. They
 run on Redis and SlateDB with MinIO. Conversation tests use Kafka and both
 stores and check replay and restart. [HTTP contracts](contracts/README.md)
+
+The longer-term goal is a multi-tenant agent engine for existing services.
+The service keeps its user API and owns end-user authentication and
+authorization. It calls the proposed Actionbase Agent API using its service
+identity and the resolved tenant, member, agent, and session. That API would
+orchestrate turns through runtime adapters, stream results, and support resume.
+A member could own multiple independent agents, each with durable state that
+survives worker replacement. Sessions would scope each agent's conversations.
+The current demo exposes member-scoped state and chat routes.
 
 Agent Store targets overall request throughput comparable to Actionbase's
 reported production peak of about two million requests per minute. The

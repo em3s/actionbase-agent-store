@@ -422,6 +422,10 @@ class NanobotInflightTransport:
         self._format_name = format_name
         self._reject_secrets = (session_token, admission_token) if format_name == WRITE_FORMAT else ()
 
+    @property
+    def format_name(self):
+        return self._format_name
+
     def _request(self, operation, payload):
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         if len(data) > MAX_HTTP_BYTES:

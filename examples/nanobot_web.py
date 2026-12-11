@@ -38,7 +38,7 @@ from nanobot.webui.session_identity import webui_session_key
 
 from browser_use_checkpoint import BrowserUseCheckpointTransport, run_snapshot_turn as run_browser_use_turn, validate_prompt
 from demo_markdown import format_history
-from hermes_checkpoint import HermesCheckpointTransport, run_snapshot_turn as run_hermes_native_turn
+from hermes_checkpoint import HermesCheckpointTransport
 from mixed_checkpoint import FORMATS as MIXED_NATIVE_FORMATS, MixedCheckpointTransport
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
 from nanobot_inflight import (
@@ -50,14 +50,15 @@ from nanobot_turn import DemoModel
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
-from openclaw_checkpoint import OpenClawCheckpointTransport, run_snapshot_turn as run_openclaw_native_turn
+from openclaw_checkpoint import OpenClawCheckpointTransport
 from repository import ActionbaseRepository, MemberRepository, RepositoryError, RepositoryMemory
+from runtime_adapter import RuntimeTurn, StorageProfile, WorkspaceAccess, bind_completed_adapter, require_storage
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
 from turn_admission import AdmissionError, ManagedTurnWrites, TurnAdmission, TurnHeartbeat, request_fingerprint
 from turn_admission import TOKEN_ENV as ADMISSION_TOKEN_ENV
 from workspace_file_tools import StagedWorkspaceWrite, WorkspaceFileTools, WorkspaceWriteError
-from zeroclaw_checkpoint import ZeroClawCheckpointTransport, run_snapshot_turn as run_zeroclaw_native_turn
+from zeroclaw_checkpoint import ZeroClawCheckpointTransport
 from claw_adapters import hermes, openclaw, openclaw_memory, picoclaw, zeroclaw
 from claw_adapters.demo_tool import conversation_stats
 from claw_adapters.picoclaw_memory import ResidentMemory
@@ -451,6 +452,35 @@ class Conversation:
             if (recovery_mode not in RECOVERY_POLICIES or inflight_checkpoint is None or self.admission is None
                     or self.checkpoint_runtime != "nanobot" or self.mixed_checkpoints is not None or provider is None):
                 raise ValueError("Recoverable nanobot tools require turn admission, native nanobot and a live model.")
+        completed_runtimes = {"picoclaw"} if self.mixed_checkpoints is not None else {self.checkpoint_runtime}
+        self.completed_adapters = {
+            name: bind_completed_adapter(name, executable)
+            for name, (_, executable) in self.external_runtimes.items() if name in completed_runtimes
+        }
+
+        profiles = {StorageProfile.CONVERSATION, StorageProfile.WORKSPACE}
+        for adapter in self.completed_adapters.values():
+            profiles.update(adapter.requirements)
+        if self.native_mode:
+            profiles.add(StorageProfile.NATIVE_SESSION)
+        if self.mixed_checkpoints is not None:
+            profiles.add(StorageProfile.MIXED_NATIVE_SESSION)
+        if self.admission is not None:
+            profiles.add(StorageProfile.TURN_ADMISSION)
+            managed_runtime = (not self.native_mode or self.checkpoint_runtime == "nanobot"
+                               or any(StorageProfile.WORKSPACE in adapter.requirements
+                                      for adapter in self.completed_adapters.values()))
+            if managed_runtime:
+                profiles.add(StorageProfile.ADMITTED_WORKSPACE)
+        if provider is not None and not self.native_mode and "zeroclaw" in self.external_runtimes:
+            profiles.add(StorageProfile.KEYED_MEMORY)
+            if self.admission is not None:
+                profiles.add(StorageProfile.ADMITTED_MEMORY)
+        if recovery_mode == "read":
+            profiles.add(StorageProfile.RECOVERABLE_READ)
+        elif recovery_mode == "write":
+            profiles.add(StorageProfile.RECOVERABLE_WRITE)
+        require_storage(repository, profiles, inflight_checkpoint=inflight_checkpoint)
         self.local_admission = None
         self.trace = DemoTrace(self.member_id, os.getenv("ACTIONBASE_AGENT_STORE_TRACE_FILE"))
 
@@ -745,7 +775,7 @@ class Conversation:
                         restored["checkpointTurn"] = plan.checkpoint_turn
                         if runtime == "nanobot":
                             restored["gapMessages"] = len(native_gap)
-                    elif runtime in {"picoclaw", "openclaw", "hermes", "zeroclaw", "browser-use"}:
+                    elif runtime in self.completed_adapters:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
                         native_state = self.checkpoints.load_chain(turn_number - 1)
@@ -804,35 +834,14 @@ class Conversation:
                         self.read_workspace, write_workspace, native_chain=native_state, native_gap=native_gap,
                         inflight=inflight, recovery_mode=self.recovery_mode,
                     ))
-                elif self.native_mode and runtime == "picoclaw":
-                    _, executable = self.external_runtimes[runtime]
-                    event_id, payload, workspace_receipt, completed_turn = picoclaw.run_snapshot_turn(
-                        message, history, executable, prior=native_state, provider=provider, trace=runtime_trace,
-                        workspace=workspace, read_workspace=self.read_workspace, replace_workspace=write_workspace,
-                    )
-                elif self.checkpoint_runtime == "browser-use":
-                    _, executable = self.external_runtimes[runtime]
-                    event_id, payload, workspace_receipt, completed_turn = run_browser_use_turn(
-                        message, executable, prior=native_state, trace=runtime_trace,
-                    )
-                elif self.checkpoint_runtime == "openclaw":
-                    _, executable = self.external_runtimes[runtime]
-                    event_id, payload, workspace_receipt, completed_turn = run_openclaw_native_turn(
-                        message, history, executable, prior=native_state, provider=provider,
-                        trace=runtime_trace, workspace=workspace,
-                    )
-                elif self.checkpoint_runtime == "hermes":
-                    _, executable = self.external_runtimes[runtime]
-                    event_id, payload, workspace_receipt, completed_turn = run_hermes_native_turn(
-                        message, history, executable, prior=native_state, provider=provider,
-                        trace=runtime_trace, workspace=workspace,
-                    )
-                elif self.checkpoint_runtime == "zeroclaw":
-                    _, executable = self.external_runtimes[runtime]
-                    event_id, payload, workspace_receipt, completed_turn = run_zeroclaw_native_turn(
-                        message, history, executable, prior=native_state, provider=provider,
-                        trace=runtime_trace, workspace=workspace,
-                    )
+                elif runtime in self.completed_adapters:
+                    adapter = self.completed_adapters[runtime]
+                    access = (WorkspaceAccess(self.read_workspace, write_workspace)
+                              if StorageProfile.WORKSPACE in adapter.requirements else None)
+                    result = adapter.run(RuntimeTurn(message, history, native_state, provider,
+                                                     runtime_trace, workspace, workspace_access=access))
+                    event_id, payload = result.event_id, result.payload
+                    workspace_receipt, completed_turn = result.workspace_receipt, result.checkpoint
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                     _, executable = self.external_runtimes[runtime]
                     event_id, payload, workspace_receipt = WORKSPACE_RUNTIME_ADAPTERS[runtime].run_workspace_turn(
