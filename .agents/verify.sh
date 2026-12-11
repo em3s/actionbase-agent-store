@@ -73,6 +73,9 @@ if [[ "$mode" == --all ]]; then
         python3 -B contracts/conversation_write.py --server "$server" \
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
     ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
+        python3 -B contracts/conversation_event_scope.py --server "$server" \
+            --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
+    ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \
         python3 -B contracts/external_worker.py --server "$server" \
             --kafka-bin "$kafka_bin" --bootstrap "$kafka_bootstrap"
     ACTIONBASE_AGENT_STORE_CONVERSATION_REDIS_URI="$conversation_redis" \

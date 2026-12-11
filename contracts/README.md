@@ -142,9 +142,25 @@ older than the retained window reports `cached: false`.
 
 The contract removes its own test stream and verifies the same conversation
 from SlateDB across a server restart and Kafka replay. It also checks that
-a conflicting reuse of an event ID returns 503, stops the relay at that
+a conflicting reuse of an event ID by the same member returns 503, stops the relay at that
 record, and leaves existing turns unchanged. The fixture retains the Kafka
 topic, SlateDB data, and server logs for inspection.
+
+Run the member-scoped event identity contract against the same services:
+
+```sh
+python3 -B contracts/conversation_event_scope.py --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+Two members can reuse an application event ID while each retains its own
+turns. Exact same-member replays preserve the existing row. A same-member
+conflict, including reuse at another turn, prevents the entire apply batch
+from committing. The fixture verifies those outcomes after a cold restart.
+
+To also verify an upgrade from the global event marker, pass
+`--previous-server /path/to/previous/bin/actionbase-agent-store`. Stop old
+writers and relay workers before upgrading. Use the current version for all
+writers and workers when resuming writes so every apply checks scoped receipts.
 
 ## Database lifecycle
 

@@ -7,6 +7,7 @@ import java.util.TreeMap
 
 private const val CONVERSATION_STORAGE = "datastore://$MANAGED_DATABASE/$MANAGED_CONVERSATION_TABLE"
 private const val TURN_INDEX = "by_turn"
+private const val LEGACY_EVENT_PAGE_SIZE = 128
 
 internal fun managedConversationSchema(): JsonNode = json.readTree(
     """
@@ -29,6 +30,33 @@ internal class ConversationTurnTable(
     private val storage: AgentStoreStorage,
     private val tenant: String = System.getenv("ACTIONBASE_AGENT_STORE_TENANT") ?: "local",
 ) {
+    fun eventMarker(member: Long, eventId: String, digest: ByteArray): StorageRow {
+        val scopedKey = key("conversation-member-event", tenant, member.toString(), eventId)
+        if (storage.get(scopedKey) == null) {
+            val legacy = storage.get(key("conversation-event", eventId))
+            // A legacy digest covers the member but cannot identify its owner without the turn rows.
+            if (legacy != null && !legacy.contentEquals(digest)) {
+                check(!containsEvent(member, eventId)) { "Conflicting legacy conversation event" }
+            }
+        }
+        return StorageRow(scopedKey, digest)
+    }
+
+    private fun containsEvent(member: Long, eventId: String): Boolean {
+        val last = head(member)
+        if (last == 0L) return false
+
+        val indexPrefix = prefix(member)
+        val range = IndexScanRange(indexPrefix, prefixSuccessor(edgeKey(indexPrefix, last)))
+        var after: ByteArray? = null
+        while (true) {
+            val page = scan(member, range, after, LEGACY_EVENT_PAGE_SIZE)
+            if (page.any { decodeEdge(member, it).eventId == eventId }) return true
+            if (page.size < LEGACY_EVENT_PAGE_SIZE) return false
+            after = page.last().key
+        }
+    }
+
     /** Old deployments may already have the turn at the raw key. Validate it without creating a second copy. */
     fun write(member: Long, turn: ConversationTurn, marker: StorageRow): ImmutableWrite {
         val rawKey = legacyKey(member, turn.turn)

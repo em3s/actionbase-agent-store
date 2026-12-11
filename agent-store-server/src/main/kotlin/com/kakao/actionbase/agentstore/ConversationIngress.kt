@@ -185,8 +185,7 @@ private data class ConversationEvent(
 
     fun immutableWrites(table: ConversationTurnTable, checkpoints: SessionCheckpointTable): List<ImmutableWrite> {
         val encoded = encode()
-        val markerKey = ("conversation-event\u0000" + eventId + "\u0000").toByteArray(UTF_8)
-        val marker = StorageRow(markerKey, MessageDigest.getInstance("SHA-256").digest(encoded))
+        val marker = table.eventMarker(memberId, eventId, MessageDigest.getInstance("SHA-256").digest(encoded))
         val turn = table.write(memberId, ConversationTurn(eventId, turnNumber, payload.canonicalPayload()), marker)
         val native = checkpoint ?: return listOf(turn)
         return listOf(turn, ImmutableWrite(marker, checkpoints.row(memberId, turnNumber, eventId, native)))
