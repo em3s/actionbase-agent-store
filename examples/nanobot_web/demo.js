@@ -18,6 +18,7 @@ let throughTurn = null;
 let busy = false;
 let runtimeLabels = new Map([["nanobot", "nanobot"]]);
 let runtimeLiveEnabled = new Set();
+let runtimeMetadata = new Map();
 let providerModes = [{id: "demo", label: "Local stub", enabled: true}];
 let defaultProvider = "demo";
 let selectedProvider;
@@ -34,8 +35,14 @@ const pipelineEvents = document.querySelector("#pipeline-events");
 const traceEmpty = document.querySelector("#trace-empty");
 const traceDetail = document.querySelector("#trace-detail");
 const traceDetailEmpty = document.querySelector("#trace-detail-empty");
+const traceDetailsSection = document.querySelector("#trace-data");
+const agentView = document.querySelector("#agent-view");
+const agentActivity = document.querySelector("#agent-activity");
+const agentEmpty = document.querySelector("#agent-empty");
 const timeFormat = new Intl.DateTimeFormat("en-GB", {timeStyle: "medium"});
 const pipelineComponents = new Set(["Kafka", "Redis", "Streaming worker", "SlateDB"]);
+const modelRequestActions = new Set(["demo.request", "Request completion"]);
+const modelResultActions = new Set(["demo.response", "Completion received", "Completion failed"]);
 const componentLabels = new Map([
   ["Browser → Demo", "Client → Server"],
   ["Demo → Actionbase", "Server → Actionbase"],
@@ -50,6 +57,7 @@ let expectedTraceTurn;
 let traceTabSnapshot;
 let traceEvents = [];
 let traceSnapshot;
+let agentSnapshot;
 let traceMode = "timeline";
 let selectedTrace;
 let traceRequest;
@@ -115,6 +123,7 @@ function renderRuntimes(runtimes) {
   const selected = runtime.value;
   runtimeLabels = new Map(runtimes.map(({id, label}) => [id, label]));
   runtimeLiveEnabled = new Set(runtimes.filter(({liveEnabled}) => liveEnabled).map(({id}) => id));
+  runtimeMetadata = new Map(runtimes.map((info) => [info.id, info]));
   runtime.replaceChildren(...runtimes.map(({id, label, enabled}) => {
     const option = new Option(enabled ? label : `${label} (setup required)`, id);
     option.disabled = !enabled;
@@ -136,9 +145,15 @@ function render(turns) {
       const author = document.createElement("span");
       author.className = "message-author";
       author.textContent = row.role === "user" ? "You" : label;
-      const body = document.createElement("p");
+      const formatted = row.role === "assistant" && typeof row.assistantHtml === "string";
+      const body = document.createElement(formatted ? "div" : "p");
       body.className = "message-body";
-      body.textContent = row.content;
+      if (formatted) {
+        body.classList.add("assistant-markdown");
+        body.innerHTML = row.assistantHtml;
+      } else {
+        body.textContent = row.content;
+      }
       bubble.append(author, body);
       history.append(bubble);
     }
@@ -172,6 +187,7 @@ async function refresh() {
   defaultProvider = state.defaultProvider ?? "demo";
   renderRuntimes(state.runtimes);
   render(state.turns);
+  if (traceMode === "agent") renderAgentActivity();
   const count = state.turns.length;
   setStatus(count === 1 ? "1 turn from Agent Store." : `${count} turns from Agent Store.`);
 }
@@ -346,6 +362,168 @@ function renderTrace(resetScroll = false) {
   renderTraceLane(pipelineEvents, pipeline, resetScroll);
 }
 
+function groupAgentEvents(events, idField) {
+  const groups = new Map();
+  let legacyRequest;
+  for (const [index, event] of events.entries()) {
+    const id = event.detail[idField];
+    let key = id == null ? `${event.action}:${event.at}:${index}` : `id:${id}`;
+    if (id == null && idField === "requestId") {
+      if (modelRequestActions.has(event.action)) {
+        legacyRequest = legacyRequest === undefined ? key : null;
+      } else if (modelResultActions.has(event.action)) {
+        key = legacyRequest ?? key;
+        legacyRequest = undefined;
+      }
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(event);
+  }
+  return groups;
+}
+
+function agentEventStatus(events) {
+  const latest = events.at(-1);
+  const outcome = latest.detail.status ?? latest.detail.error;
+  const expressedOutcome = latest.action.endsWith(" completed") ? "completed"
+    : latest.action.endsWith(" failed") ? "failed" : null;
+  const parts = [typeof outcome === "number" ? `HTTP ${outcome}` : outcome ?? expressedOutcome];
+  if (Number.isFinite(latest.detail.durationMs)) parts.push(`${latest.detail.durationMs} ms`);
+  return parts.filter((part) => part != null).join(" · ");
+}
+
+function renderAgentActivity(reset = false) {
+  const runtimeEvents = traceEvents.filter(({action}) => action.startsWith("Run turn "));
+  const modelEvents = traceEvents.filter(({component}) => component === "Model");
+  const toolEvents = traceEvents.filter(({component}) => component === "Tool");
+  const nativeEvents = traceEvents.filter(({component, action}) => !action.startsWith("Run turn ")
+    && (component === "Runtime" || runtimeMetadata.has(component.toLowerCase())));
+  const latestRun = runtimeEvents.at(-1);
+  const runtimeID = latestRun?.component ?? traceEvents.find(({detail}) => typeof detail.runtime === "string")?.detail.runtime
+    ?? nativeEvents.find(({component}) => component !== "Runtime")?.component;
+  const runtimeInfo = runtimeMetadata.get(runtimeID?.toLowerCase());
+  const startedAt = traceEvents[0]?.at;
+  const snapshot = JSON.stringify([activeTraceTurn, startedAt, runtimeID, runtimeInfo, runtimeEvents, modelEvents, toolEvents, nativeEvents]);
+  if (!reset && snapshot === agentSnapshot) return;
+  agentSnapshot = snapshot;
+  agentEmpty.hidden = runtimeEvents.length + modelEvents.length + toolEvents.length + nativeEvents.length > 0;
+  if (!agentEmpty.hidden) {
+    agentActivity.replaceChildren();
+    return;
+  }
+
+  const focusedKey = agentActivity.contains(document.activeElement)
+    ? document.activeElement.closest("details")?.dataset.activityKey : undefined;
+  const expanded = new Set(reset ? [] : Array.from(agentActivity.querySelectorAll("details[open]"),
+    (card) => card.dataset.activityKey));
+  const scrollTop = reset ? 0 : agentView.scrollTop;
+  let focusedSummary;
+  const fragment = document.createDocumentFragment();
+  const actor = runtimeInfo?.label ?? runtimeID;
+  const mode = latestRun?.detail.provider ?? modelEvents.find(({detail}) => detail.mode)?.detail.mode;
+
+  function section(title, empty) {
+    const block = document.createElement("section");
+    block.className = "agent-section";
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+    block.append(heading);
+    if (empty) {
+      const message = document.createElement("p");
+      message.textContent = empty;
+      block.append(message);
+    }
+    fragment.append(block);
+    return block;
+  }
+
+  function card(block, key, title, meta, entries) {
+    const details = document.createElement("details");
+    details.className = "agent-card";
+    details.dataset.activityKey = key;
+    details.open = expanded.has(key);
+    const summary = document.createElement("summary");
+    summary.textContent = title;
+    if (meta) {
+      const label = document.createElement("span");
+      label.className = "agent-meta";
+      label.textContent = ` ${meta}`;
+      summary.append(label);
+    }
+    details.append(summary);
+    for (const {heading, payload} of entries) {
+      const panel = document.createElement("div");
+      panel.className = "agent-payload";
+      const title = document.createElement("h4");
+      title.textContent = heading;
+      const body = document.createElement("pre");
+      body.tabIndex = 0;
+      body.textContent = JSON.stringify(payload, null, 2);
+      panel.append(title, body);
+      details.append(panel);
+    }
+    block.append(details);
+    if (key === focusedKey) focusedSummary = summary;
+  }
+
+  const runtimeSection = section("Runtime", actor ? null : "No runtime recorded for this turn.");
+  if (actor) {
+    const info = [mode === "demo" ? "Local stub" : mode === "live" ? "OpenAI" : mode];
+    if (runtimeEvents.length) info.push(agentEventStatus(runtimeEvents));
+    card(runtimeSection, "runtime", actor, info.filter(Boolean).join(" · "),
+      runtimeEvents.map(({action, detail}) => ({heading: action, payload: detail})));
+  }
+
+  const calls = [];
+  for (const [key, events] of groupAgentEvents(modelEvents, "requestId")) {
+    const model = events.find(({detail}) => detail.model)?.detail.model
+      ?? events.find(({detail}) => detail.payload?.model)?.detail.payload.model;
+    const stub = events.some(({action, detail}) => action.startsWith("demo.") || detail.mode === "stub");
+    calls.push({key: `model:${key}`, title: `Model · ${model ?? (stub ? "Local stub" : events[0].action)}`, events});
+  }
+
+  for (const [key, events] of groupAgentEvents(toolEvents, "callId")) {
+    const tool = events.find(({detail}) => detail.name)?.detail.name;
+    calls.push({key: `tool:${key}`, title: `Tool · ${tool ?? events[0].action}`, events});
+  }
+
+  for (const [index, event] of nativeEvents.entries()) {
+    calls.push({key: `native:${event.at}:${index}`, title: `Runtime · ${event.action}`, events: [event]});
+  }
+
+  const sequence = section("Calls", calls.length ? null : "No model, tool, or adapter calls recorded for this turn.");
+  calls.sort((left, right) => left.events[0].at - right.events[0].at);
+  for (const {key, title, events} of calls) {
+    const elapsed = events[0].at - startedAt;
+    const meta = [actor, `+${elapsed} ms`, agentEventStatus(events)].filter(Boolean).join(" · ");
+    card(sequence, key, title, meta, events.map(({action, detail}) => ({
+      heading: action === "tool.call" ? "Arguments" : action === "tool.result" ? "Result" : action,
+      payload: detail,
+    })));
+  }
+  if (calls.length && !toolEvents.length) {
+    const empty = document.createElement("p");
+    empty.textContent = "No tool calls recorded for this turn.";
+    sequence.append(empty);
+  }
+
+  const definitions = modelEvents.find(({detail}) => Array.isArray(detail.payload?.tools))?.detail.payload.tools;
+  const configuredTools = runtimeInfo?.tools;
+  const tools = definitions ?? configuredTools?.filter(({providers}) => !providers || providers.includes(mode));
+  if (tools) {
+    const inventory = section(definitions ? "Tools offered to the model" : "Configured tools",
+      tools.length ? null : "No tools listed for this mode.");
+    for (const tool of tools) {
+      const name = tool.function?.name ?? tool.name;
+      if (name) card(inventory, `inventory:${name}`, name, null, [{heading: "Definition", payload: tool}]);
+    }
+  }
+
+  agentActivity.replaceChildren(fragment);
+  agentView.scrollTop = scrollTop;
+  focusedSummary?.focus({preventScroll: true});
+}
+
 function renderTraceTurnTabs(turnNumbers) {
   const snapshot = `${activeTraceTurn}/${turnNumbers.join(",")}`;
   if (snapshot === traceTabSnapshot) return;
@@ -393,6 +571,8 @@ function renderTraceTurn() {
     traceStatus.textContent = loading ? "Loading…" : `${events.length} ${events.length === 1 ? "event" : "events"} · Recording`;
     traceEmpty.textContent = loading ? "Loading events…" : activeTraceTurn === null
       ? "No history events recorded yet." : "No events recorded for this turn yet.";
+    agentEmpty.textContent = activeTraceTurn === null ? "Select a turn to see agent activity."
+      : loading ? "Loading agent activity…" : "No agent activity recorded for this turn.";
   }
   if (!changedTurn && snapshot === traceSnapshot) return;
   displayedTraceTurn = activeTraceTurn;
@@ -407,7 +587,8 @@ function renderTraceTurn() {
     selectedTrace = traceEvents.find((event) => JSON.stringify(event) === selected);
     renderTraceDetail();
   }
-  renderTrace(changedTurn);
+  if (traceMode === "agent") renderAgentActivity(changedTurn);
+  else renderTrace(changedTurn);
 }
 
 function selectTraceTurn(turn) {
@@ -421,6 +602,14 @@ function selectTraceTab(tab) {
   for (const traceTab of traceTabs) {
     traceTab.setAttribute("aria-selected", String(traceTab === tab));
     traceTab.tabIndex = traceTab === tab ? 0 : -1;
+  }
+  const agent = traceMode === "agent";
+  traceView.hidden = agent;
+  traceDetailsSection.hidden = agent;
+  agentView.hidden = !agent;
+  if (agent) {
+    renderAgentActivity();
+    return;
   }
   traceView.setAttribute("aria-labelledby", tab.id);
   traceTimeLabel.textContent = traceMode === "timeline" ? "Elapsed" : "Local time";
@@ -455,6 +644,7 @@ function refreshTrace() {
       traceStatus.textContent = "Connection lost · Retrying";
       traceStatus.classList.add("error");
       traceEmpty.textContent = "Waiting for the trace endpoint…";
+      if (activeTraceTurn !== null) agentEmpty.textContent = "Waiting for the trace endpoint…";
     })
     .finally(() => {
       if (traceRequest === request) traceRequest = null;
@@ -488,8 +678,10 @@ for (const [index, tab] of traceTabs.entries()) {
   tab.addEventListener("keydown", (event) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
+    const direction = event.key === "ArrowLeft" ? -1 : 1;
     const next = event.key === "Home" ? traceTabs[0]
-      : event.key === "End" ? traceTabs.at(-1) : traceTabs[1 - index];
+      : event.key === "End" ? traceTabs.at(-1)
+        : traceTabs[(index + direction + traceTabs.length) % traceTabs.length];
     selectTraceTab(next);
     next.focus();
   });

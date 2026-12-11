@@ -313,9 +313,15 @@ The contract uses loopback ports 18910 and 18911 by default. Set
 By default the contract runs nanobot. Add the [installed runtimes](../examples/README.md#runtime-setup)
 with repeatable `--runtime NAME=EXECUTABLE` flags. Use `--only NAME` to
 select one runtime. Each runtime gets a separate Kafka topic and conversation.
+`--switch-runtimes` takes all five external runtime mappings and switches
+among all six runtimes in a single browser conversation. It restarts the
+demo and Agent Store halfway through and checks that each runtime receives
+the shared context and that every stored turn identifies its runtime.
 
 The browser sends two messages and waits for the external worker to commit
 both turns. The fixture removes its Redis stream, restarts Agent Store and
 the demo, and verifies both turns with the cache still empty. A third
-message must receive a reply based on the restored transcript. The model is
-a local stub. The browser dependency is used only by this explicit command.
+message must receive a reply based on the restored transcript. The model runs
+locally. The nanobot contract uses a local OpenAI-compatible fixture to check
+server-managed model settings after restart. The browser dependency is used
+only by this explicit command.

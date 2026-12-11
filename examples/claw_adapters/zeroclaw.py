@@ -11,6 +11,39 @@ from uuid import uuid4
 from .stub_model import openai_stub
 
 
+NATIVE_ACTIONS = {
+    ("provider", "send"): "Submit model request",
+    ("provider", "receive"): "Receive model response",
+    ("agent", "complete"): "Complete native turn",
+}
+
+
+def _observe_runtime(path, trace):
+    if trace is None:
+        return
+    try:
+        with path.open(encoding="utf-8") as events:
+            for line in events:
+                try:
+                    event = json.loads(line).get("event")
+                except (AttributeError, ValueError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                category, action = event.get("category"), event.get("action")
+                if not isinstance(category, str) or not isinstance(action, str):
+                    continue
+                label = NATIVE_ACTIONS.get((category, action))
+                if label:
+                    detail = {"source": "native runtime trace"}
+                    if event.get("outcome") in ("success", "error"):
+                        detail["outcome"] = event["outcome"]
+                    trace("ZeroClaw", label, detail)
+    except (OSError, UnicodeError):
+        # Tracing is optional. A missing trace cannot invalidate a completed turn.
+        pass
+
+
 def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
     binary = which(executable)
     if binary is None:
@@ -59,6 +92,7 @@ risk_profile = "demo"
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError("ZeroClaw did not complete the demo turn") from error
+        _observe_runtime(config / "data" / "state" / "runtime-trace.jsonl", trace)
 
     reply = completed.stdout.strip()
     if completed.returncode != 0 or not reply:

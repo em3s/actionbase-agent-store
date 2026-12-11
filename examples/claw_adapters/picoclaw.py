@@ -107,5 +107,12 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
         reply = messages[-1]
         if f"\n🦞 {reply['content']}\n".encode() not in result.stdout:
             raise RuntimeError("PicoClaw console output differs from the persisted reply.")
+        if trace is not None:
+            trace("PicoClaw", "Persist native session", {
+                "source": "native session transcript",
+                "outcome": "success",
+                "restoredMessages": len(history),
+                "appendedMessages": 2,
+            })
 
     return f"picoclaw:{uuid4()}", {"messages": [user, reply]}

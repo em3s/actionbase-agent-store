@@ -36,12 +36,14 @@ class DemoTrace:
         preview = json.dumps(detail, ensure_ascii=False, default=lambda _: "[unsupported value]")
         if self.secret:
             preview = preview.replace(json.dumps(self.secret, ensure_ascii=False)[1:-1], "[redacted]")
+        safe_detail = json.loads(preview)
+        if len(preview) > 16_000:
+            trace_keys = {"requestId", "callId", "name", "model", "status", "mode", "durationMs"}
+            safe_detail = {key: safe_detail[key] for key in trace_keys & safe_detail.keys()}
+            safe_detail.update(preview=preview[:16_000], truncated=True)
         event = {
             "at": int(time() * 1000), "component": component, "action": action,
-            "memberId": self.member, "detail": (
-                json.loads(preview) if len(preview) <= 16_000
-                else {"preview": preview[:16_000], "truncated": True}
-            ),
+            "memberId": self.member, "detail": safe_detail,
         }
         if event_id:
             event["eventId"] = event_id

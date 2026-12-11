@@ -6,12 +6,36 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import UUID
 
 from .stub_model import openai_stub
 
 
 def run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict]:
+    """Record the lifecycle of the real runtime invocation."""
+    started = monotonic()
+    if trace is not None:
+        trace("Runtime", "Adapter started", {"runtime": "OpenClaw"})
+    try:
+        event_id, payload, observed = _run_turn(
+            message, turns, executable, provider=provider, trace=trace,
+        )
+    except Exception:
+        if trace is not None:
+            trace("Runtime", "Adapter failed", {
+                "runtime": "OpenClaw", "durationMs": round((monotonic() - started) * 1000),
+            })
+        raise
+    if trace is not None:
+        trace("Runtime", "Adapter completed", {
+            "runtime": "OpenClaw", "durationMs": round((monotonic() - started) * 1000),
+            **observed,
+        })
+    return event_id, payload
+
+
+def _run_turn(message: str, turns: list[dict], executable: str, *, provider=None, trace=None) -> tuple[str, dict, dict]:
     """Return the runtime turn ID and message pair to persist in Agent Store."""
     command = shutil.which(executable)
     if command is None:
@@ -92,7 +116,15 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
     except (KeyError, TypeError, ValueError) as failure:
         raise RuntimeError("OpenClaw did not return a valid local turn") from failure
 
+    observed = {}
+    assistant_turns = response.get("assistantTurns")
+    if type(assistant_turns) is int and assistant_turns >= 0:
+        observed["assistantTurns"] = assistant_turns
+    tools = response.get("toolSummary")
+    calls = tools.get("calls") if isinstance(tools, dict) else None
+    if type(calls) is int and calls >= 0:
+        observed["toolCalls"] = calls
     return f"openclaw:{session_id}", {"messages": [
         {"role": "user", "content": message},
         {"role": "assistant", "content": assistant},
-    ]}
+    ]}, observed

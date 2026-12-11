@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["nanobot-ai==0.5.0"]
+# dependencies = ["markdown-it-py==4.3.0", "nanobot-ai==0.5.0"]
 # ///
 """Run a localhost chat demo using configured agent runtimes and Agent Store."""
 
@@ -17,6 +17,7 @@ from shutil import which
 from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 from threading import Lock
+from time import monotonic
 from urllib.error import URLError
 from uuid import uuid4
 
@@ -26,11 +27,13 @@ from nanobot.agent.context import ContextBuilder
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.config.schema import Config
-from nanobot.providers.base import LLMResponse
+from nanobot.providers.base import LLMResponse, ToolCallRequest, parse_tool_arguments
 from nanobot.session.manager import Session, SessionManager
 
+from demo_markdown import format_history
 from nanobot_turn import DemoModel, request
 from demo_trace import DemoTrace
+from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE
 from claw_adapters.provider import LiveProvider, ModelError
 
 
@@ -39,10 +42,11 @@ ASSETS = {
     "/demo.css": ("demo.css", "text/css; charset=utf-8"),
     "/demo.js": ("demo.js", "text/javascript; charset=utf-8"),
 }
-WINDOW_SIZE = 20
 MAX_MESSAGE = 2000
 MAX_REQUEST = 16_384
 SESSION_KEY = "web:demo"
+MAX_TOOL_ROUNDS = 2
+MAX_CALLS_PER_ROUND = 4
 RUNTIME_NAMES = {
     "nanobot": "nanobot",
     "openclaw": "OpenClaw",
@@ -53,6 +57,41 @@ RUNTIME_NAMES = {
 }
 
 
+def chat_messages(messages, current):
+    """Project the runtime transcript onto the demo's public chat protocol."""
+    conversation = []
+    for message in messages:
+        role = message["role"]
+        if role in {"user", "assistant", "tool"}:
+            row = {"role": role, "content": message.get("content")}
+            if role == "assistant" and message.get("tool_calls"):
+                row["tool_calls"] = message["tool_calls"]
+            if role == "tool":
+                row["tool_call_id"] = message["tool_call_id"]
+            conversation.append(row)
+    for row in reversed(conversation):
+        if row["role"] == "user":
+            row["content"] = current
+            return conversation
+    raise ModelError("nanobot did not pass the current user message.")
+
+
+def model_tool_calls(calls):
+    try:
+        parsed = [
+            ToolCallRequest(row["id"], row["function"]["name"],
+                            parse_tool_arguments(row["function"]["arguments"]))
+            for row in calls if row["type"] == "function"
+        ]
+    except (KeyError, TypeError, ValueError):
+        raise ModelError("The model API returned an invalid tool call.") from None
+    if (len(parsed) != len(calls) or len(parsed) > MAX_CALLS_PER_ROUND
+            or any(not call.has_valid_name() or not isinstance(call.id, str) or not call.id for call in parsed)
+            or len({call.id for call in parsed}) != len(parsed)):
+        raise ModelError("The model API returned invalid tool calls.")
+    return parsed
+
+
 class WebDemoModel(DemoModel):
     def __init__(self, message, provider=None, trace=None):
         super().__init__(provider_name="demo")
@@ -60,29 +99,45 @@ class WebDemoModel(DemoModel):
         self.provider = provider
         self.trace = trace
         self.failure = None
+        self.tool_rounds = 0
+        self.tool_ids = set()
 
     async def chat(self, messages, **kwargs):
-        if self.provider:
-            # This text-only demo sends chat messages, without runtime workspace metadata.
-            conversation = [{"role": item["role"], "content": item["content"]}
-                            for item in messages if item.get("role") in {"user", "assistant"}]
-            try:
-                if not conversation or conversation[-1]["role"] != "user":
-                    raise ModelError("nanobot did not pass the current user message.")
-                conversation[-1]["content"] = self.message
-                reply = await asyncio.to_thread(self.provider.complete, conversation, trace=self.trace)
-            except ModelError as error:
-                self.failure = error
-                raise
-            return LLMResponse(content=reply)
+        try:
+            conversation = chat_messages(messages, self.message)
+            if self.provider:
+                tools = kwargs.get("tools", []) if self.tool_rounds < MAX_TOOL_ROUNDS else []
+                response = await asyncio.to_thread(self.provider.chat, conversation, tools=tools, trace=self.trace)
+                calls = model_tool_calls(response["toolCalls"])
+                if calls:
+                    call_ids = {call.id for call in calls}
+                    if self.tool_ids & call_ids:
+                        raise ModelError("The model API reused a tool call ID.")
+                    if any(self.provider.api_key in json.dumps(call.arguments, ensure_ascii=False) for call in calls):
+                        raise ModelError("The model API returned a tool call containing the credential.")
+                    self.tool_ids.update(call_ids)
+                    self.tool_rounds += 1
+                return LLMResponse(content=response["content"], tool_calls=calls,
+                                   finish_reason=response["finishReason"])
+        except ModelError as error:
+            self.failure = error
+            raise
+
+        started = monotonic()
+        observation = {"mode": "demo", "model": "demo-model", "requestId": uuid4().hex}
         if self.trace:
-            self.trace("Model", "demo.request", {"messages": messages})
-        prompts = [message["content"] for message in messages if message["role"] == "user"]
+            self.trace("Model", "Request completion", {
+                **observation, "payload": {"model": "demo-model", "messages": conversation},
+            })
+        prompts = [row["content"] for row in conversation if row["role"] == "user"]
         reply = f"You said: {self.message}"
         if len(prompts) > 1:
             reply += f"\n\nPrevious message: {prompts[-2]}"
         if self.trace:
-            self.trace("Model", "demo.response", {"content": reply})
+            self.trace("Model", "Completion received", {
+                **observation, "payload": {"content": reply, "toolCalls": []},
+                "durationMs": round((monotonic() - started) * 1000),
+            })
         return LLMResponse(content=reply)
 
 
@@ -102,15 +157,25 @@ async def run_nanobot(message, turns, provider=None, trace=None):
 
         config = Config()
         config.agents.defaults.workspace = str(workspace)
-        config.agents.defaults.model = "demo-model"
+        config.agents.defaults.model = provider.model if provider else "demo-model"
+        config.agents.defaults.max_tool_iterations = MAX_TOOL_ROUNDS + 1
+        config.agents.defaults.langfuse_enabled = False
         model = WebDemoModel(message, provider, trace)
+        tools = ToolRegistry()
         loop = AgentLoop.from_config(
             config,
             context_builder=ContextBuilder(workspace),
             provider=model,
-            tool_registry=ToolRegistry(),
+            tool_registry=tools,
             session_manager=sessions,
+            hooks=[ToolTrace(trace)] if trace else None,
         )
+        # The normal runtime registers built-ins during assembly. Before starting
+        # this demo loop, leave only the read-only demo tool in the registry.
+        for name in list(tools.tool_names):
+            tools.unregister(name)
+        if provider:
+            tools.register(ConversationStats(turns))
         async with Nanobot(loop) as bot:
             async def capture_turn(event: SessionTurnPersisted):
                 if event.context.session_key != SESSION_KEY:
@@ -118,11 +183,15 @@ async def run_nanobot(message, turns, provider=None, trace=None):
                 snapshot = await bot.sessions.get(SESSION_KEY)
                 if snapshot is None:
                     return
-                pair = [
-                    {"role": item["role"], "content": item["content"]}
-                    for item in snapshot.messages[-2:]
-                ]
-                if [item["role"] for item in pair] == ["user", "assistant"]:
+                latest_user = next((row for row in reversed(snapshot.messages) if row["role"] == "user"), None)
+                last = snapshot.messages[-1] if snapshot.messages else {}
+                if (latest_user and latest_user["content"] == message
+                        and last.get("role") == "assistant" and not last.get("tool_calls")
+                        and isinstance(last.get("content"), str) and last["content"].strip()):
+                    pair = [
+                        {"role": "user", "content": message},
+                        {"role": "assistant", "content": last["content"]},
+                    ]
                     captured.append((f"nanobot:{event.turn_id}", {"messages": pair}))
 
             unsubscribe = bot.runtime.on_session_turn_persisted(capture_turn)
@@ -175,7 +244,7 @@ class Conversation:
             return {
                 "memberId": str(self.member_id),
                 "throughTurn": self.through_turn,
-                "turns": self.read_window(),
+                "turns": format_history(self.read_window()),
                 "defaultProvider": "live" if live_enabled else "demo",
                 "providerModes": [
                     {"id": "live", "label": "OpenAI", "enabled": live_enabled},
@@ -183,7 +252,17 @@ class Conversation:
                 ],
                 "runtimes": [
                     {"id": name, "label": label, "liveEnabled": live_enabled,
-                     "enabled": name == "nanobot" or name in self.external_runtimes}
+                     "enabled": name == "nanobot" or name in self.external_runtimes,
+                     "models": {
+                         "demo": "claude-sonnet-4-6" if name == "nanoclaw" else "demo-model",
+                         "live": self.provider.model if live_enabled else None,
+                     },
+                     "tools": [{
+                         "name": ConversationStats.name,
+                         "description": ConversationStats.description,
+                         "parameters": ConversationStats.parameters,
+                         "providers": ["live"],
+                     }] if name == "nanobot" and live_enabled else []}
                     for name, label in RUNTIME_NAMES.items()
                 ],
             }

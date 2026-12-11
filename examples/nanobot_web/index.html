@@ -64,6 +64,7 @@
           <div class="trace-tabs" role="tablist" aria-label="Trace view">
             <button type="button" id="timeline-tab" role="tab" aria-selected="true" aria-controls="trace-view" data-view="timeline">Timeline</button>
             <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
+            <button type="button" id="agent-tab" role="tab" aria-selected="false" aria-controls="agent-view" tabindex="-1" data-view="agent">Agent &amp; tools</button>
           </div>
           <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
             <div class="trace-columns" aria-hidden="true">
@@ -84,11 +85,15 @@
             </div>
             <p id="trace-empty" class="trace-empty" role="status">Loading events…</p>
           </div>
-          <section class="trace-detail" aria-labelledby="trace-detail-label">
+          <section class="trace-detail" id="trace-data" aria-labelledby="trace-detail-label">
             <h3 id="trace-detail-label">Event details</h3>
             <p id="trace-detail-empty">Select an event to inspect its payload.</p>
             <pre id="trace-detail" tabindex="0" hidden></pre>
           </section>
+          <div id="agent-view" role="tabpanel" aria-labelledby="agent-tab" hidden>
+            <p id="agent-empty" class="trace-empty" role="status">Select a turn to see agent activity.</p>
+            <div id="agent-activity"></div>
+          </div>
         </div>
       </aside>
     </div>

@@ -8,9 +8,32 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 
 def run_turn(message, turns, executable, *, provider=None, trace=None):
+    """Record the lifecycle of the real runtime invocation."""
+    started = monotonic()
+    if trace is not None:
+        trace("Runtime", "Adapter started", {"runtime": "Hermes"})
+    try:
+        event_id, payload = _run_turn(
+            message, turns, executable, provider=provider, trace=trace,
+        )
+    except Exception:
+        if trace is not None:
+            trace("Runtime", "Adapter failed", {
+                "runtime": "Hermes", "durationMs": round((monotonic() - started) * 1000),
+            })
+        raise
+    if trace is not None:
+        trace("Runtime", "Adapter completed", {
+            "runtime": "Hermes", "durationMs": round((monotonic() - started) * 1000),
+        })
+    return event_id, payload
+
+
+def _run_turn(message, turns, executable, *, provider=None, trace=None):
     from .stub_model import openai_stub
 
     python = shutil.which(executable)

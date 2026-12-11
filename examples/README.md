@@ -69,6 +69,8 @@ umask. Embedded workers use the server's setting.
 
 **Timeline** shows elapsed time. **Logs** shows wall-clock timestamps.
 Both views separate the request path from the data pipeline.
+**Agent & tools** shows the runtime that handled the turn, its model calls,
+and recorded tool calls. Expand a call to inspect its arguments and result.
 The inspector keeps tabs for the last 100 turns. **History** shows
 standalone reads such as **Reload history**.
 Select a row to inspect the payload or details observed at that step.
@@ -99,6 +101,11 @@ OpenAI is the default when the server has a key. To override the
 `gpt-5.4-mini` model or the `https://api.openai.com/v1` endpoint, set
 `ACTIONBASE_DEMO_MODEL` or `ACTIONBASE_DEMO_API_BASE` in the server environment.
 Select **Local stub** to run an offline turn.
+
+With nanobot and OpenAI selected, try “Use the conversation statistics
+tool to summarize the last three turns.” The read-only tool counts messages
+in the context already loaded for the turn. The other demo runtime profiles
+run with tools disabled.
 
 The [browser contract](../contracts/README.md#optional-browser-contract)
 accepts the same runtime flags and verifies that each runtime can continue

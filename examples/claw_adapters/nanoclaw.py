@@ -66,6 +66,11 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
     command = [docker, "run", "--rm", "--pull=never", "--network=none", "--name", name, "-i", image]
     payload = {"message": message, "history": history, "live": provider is not None}
     environment = {key: os.environ[key] for key in DOCKER_ENV if key in os.environ}
+    if trace is not None:
+        trace("NanoClaw", "Start isolated runner", {
+            "historyMessages": len(history),
+            "transport": "SQLite mailbox",
+        })
     try:
         if provider is not None:
             output = _run_live(command, payload, provider, trace, environment)
@@ -75,10 +80,9 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
                 text=True, timeout=40, check=True, env=environment,
             )
             output = json.loads(result.stdout)
-            for call in output.get("modelCalls", []):
-                trace_event(trace, "stub", "Request completion",
-                            payload=[*history, {"role": "user", "content": message}])
-                trace_event(trace, "stub", "Completion received", status=200, payload=call)
+            for reply in output.get("modelCalls", []):
+                trace_event(trace, "stub", "Handle local Anthropic Messages request",
+                            method="POST", path="/v1/messages", status=200, payload=reply)
     except subprocess.CalledProcessError:
         raise RuntimeError("NanoClaw failed; check that its demo image is built") from None
     except (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError):
@@ -86,7 +90,10 @@ def run_turn(message: str, turns: list[dict], executable: str, *, provider=None,
             subprocess.run([docker, "rm", "--force", name], capture_output=True, timeout=5, env=environment)
         raise
 
-    return f"nanoclaw:{output['inReplyTo']}", {"messages": [
+    event_id = f"nanoclaw:{output['inReplyTo']}"
+    if trace is not None:
+        trace("NanoClaw", "Read completed mailbox reply", {"eventId": event_id})
+    return event_id, {"messages": [
         {"role": "user", "content": message},
         {"role": "assistant", "content": html.unescape(output["text"])},
     ]}

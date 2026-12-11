@@ -4,9 +4,11 @@ from dataclasses import dataclass, field
 from http.client import HTTPException
 import json
 import os
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -30,20 +32,28 @@ def trace_event(trace, mode, operation, **detail):
         trace("Model", operation, {"mode": mode, **detail})
 
 
-def _completion_text(body):
+def _chat_completion(data):
     try:
-        text = body["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        raise ModelError("The model API did not return a text completion.") from None
-    if not isinstance(text, str) or not text.strip():
+        response = json.loads(data)
+        choice = response["choices"][0]
+        message = choice["message"]
+        content = message.get("content")
+        tool_calls = message.get("tool_calls") or []
+        finish_reason = choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise ModelError("The model API returned an invalid completion.") from None
+    if content is not None and not isinstance(content, str):
         raise ModelError("The model API did not return a text completion.")
-    return text
+    if not isinstance(tool_calls, list) or not isinstance(finish_reason, str):
+        raise ModelError("The model API returned an invalid completion.")
+    if not tool_calls and not (content and content.strip()):
+        raise ModelError("The model API did not return a text completion.")
+    return {"content": content, "toolCalls": tool_calls, "finishReason": finish_reason,
+            "model": response.get("model"), "usage": response.get("usage")}
 
 
-def _parse_completion(data, stream):
+def _parse_stream(data):
     try:
-        if not stream:
-            return _completion_text(json.loads(data))
         chunks = []
         for line in data.splitlines():
             if not line.startswith(b"data:"):
@@ -115,11 +125,29 @@ class LiveProvider:
         _, _, reply = self.request(messages, stream=False, trace=trace)
         return reply
 
+    def chat(self, messages, *, tools, trace=None):
+        _, _, completion = self._request(messages, stream=False, tools=tools, trace=trace)
+        return completion
+
     def request(self, messages, *, stream, include_usage=False, trace=None):
+        content_type, data, completion = self._request(
+            messages, stream=stream, include_usage=include_usage, trace=trace,
+        )
+        return content_type, data, completion["content"]
+
+    def _request(self, messages, *, stream, include_usage=False, tools=None, trace=None):
         body = {"model": self.model, "messages": messages, "stream": stream}
         if stream and include_usage:
             body["stream_options"] = {"include_usage": True}
-        trace_event(trace, "live", "Request completion", payload=_redact(body, self.api_key))
+        if tools:
+            body["tools"] = tools
+        request_id = uuid4().hex
+        started = monotonic()
+
+        def observe(action, **detail):
+            trace_event(trace, "live", action, model=self.model, requestId=request_id, **detail)
+
+        observe("Request completion", payload=_redact(body, self.api_key))
         url = self.api_base if self.api_base.endswith(COMPLETIONS_PATH) else self.api_base + COMPLETIONS_PATH
         request = Request(
             url,
@@ -133,23 +161,28 @@ class LiveProvider:
                 status = response.status
             if len(data) > MAX_RESPONSE_BYTES:
                 raise ModelError("The model API response exceeded the demo limit.")
-            reply = _parse_completion(data, stream)
+            completion = {"content": _parse_stream(data)} if stream else _chat_completion(data)
+            if not tools and completion.get("toolCalls"):
+                raise ModelError("The model API returned an unrequested tool call.")
             # The runtime receives the provider body. Fail the turn if the provider
             # returned bearer material, including text split across streaming deltas.
             escaped_key = json.dumps(self.api_key, ensure_ascii=True)[1:-1].encode()
-            if self.api_key in reply or self.api_key.encode() in data or escaped_key in data:
+            if (self.api_key in (completion["content"] or "")
+                    or self.api_key.encode() in data or escaped_key in data
+                    or self.api_key in json.dumps(completion, ensure_ascii=False)):
                 raise ModelError("The model API returned a response containing the credential.")
         except HTTPError as error:
             status = error.code
             error.close()
-            trace_event(trace, "live", "Completion failed", status=status)
+            observe("Completion failed", status=status, durationMs=round((monotonic() - started) * 1000))
             raise ModelError(f"The model API returned HTTP {status}.") from None
         except (URLError, HTTPException, TimeoutError, OSError, ValueError):
-            trace_event(trace, "live", "Completion failed")
+            observe("Completion failed", durationMs=round((monotonic() - started) * 1000))
             raise ModelError("Could not reach the model API.") from None
         except ModelError:
-            trace_event(trace, "live", "Completion failed")
+            observe("Completion failed", durationMs=round((monotonic() - started) * 1000))
             raise
-        trace_event(trace, "live", "Completion received", status=status, payload=_redact(reply, self.api_key))
+        observe("Completion received", status=status, durationMs=round((monotonic() - started) * 1000),
+                payload=_redact(completion, self.api_key))
         content_type = "text/event-stream" if stream else "application/json; charset=utf-8"
-        return content_type, data, reply
+        return content_type, data, completion

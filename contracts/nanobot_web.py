@@ -152,7 +152,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
     def transcript(self, page, messages):
         browser_expect(page.locator("#member")).to_have_text(f"Member {self.member}", timeout=45_000)
         if messages:
-            browser_expect(page.locator(".message-body")).to_have_text(list(messages), timeout=45_000)
+            browser_expect(page.locator(".message-body")).to_have_text(list(messages), timeout=45_000, use_inner_text=True)
         else:
             browser_expect(page.locator(".message-body")).to_have_count(0)
 
@@ -213,13 +213,75 @@ class NanobotBrowserContract(ExternalWorkerContract):
         browser_expect(page.get_by_role("tab", name="History", exact=True)).to_have_attribute("aria-selected", "true")
         eventually("the refreshed history comes from SlateDB", lambda: has_source(0, 2))
 
-    def submit(self, page, pair, previous=(), *, provider="demo"):
-        page.locator("#runtime").select_option(self.runtime)
+    def submit(self, page, pair, previous=(), *, provider="demo", runtime=None):
+        runtime = runtime or self.runtime
+        page.locator("#runtime").select_option(runtime)
         page.locator("#provider").select_option(provider)
         page.locator("#message").fill(pair[0])
         page.locator("#message").press("Enter")
         self.transcript(page, (*previous, *pair))
-        browser_expect(page.locator(".message-author").last).to_have_text(RUNTIME_LABELS[self.runtime])
+        browser_expect(page.locator(".message-author").last).to_have_text(RUNTIME_LABELS[runtime])
+
+    def run_switching(self):
+        runtimes = tuple(RUNTIME_LABELS)
+        prompts = (
+            "Remember the green comet.",
+            "What did I ask you to remember?",
+            "What was my last question?",
+            "Read back my latest question.",
+            "Can you recall the previous prompt?",
+            "Name the prompt I just sent.",
+        )
+        pairs = []
+        for index, prompt in enumerate(prompts):
+            reply = f"You said: {prompt}"
+            if index:
+                reply += f"\n\nPrevious message: {prompts[index - 1]}"
+            pairs.append((prompt, reply))
+
+        def messages_through(count):
+            return tuple(message for pair in pairs[:count] for message in pair)
+
+        def send_turns(page, start, stop, worker):
+            for index in range(start, stop):
+                self.submit(page, pairs[index], messages_through(index), runtime=runtimes[index])
+                self.wait_offset(index + 1, worker)
+
+        self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
+        with self.worker(self.token, "runtime-switching", batch_size=16) as (worker, _):
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel=self.browser_channel)
+                try:
+                    page = browser.new_page()
+                    page.set_default_timeout(45_000)
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(str(error)))
+                    with self.process("switching-store-initial", self.initial_group, extra_env=self.external), self.demo(0):
+                        page.goto(self.demo_url, wait_until="domcontentloaded")
+                        self.transcript(page, ())
+                        for runtime in runtimes:
+                            browser_expect(page.locator(f'#runtime option[value="{runtime}"]')).to_be_enabled()
+                        send_turns(page, 0, 3, worker)
+                        expect(self.cache("clear", member=self.member), 1, "remove the test member's Redis stream")
+
+                    with self.process("switching-store-restart", self.initial_group, extra_env=self.external), self.demo(3):
+                        page.reload(wait_until="domcontentloaded")
+                        self.transcript(page, messages_through(3))
+                        expect(self.cache("inspect", member=self.member), {"ttl": -2, "entries": []},
+                               "restored browser history came from SlateDB with an empty Redis cache")
+                        send_turns(page, 3, len(runtimes), worker)
+                        with urlopen(f"{self.demo_url}/api/state", timeout=5) as response:
+                            state = json.load(response)
+                        expect(state["memberId"], str(self.member), "all runtimes use the same member")
+                        expect(state["throughTurn"], len(runtimes), "one conversation cursor")
+                        expect([turn["turn"] for turn in state["turns"]], list(range(1, len(runtimes) + 1)),
+                               "all runtime turns are contiguous")
+                        expect([turn["payload"]["runtime"] for turn in state["turns"]], list(runtimes),
+                               "the persisted turns identify each selected runtime")
+                        expect(errors, [], "browser runtime errors")
+                finally:
+                    browser.close()
+        print(f"Six runtimes preserved one conversation across cold restart ({self.topic})")
 
     def run(self):
         self.kafka("topics", "--create", "--topic", self.topic, "--partitions", "1", "--replication-factor", "1")
@@ -273,7 +335,15 @@ class NanobotBrowserContract(ExternalWorkerContract):
                             self.wait_offset(3, worker)
                             self.verify_trace(page, (FIRST, SECOND, THIRD), requests_from=3)
                             if live:
-                                expect(model_requests, [{
+                                expect(len(model_requests), 1, "one OpenAI completion request")
+                                request = dict(model_requests[0])
+                                tools = request.pop("tools")
+                                expect([(tool["type"], tool["function"]["name"]) for tool in tools],
+                                       [("function", "conversation_stats")], "the only advertised tool")
+                                parameters = tools[0]["function"]["parameters"]
+                                expect((parameters["type"], parameters["additionalProperties"]),
+                                       ("object", False), "closed input schema for the read-only tool")
+                                expect(request, {
                                     "model": "gpt-5.4-mini",
                                     "messages": [
                                         {"role": "user", "content": FIRST[0]},
@@ -283,7 +353,7 @@ class NanobotBrowserContract(ExternalWorkerContract):
                                         {"role": "user", "content": THIRD[0]},
                                     ],
                                     "stream": False,
-                                }], "OpenAI receives the server-configured model and restored context")
+                                }, "OpenAI receives the server-configured model and restored context")
                                 expect(FIXTURE_PROVIDER_KEY in json.dumps(self.trace()), False,
                                        "trace excludes the server API key")
                             expect(errors, [], "browser runtime errors")
@@ -307,6 +377,8 @@ def main():
     parser.add_argument("--runtime", action="append", default=[], metavar="NAME=EXECUTABLE",
                         help="Add a real runtime to the browser test. Repeat to test multiple runtimes.")
     parser.add_argument("--only", choices=tuple(RUNTIME_LABELS), help="Test only this configured runtime.")
+    parser.add_argument("--switch-runtimes", action="store_true",
+                        help="Switch through all six runtimes in one conversation, restarting midway.")
     parser.add_argument("--expire-cache", action="store_true",
                         help="Use a ten-second cache TTL and verify live refresh after natural expiry.")
     parser.add_argument(
@@ -332,18 +404,34 @@ def main():
         runtime_paths[name] = Path(command).absolute()
     if args.only and args.only != "nanobot" and args.only not in runtime_paths:
         parser.error(f"configure {args.only} with --runtime before selecting it")
-    targets = [args.only] if args.only else ["nanobot", *runtime_paths]
+    if args.switch_runtimes:
+        if args.only or args.expire_cache:
+            parser.error("--switch-runtimes is a separate scenario from --only and --expire-cache")
+        missing = set(RUNTIME_LABELS) - {"nanobot", *runtime_paths}
+        if missing:
+            parser.error(f"--switch-runtimes requires a launcher for {', '.join(sorted(missing))}")
+    if args.only:
+        targets = [args.only]
+    elif args.switch_runtimes:
+        targets = ["nanobot"]
+    else:
+        targets = ["nanobot", *runtime_paths]
     for target in targets:
-        logs = Path(tempfile.mkdtemp(prefix=f"agent-store-{target}-browser-contract-"))
+        scenario = "runtime-switching" if args.switch_runtimes else target
+        logs = Path(tempfile.mkdtemp(prefix=f"agent-store-{scenario}-browser-contract-"))
         contract = NanobotBrowserContract(
             args.server.resolve(), args.kafka_bin.resolve(), args.bootstrap,
             args.store_port, args.demo_port, args.browser_channel, target, runtime_paths, logs, args.expire_cache,
         )
         try:
             with patch.dict(os.environ, {"ACTIONBASE_AGENT_STORE_TRACE_FILE": str(logs / "trace.jsonl")}):
-                contract.run()
+                if args.switch_runtimes:
+                    contract.run_switching()
+                else:
+                    contract.run()
         except (AssertionError, KeyError, OSError, ValueError, subprocess.SubprocessError, PlaywrightError) as error:
-            print(f"{RUNTIME_LABELS[target]} browser contract failed: {error}\n"
+            label = "Runtime switching" if args.switch_runtimes else RUNTIME_LABELS[target]
+            print(f"{label} browser contract failed: {error}\n"
                   f"Topic: {contract.topic}\nLogs: {logs}", file=sys.stderr)
             return 1
         print(f"Logs: {logs}")
