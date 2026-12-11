@@ -169,6 +169,33 @@ admission environment variables and the PostgreSQL DSN described above.
 Use `--actionbase-url URL` if the authority listens on a different address
 from `http://127.0.0.1:8080`.
 
+##### Read and replace an agent workspace
+
+With owner/agent bindings, use `GET` or `PUT` on
+`/agent-store/service/v1/owners/{owner}/agents/{agent}/workspace` without a
+query string. The app authorizes the user for that agent and sends the
+agent's configured bearer. The URL identifies one agent.
+
+`GET` takes no body and returns HTTP 200 with `{revision, files}`. For a full
+replacement, send
+the same JSON shape with the current revision and the desired file map.
+That map can contain `AGENTS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, and
+`MEMORY.md`. Omitted entries are removed. An empty string keeps a blank
+file. Limits are 64 KiB of UTF-8 per file and 1,967,104 bytes per JSON body.
+A successful `PUT` returns HTTP 200 with the new snapshot and the revision
+incremented by one.
+
+A stale revision returns HTTP 409 with `status: conflict`. Invalid
+snapshots, including oversized files, return HTTP 400. A body over the
+request limit returns HTTP 413. Both validation responses carry
+`status: not_sent`. Invalid credentials return HTTP 401. If storage returns
+HTTP 503 with `status: unknown`, read the current snapshot before retrying
+the write. Responses use `Cache-Control: no-store`.
+
+Run `uv run --no-env-file contracts/agent_workspace.py --backend both` with
+the disposable Actionbase authority, tokens, and PostgreSQL DSN described
+above.
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from nanobot_checkpoint import MAX_CHAIN_SECONDS, _event_id, checkpoint_attachment
 from repository import RepositoryError
+from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
 from turn_admission import AdmissionError, request_fingerprint
 from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
@@ -31,9 +32,9 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ACTION = r"(?P<action>execute|stop|turns/(?P<request_id>[0-9a-f]{32}))"
-ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/{ACTION}")
-OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/{ACTION}")
+ACTIONS = r"execute|stop|turns/(?P<request_id>[0-9a-f]{32})"
+ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
+OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
 DUMMY_DIGEST = bytes(sha256().digest_size)
 
@@ -328,6 +329,54 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                         del viewers[key]
                 streams.release()
 
+        def read_json(self, maximum):
+            if self.headers.get_content_type() != "application/json" or self.headers.get_all("Transfer-Encoding"):
+                raise ValueError
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", lengths[0]):
+                raise ValueError
+            length = int(lengths[0])
+            if length > maximum:
+                raise OverflowError
+            self.connection.settimeout(10)
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise ValueError
+            return json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+
+        def workspace(self, repository, query):
+            if self.command not in ("GET", "PUT"):
+                return self.respond(405, {"status": "not_sent"})
+            if query or len(self.headers.get_all("Content-Type", [])) > 1:
+                return self.respond(400, {"status": "not_sent"})
+            replacement = None
+            if self.command == "PUT":
+                try:
+                    replacement = decode_workspace(self.read_json(MAX_WORKSPACE_REQUEST))
+                except OverflowError:
+                    return self.respond(413, {"status": "not_sent"})
+                except (OSError, ValueError, RecursionError):
+                    return self.respond(400, {"status": "not_sent"})
+            elif (self.headers.get_all("Transfer-Encoding")
+                  or self.headers.get_all("Content-Length", []) not in ([], ["0"])):
+                return self.respond(400, {"status": "not_sent"})
+            try:
+                if replacement is None:
+                    snapshot = repository.read_workspace()
+                else:
+                    revision, files = replacement
+                    snapshot = repository.replace_workspace({"revision": revision, "files": files})
+                saved_revision, saved_files = decode_workspace(snapshot)
+                if replacement is not None and (saved_revision != revision + 1 or saved_files != files):
+                    raise ValueError
+            except RepositoryError as error:
+                if (replacement is not None and error.status == 409 and not error.delivery_uncertain):
+                    return self.respond(409, {"status": "conflict"})
+                return self.respond(503, {"status": "unknown"})
+            except (OSError, HTTPException, RuntimeError, ValueError, TypeError, KeyError):
+                return self.respond(503, {"status": "unknown"})
+            return self.respond(200, {"revision": saved_revision, "files": saved_files})
+
         def dispatch(self):
             try:
                 url = urlsplit(self.path)
@@ -345,6 +394,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
             if not access.authorizes(scope, headers):
                 return self.respond(401, {"status": "unauthorized"})
             conversation = scopes[scope]
+            if action == "workspace":
+                return self.workspace(conversation.repository, url.query)
             if self.command == "GET" and request_id is not None:
                 match = re.fullmatch(r"turn=([1-9][0-9]{0,18})", url.query)
                 if match is None or int(match[1]) > MAX_CURSOR:
@@ -354,20 +405,10 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 return self.respond(status, body)
             if self.command != "POST" or action not in ("execute", "stop"):
                 return self.respond(405, {"status": "not_sent"})
-            if url.query or self.headers.get_content_type() != "application/json" or self.headers.get_all("Transfer-Encoding"):
+            if url.query:
                 return self.respond(400, {"status": "not_sent"})
-            lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", lengths[0]):
-                return self.respond(400, {"status": "not_sent"})
-            length = int(lengths[0])
-            if length > MAX_REQUEST_BYTES:
-                return self.respond(413, {"status": "not_sent"})
-            self.connection.settimeout(10)
             try:
-                data = self.rfile.read(length)
-                if len(data) != length:
-                    return self.respond(400, {"status": "not_sent"})
-                request = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+                request = self.read_json(MAX_REQUEST_BYTES)
                 if not isinstance(request, dict) or request.keys() != {"requestId", "throughTurn", "message"}:
                     raise ValueError
                 request_id, through, message = (request[key] for key in ("requestId", "throughTurn", "message"))
@@ -386,6 +427,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                     raise ValueError
                 message.encode("utf-8")
                 request["message"] = message
+            except OverflowError:
+                return self.respond(413, {"status": "not_sent"})
             except (OSError, ValueError, RecursionError):
                 return self.respond(400, {"status": "not_sent"})
             if action == "stop":
@@ -400,5 +443,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
 
         do_GET = dispatch
         do_POST = dispatch
+
+        if agent_scopes:
+            do_PUT = dispatch
 
     return Handler
