@@ -54,6 +54,14 @@ absent request key permit a first-only claim. A recorded attempt requires
 waiting for its receipt, and an unavailable or unconfirmed read remains
 unknown. The claim must still check absence atomically with ownership.
 
+Hosts may opt into ordinary request reconciliation after confirming
+admission. It can finish publishing the exact staged event for that
+request or mark an authoritatively expired or released request interrupted
+when there is no recoverable tool checkpoint. The interruption preserves
+committed effects and the accepted cursor. Reconciliation does not grant
+ownership or invoke a model. Recoverable tool attempts keep their
+checkpoint-specific recovery semantics.
+
 ## Adapter requirements
 
 [`MemberRepository`](../examples/repository.py) covers head and bounded

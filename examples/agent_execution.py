@@ -35,7 +35,7 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ACTIONS = r"execute|execute-if-unseen|stop|turns/(?P<request_id>[0-9a-f]{32})"
+ACTIONS = r"execute|execute-if-unseen|reconcile|stop|turns/(?P<request_id>[0-9a-f]{32})"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
 OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories|approval-result|stop-approval-result)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
@@ -187,6 +187,26 @@ def _stop(conversation, provider, request, *, approval_identity=None):
                 "inputHash": request_fingerprint(fingerprint_input, conversation.checkpoint_runtime, fingerprint_mode)}
     try:
         receipt = conversation.admission.stop(identity, through)
+    except AdmissionError as error:
+        if error.status == 409 and not error.delivery_uncertain:
+            return 409, {"status": "rejected", **_coordinates(request_id, turn)}
+        return _unknown(request_id, turn)
+    except (OSError, HTTPException, RepositoryError, RuntimeError, ValueError, TypeError, KeyError):
+        return _unknown(request_id, turn)
+    return _terminal_receipt(conversation, request_id, turn, receipt, expected_message=message)
+
+
+def _reconcile(conversation, provider, request):
+    request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
+    turn = through + 1
+    settle = getattr(conversation.admission, "settle", None)
+    if (settle is None or conversation.recovery_mode is not None
+            or getattr(conversation, "inflight_checkpoint", None) is not None):
+        return _unknown(request_id, turn)
+    identity = {"requestId": request_id,
+                "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, provider)}
+    try:
+        receipt = settle(identity, through)
     except AdmissionError as error:
         if error.status == 409 and not error.delivery_uncertain:
             return 409, {"status": "rejected", **_coordinates(request_id, turn)}
@@ -526,9 +546,11 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                                                include_admission=include_admission)
                 stop_progress(scope, body)
                 return self.respond(status, body)
-            if self.command != "POST" or action not in ("execute", "execute-if-unseen", "stop"):
+            if self.command != "POST" or action not in ("execute", "execute-if-unseen", "reconcile", "stop"):
                 return self.respond(405, {"status": "not_sent"})
             if url.query:
+                return self.respond(400, {"status": "not_sent"})
+            if action == "reconcile" and len(self.headers.get_all("Content-Type", [])) > 1:
                 return self.respond(400, {"status": "not_sent"})
             try:
                 request = self.read_json(MAX_REQUEST_BYTES)
@@ -558,6 +580,10 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 status, body = _stop(conversation, provider, request)
                 stop_progress(scope, body)
                 return self.respond(status, body)
+            if action == "reconcile":
+                if self.headers.get_all("Accept", []) == ["text/event-stream"]:
+                    return self.respond(406, {"status": "not_sent"})
+                return self.respond(*_reconcile(conversation, provider, request))
             if_unseen = action == "execute-if-unseen"
             if self.headers.get_all("Accept", []) == ["text/event-stream"]:
                 if if_unseen or not live_progress:

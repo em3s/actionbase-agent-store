@@ -49,7 +49,7 @@ def _failure(status, path, message):
         if path == "recover" and message == "Another turn attempt is unresolved":
             return AdmissionError(503, "This turn remains pending. Reload history or retry this request.",
                                   delivery_uncertain=True)
-        if path in {"claim", "recover", "stop", "receipt"} and message == "Turn admission changed concurrently":
+        if path in {"claim", "recover", "stop", "receipt", "settle"} and message == "Turn admission changed concurrently":
             return AdmissionError(503, "Actionbase could not confirm the turn. Reload history or retry this request.",
                                   delivery_uncertain=True)
         if path == "workspace" and message != "Workspace revision changed":
@@ -122,7 +122,7 @@ class TurnAdmission:
         try:
             if len(data) > limit:
                 raise ValueError
-            if path == "receipt" and body is not None and body.get("includeAdmission") is True:
+            if path == "settle" or (path == "receipt" and body is not None and body.get("includeAdmission") is True):
                 value = json.loads(data, object_pairs_hook=unique_fields)
             else:
                 value = json.loads(data)
@@ -156,6 +156,9 @@ class TurnAdmission:
 
     def stop(self, identity, through_turn):
         return self._terminal_request("stop", identity, through_turn)
+
+    def settle(self, identity, through_turn):
+        return self._terminal_request("settle", identity, through_turn)
 
     def receipt(self, request_id, through_turn, *, include_admission=False):
         return self._terminal_request("receipt", {"requestId": request_id}, through_turn,

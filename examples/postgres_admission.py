@@ -74,13 +74,19 @@ class PostgresAdmission:
         self.schedule = {"leaseDurationMs": lease_seconds * 1000, "renewAfterMs": lease_seconds * 1000 // 3}
 
     @contextmanager
-    def _transaction(self, *, timeout=None, write=True):
+    def _transaction(self, *, timeout=None, write=True, existing_member=False):
         try:
             with self.repository.connection(write=write) as connection:
                 if timeout is not None:
                     milliseconds = max(1, int(min(timeout, 5) * 1000))
                     connection.execute("SELECT set_config('statement_timeout', %s, true)", (str(milliseconds),))
-                head = self.repository.lock_member(connection)[0] if write else None
+                if existing_member:
+                    member = connection.execute(
+                        "SELECT head FROM agent_demo.members WHERE member_id = %s FOR UPDATE", (self.member,),
+                    ).fetchone()
+                    head = member[0] if member is not None else None
+                else:
+                    head = self.repository.lock_member(connection)[0] if write else None
                 yield connection, head
         except RepositoryError as error:
             raise AdmissionError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
@@ -222,6 +228,35 @@ class PostgresAdmission:
                 WHERE member_id = %s AND request_id = %s
             """, (self.member, request_id))
             return self._terminal({**row, "status": "stopped"})
+
+    def settle(self, identity, through_turn):
+        request_id, input_hash = self._identity(identity, through_turn)
+        with self._transaction(existing_member=True) as (connection, head):
+            row = self._find(connection, request_id) if head is not None else None
+            if row is None:
+                raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
+            self._check(row, input_hash, through_turn)
+            phase = row["status"]
+            if phase in TERMINAL:
+                return self._terminal(row)
+            if head != through_turn:
+                raise AdmissionError(409, "Conversation head changed.")
+            active = self._active(connection)
+            expired = phase in ACTIVE and row["live"] is False and row["owner_token"] is not None
+            released = phase == "released" and row["owner_token"] is None and row["deadline"] is None
+            if (not (expired or released)
+                    or (active is not None and active["request_id"] != request_id)
+                    or row["tool_checkpoint_digest"] is not None or row["tool_checkpoint_revision"] is not None
+                    or connection.execute(
+                        "SELECT 1 FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s AND request_id = %s",
+                        (self.member, request_id),
+                    ).fetchone() is not None):
+                raise AdmissionError(503, "The turn outcome is unconfirmed.", delivery_uncertain=True)
+            connection.execute("""
+                UPDATE agent_demo.turn_attempts SET status = 'interrupted', owner_token = NULL, deadline = NULL
+                WHERE member_id = %s AND request_id = %s
+            """, (self.member, request_id))
+            return self._terminal({**row, "status": "interrupted"})
 
     def receipt(self, request_id, through_turn, *, include_admission=False):
         self._coordinates(request_id, through_turn)

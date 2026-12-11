@@ -67,6 +67,7 @@ internal class TurnAdmission(
             when (action) {
                 "claim" -> claim(scope, body)
                 "recover" -> recover(scope, body)
+                "settle" -> settle(scope, body)
                 "stop" -> stop(scope, body)
                 "receipt" -> receipt(scope, body)
                 "start" -> start(scope, body)
@@ -100,9 +101,9 @@ internal class TurnAdmission(
     private fun claim(scope: Member, body: JsonNode): Map<String, Any> {
         val request = claimRequest(body, allowUnseen = true)
         val (identity, expected) = request
-        val record = scope.requestRecord(request)
+        var record = scope.storedRequest(request)
         if (request.ifUnseen && record != null) pendingOutcome()
-        record?.terminalReceipt()?.let { return it }
+        record?.attempt?.terminalReceipt()?.let { return it }
 
         var active = scope.load(CURRENT)
         if (request.ifUnseen && active?.attempt?.identity?.requestId == identity.requestId) {
@@ -125,9 +126,11 @@ internal class TurnAdmission(
                 }
                 active = retireExpired(scope, active, lease)
                 val fenced = active.attempt
-                if (fenced.status == Phase.INTERRUPTED && fenced.identity.requestId == identity.requestId) {
+                if (fenced.identity.requestId == identity.requestId) {
                     checkRequest(fenced, request)
-                    return fenced.interrupted()
+                    // The retirement changed the request row we are about to guard.
+                    record = scope.storedRequest(request) ?: pendingOutcome()
+                    record.attempt.terminalReceipt()?.let { return it }
                 }
             }
         }
@@ -155,8 +158,47 @@ internal class TurnAdmission(
         val attempt = Attempt(identity, expected, eventId(scope.id, identity.requestId), Phase.READY,
             ownerToken = newToken(), toolCheckpointDigest = priorDigest)
         scope.save(active, attempt, saveRequest = true, leaseChange = LeaseChange(null, nextDeadline()),
-            conflictStatus = if (request.ifUnseen) 503 else 409, requireNewRequest = request.ifUnseen)
+            conflictStatus = if (request.ifUnseen) 503 else 409, requestGuard = scope.requestGuard(identity, record))
         return withLease(attempt.grant())
+    }
+
+    private fun settle(scope: Member, body: JsonNode): Map<String, Any> {
+        val request = claimRequest(body)
+        val record = scope.storedRequest(request, validatePresence = true) ?: pendingOutcome()
+        record.attempt.terminalReceipt()?.let { return it }
+        val active = scope.load(CURRENT, validatePresence = true) ?: pendingOutcome()
+        val attempt = active.attempt
+        if (attempt.identity.requestId != request.identity.requestId) pendingOutcome()
+        checkRequest(attempt, request)
+        attempt.terminalReceipt()?.let { return it }
+        if (attempt.eventId != record.attempt.eventId) pendingOutcome()
+
+        if (attempt.status == Phase.STAGED) {
+            val staged = attempt.event ?: pendingOutcome()
+            try {
+                check(canonicalAdmissionEvent(scope.id, staged, checkpointsEnabled) == staged &&
+                    staged.text("eventId") == attempt.eventId && staged.path("turnNumber").longValue() == attempt.turnNumber &&
+                    staged.path("payload").path("requestId").textValue() == request.identity.requestId)
+            } catch (_: Exception) {
+                pendingOutcome()
+            }
+            val actual = head.read(scope.id.toString()).getValue("throughTurn")
+            if (actual !in attempt.throughTurn..attempt.turnNumber) changedIdentity()
+            return publish(scope, active, checkPreviouslyAccepted = true)
+        }
+        if (attempt.toolCheckpointDigest != null || attempt.workspaceRevision != null) pendingOutcome()
+        val lease = scope.lease(active)
+        when (attempt.status) {
+            Phase.READY, Phase.RUNNING -> if (lease == null || lease.deadline > clock.millis()) pendingOutcome()
+            Phase.RELEASED -> if (lease != null) pendingOutcome()
+            else -> pendingOutcome()
+        }
+        if (head.read(scope.id.toString()).getValue("throughTurn") != attempt.throughTurn) changedIdentity()
+        val interrupted = attempt.copy(status = Phase.INTERRUPTED, ownerToken = null)
+        scope.save(active, interrupted, saveRequest = true, leaseChange = LeaseChange(lease, null),
+            conflictStatus = 503, requestGuard = scope.requestGuard(request.identity, record),
+            requireEmptyToolCheckpoint = true)
+        return interrupted.interrupted()
     }
 
     private fun stop(scope: Member, body: JsonNode): Map<String, Any> {
@@ -530,6 +572,12 @@ internal class TurnAdmission(
         fun requestRecord(request: ClaimRequest): Attempt? = requestRecord(request.identity.requestId)
             ?.also { checkRequest(it, request) }
 
+        fun storedRequest(request: ClaimRequest, validatePresence: Boolean = false): Stored? =
+            load(requestTarget(request.identity.requestId), validatePresence)?.also { checkRequest(it.attempt, request) }
+
+        fun requestGuard(identity: Identity, record: Stored?): StorageGuard =
+            StorageGuard(rowKey(requestTarget(identity.requestId)), record?.bytes)
+
         fun owned(body: JsonNode): Stored {
             val identity = identity(body)
             val active = load(CURRENT)
@@ -567,13 +615,15 @@ internal class TurnAdmission(
                 )
                 if (validatePresence) {
                     val revision = optional("workspace_revision")
+                    val digest = optional("tool_checkpoint_sha256")
                     check(through.isIntegralNumber && through.canConvertToLong() && attempt.throughTurn in 0 until Long.MAX_VALUE &&
                         conversationEventIdPattern.matches(attempt.identity.requestId) && hashPattern.matches(attempt.identity.inputHash) &&
                         conversationEventIdPattern.matches(attempt.eventId) &&
                         (target == CURRENT || target == requestTarget(attempt.identity.requestId)) &&
                         (revision == null || revision.isIntegralNumber && revision.canConvertToLong() && revision.longValue() >= 0) &&
+                        (digest == null || digest.textValue()?.let(hashPattern::matches) == true) &&
                         (attempt.status != Phase.COMPLETED || optional("cached")?.isBoolean == true) &&
-                        (attempt.status !in setOf(Phase.INTERRUPTED, Phase.STOPPED) || properties.path("has_effects").isBoolean))
+                        properties.path("has_effects").isBoolean)
                 }
                 Stored(attempt, edge.path("version").longValue(), bytes)
             } catch (_: Exception) {
@@ -696,7 +746,8 @@ internal class TurnAdmission(
             saveRequest: Boolean = false,
             leaseChange: LeaseChange? = null,
             conflictStatus: Int = 409,
-            requireNewRequest: Boolean = false,
+            requestGuard: StorageGuard? = null,
+            requireEmptyToolCheckpoint: Boolean = false,
         ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
@@ -709,7 +760,8 @@ internal class TurnAdmission(
             }
             val guards = buildList {
                 add(StorageGuard(currentKey, before?.bytes))
-                if (requireNewRequest) add(StorageGuard(rowKey(requestTarget(attempt.identity.requestId)), null))
+                requestGuard?.let { add(it) }
+                if (requireEmptyToolCheckpoint) add(StorageGuard(toolKey, null))
                 if (leaseChange != null) add(StorageGuard(leaseKey, leaseChange.prior?.bytes))
                 if (clearTool) add(StorageGuard(toolKey, toolBytes))
             }

@@ -178,9 +178,23 @@ send the same bearer. HTTP 404 with `status: unseen` confirms there is no
 admission record for that request and the cursor is eligible. Only then send
 the saved body to `/execute-if-unseen`. Its atomic claim closes the race
 between lookup and dispatch. HTTP 503 with `status: recorded` confirms a
-durable admission. Wait for the exact receipt. HTTP 503 with
+durable admission. Wait for the exact receipt or reconcile the saved request
+as described below. HTTP 503 with
 `status: unknown` leaves delivery uncertain. The GET without
 `admission=1` retains its existing receipt behavior.
+
+For a recorded ordinary request, `POST /reconcile` under the same service
+route with the original `/execute` body and bearer. Reconciliation never
+starts a model call. It can finish publishing an exact staged result for the
+same request and returns HTTP 200 once its accepted receipt is readable.
+If the authority confirms release or lease expiry and there is no recoverable
+tool checkpoint, it can return HTTP 409 with `status: interrupted` and
+`hasEffects`, preserving committed effects and the conversation cursor.
+An unsettled outcome returns HTTP 503 with `status: unknown`. Use the
+runtime's exact checkpoint recovery path for supported in-flight tool work.
+
+Run `uv run --no-env-file contracts/service_reconcile.py --backend both`
+to verify reconciliation against both authorities.
 
 Run `uv run --no-env-file contracts/owner_agents.py` against a disposable
 Actionbase authority and PostgreSQL database. Set the Actionbase session and
