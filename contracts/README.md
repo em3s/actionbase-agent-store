@@ -566,6 +566,40 @@ locally. The nanobot contract uses a local OpenAI-compatible fixture to check
 server-managed model settings after restart. The browser dependency is used
 only by this explicit command.
 
+### Native OpenClaw checkpoints
+
+The direct contract exercises typed checkpoints, rejects invalid private
+state, and checks the stored checkpoint after Kafka apply and a cold
+Actionbase restart. Build an Agent Store distribution with OpenClaw
+checkpoint support and configure the disposable
+[Kafka, Redis, and SlateDB services](#external-kafka-worker).
+
+```sh
+python3 -B contracts/openclaw_checkpoint.py \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092
+```
+
+For the browser contract, use the
+[pinned detached OpenClaw launcher and local demo setup](../examples/README.md#resume-completed-openclaw-sessions)
+and set `ACTIONBASE_DEMO_POSTGRES_DSN` to an
+[isolated PostgreSQL database](../examples/README.md#run-with-postgresql).
+
+```sh
+uv run --no-env-file contracts/openclaw_native_browser.py --layout both \
+  --server agent-store-server/build/install/actionbase-agent-store/bin/actionbase-agent-store \
+  --runner "$openclaw_native_dir/openclaw-native" \
+  --kafka-bin "$KAFKA_HOME/bin" --bootstrap 127.0.0.1:19092 --browser-channel chrome
+```
+
+The fixture runs the same chat in standalone and shared demo processes
+on each backend. It invokes the real read-only conversation stats tool
+once per member and restarts the demo and browser before asking OpenClaw
+to continue. It checks the exact prior tool result in the resumed model
+request, typed private state, tenant isolation, and identical display.
+The PostgreSQL branch checks that its unusable Actionbase origin receives
+no traffic. If the Playwright installation lacks a bundled Node.js,
+set `PLAYWRIGHT_NODEJS_PATH` to an installed Node.js executable.
+
 ### Browser Use on Actionbase and PostgreSQL
 
 Install Chrome and the pinned Browser Use interpreter using the

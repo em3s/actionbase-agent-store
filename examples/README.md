@@ -271,6 +271,46 @@ nanobot. Unset it for the default multi-runtime demo. The
 [PicoClaw snapshot contract](../contracts/README.md#completed-picoclaw-sessions)
 covers token setup, upgrade requirements, and recovery checks.
 
+### Resume completed OpenClaw sessions
+
+Build the [pinned OpenClaw 2026.12.7 launcher](claw_adapters/openclaw_native/README.md)
+with Node.js 24.16 or later and npm. The build verifies the official npm
+tarball with SHA-512.
+
+```sh
+openclaw_native_dir="$(mktemp -d)/openclaw"
+examples/claw_adapters/openclaw_native/build.sh "$openclaw_native_dir"
+```
+
+Start with a fresh member and keep the same member and runtime when reopening
+a session. For Actionbase, start the
+[Agent Store services](../README.md#example-save-a-nanobot-turn) and set the
+same private `ACTIONBASE_AGENT_STORE_SESSION_TOKEN` on Agent Store and the
+demo. For PostgreSQL, configure the private DSN and schema permissions as
+described in [Run with PostgreSQL](#run-with-postgresql). Run the command for
+your backend.
+
+```sh
+uv run --no-env-file examples/nanobot_web.py --member-id 505 \
+  --native-runtime openclaw --runtime "openclaw=$openclaw_native_dir/openclaw-native"
+
+uv run --no-env-file --with 'psycopg[binary]==3.3.10' examples/nanobot_web.py \
+  --backend postgres --member-id 505 \
+  --native-runtime openclaw --runtime "openclaw=$openclaw_native_dir/openclaw-native"
+```
+
+This mode uses OpenClaw for every turn and exposes only the read-only
+`conversation_stats` tool. Each turn starts a fresh process and scratch
+directory. The private checkpoint stores up to 256 entries and 128 KiB
+of completed native text history, including tool calls and results.
+OpenClaw initializes machine configuration and credential migration
+metadata inside scratch. The demo discards that directory after the turn.
+
+For managed Markdown memory, start the standard demo with the OpenClaw CLI
+from [Runtime setup](#runtime-setup). In model-backed mode, its `memory_get`
+reads line excerpts and its `write` and `edit` tools update the managed
+`USER.md` and `MEMORY.md` documents.
+
 ### Run the Browser Use catalog
 
 Install Google Chrome and prepare a Python environment for the pinned runner.

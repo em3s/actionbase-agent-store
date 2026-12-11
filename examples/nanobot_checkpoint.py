@@ -10,6 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import browser_use_runtime
+import openclaw_snapshot
 from claw_adapters import picoclaw_snapshot
 from nanobot_session import (
     COMPLETED_SESSION_FORMAT,
@@ -93,6 +94,14 @@ def checkpoint_attachment(runtime, state):
     elif runtime == "browser-use":
         _browser_use_snapshot(state)
         format_name = browser_use_runtime.FORMAT
+    elif runtime == "openclaw":
+        try:
+            openclaw_snapshot.validate_snapshot(state)
+        except OverflowError:
+            raise CheckpointError(413, "limit", "The native OpenClaw checkpoint exceeds its size limit.") from None
+        except (TypeError, ValueError, RecursionError):
+            raise CheckpointError(502, "invalid", "Invalid native OpenClaw checkpoint data.") from None
+        format_name = openclaw_snapshot.FORMAT
     else:
         raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")
     return {"runtime": runtime, "format": format_name, "state": state}

@@ -1,25 +1,29 @@
 # Runtime capability matrix
 
-The demo recreates the runtime for each turn. Actionbase supplies the recent
-completed turns and the five saved workspace documents. The scope below is
-the integration in this repository. See [Runtime setup](README.md#runtime-setup)
-for pinned versions.
+The demo starts a fresh runtime for each turn. Standard Actionbase turns
+load recent conversation and the five saved workspace documents. The table
+covers the demo's integrations. [Pinned versions](README.md#runtime-setup)
 
 | Runtime | Recent turns after restart and in a shared process | Workspace documents from Actionbase | Native long-lived memory | Runtime state across turns |
 | --- | --- | --- | --- | --- |
-| nanobot | Verified | Verified | Verified for reading and patching an existing `USER.md`, creating it for a second member, and cold read-back. `memory/MEMORY.md` is writable through the same adapter. Removal is unverified. | A fresh in-memory session receives the restored history. The demo creates no local session database. |
-| OpenClaw | Verified | Verified | The pinned runtime verifies native writes and edits to `USER.md` and `MEMORY.md` and bounded `memory_get` cold reads on Redis and SlateDB. Cold reads were also verified for both members in standalone and shared-process browser demos. Indexed search, daily notes, and removal are outside this coverage. | A fresh CLI turn receives the restored transcript. Native session continuation is unverified. |
+| nanobot | Verified | Verified | Verified for reading and patching an existing `USER.md`, creating it for a second member, and cold read-back. `memory/MEMORY.md` is writable through the same adapter. Removal is unverified. | Default turns load recent history into memory. The optional native mode restores completed session messages and tool context. |
+| OpenClaw | Verified | Verified | The pinned runtime verifies native writes and edits to `USER.md` and `MEMORY.md` and bounded `memory_get` cold reads on Redis and SlateDB. Cold reads were also verified for both members in standalone and shared-process browser demos. Indexed search, daily notes, and removal are outside this coverage. | Default turns load recent transcript. The optional fixed OpenClaw 2026.12.7 mode restores the completed read-only conversation statistics tool result from a private checkpoint on both backends. [Native checkpoint contract](../contracts/README.md#native-openclaw-checkpoints) |
 | ZeroClaw | Verified | Verified | Direct Redis and SlateDB tests verify keyed store, overwrite, forget, and cold recall. Browser parity verifies keyed store and cold recall for both members in standalone and shared processes. Entries live in `memory_entries`. The adapter supports one action per turn, with literal matching and recency ordering. | A fresh CLI turn receives the restored transcript. Native session continuation is unverified. |
-| PicoClaw | Verified | Verified | Direct Redis and SlateDB tests verify reading, writing, editing, and appending `USER.md` and `memory/MEMORY.md`. Browser parity verifies native writes and cold reads for both members in standalone and shared processes. The adapter supports one action per turn. Dated notes and native session state are outside this coverage. | Transcript-only conversation rehydration in a fresh CLI home and workspace. |
+| PicoClaw | Verified | Verified | Direct Redis and SlateDB tests verify reading, writing, editing, and appending `USER.md` and `memory/MEMORY.md`. Browser parity verifies native writes and cold reads for both members in standalone and shared processes. The adapter supports one action per turn. Dated notes are outside this memory coverage. | Default turns load recent transcript. The pinned native runner can restore a completed session summary and retained messages. |
 | Hermes Agent | Verified | Verified | A dedicated Redis and SlateDB contract verifies native add, patch, remove, and restart persistence. Standalone and shared-process browser parity verifies add and cold recall for both members. | A fresh runtime receives the restored history. Provider-native session continuation is unverified. |
 | NanoClaw | Verified | Verified | Cold Actionbase workspace reads are verified. A stock-compatible, fileless adapter for native group memory remains unavailable. | A fresh container uses a temporary SQLite mailbox. Recovery covers completed turns and workspace. |
+| Browser Use | Partial. Two fixed catalog stages over a demo restart. | Absent in the catalog sample. | Absent in the catalog sample. | A fresh Chrome profile restores the selected item from a bounded completed checkpoint. [Browser Use contract](../contracts/README.md#browser-use-on-actionbase-and-postgresql) |
 
 **Verified** means the browser contracts checked the behavior with a
 deterministic model and the named runtime. The shared-process case runs two
 members in one demo process. Each member has separate saved history and
-workspace data. A cross-turn recovery contract for provider-native
-continuation IDs, in-flight checkpoints, and tool execution state is
-pending. Verify the Actionbase row before claiming that a write is durable.
+workspace data.
+
+The optional native mode can switch nanobot and PicoClaw within one member
+on Actionbase and PostgreSQL. Each runtime restores its own native state.
+Only completed user and assistant text crosses runtimes. In-flight recovery
+and provider-managed continuation IDs are outside these checks.
+[Mixed-runtime browser contract](../contracts/mixed_native_browser.py)
 
 The demo's **Capabilities** tab uses **O** for verified behavior, **△**
 for partial support or verification, and **X** for capabilities absent

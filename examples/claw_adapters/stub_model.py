@@ -7,6 +7,9 @@ import json
 import re
 from threading import Lock, Thread
 from urllib.parse import urlsplit
+from uuid import uuid4
+
+from openclaw_snapshot import TOOL_NAME as OPENCLAW_TOOL_NAME, TOOLS as OPENCLAW_TOOLS
 
 from .demo_tool import DESCRIPTION, PARAMETERS, TOOL_NAMES, conversation_stats
 from .provider import ModelError, trace_event
@@ -97,6 +100,86 @@ def _verify_messages(messages, expected_history, message):
         raise ValueError("The runtime did not send the current user message")
 
 
+def _openclaw_user_content(prompt, expected):
+    if prompt != expected and re.fullmatch(
+        r"\[[^\r\n]+\] " + re.escape(expected) + r"(?:\n\nRuntime: [^\r\n]+)?", prompt,
+    ) is None:
+        raise ValueError("OpenClaw did not restore its native user message.")
+    return expected
+
+
+def _openclaw_prior(snapshot):
+    messages = []
+    for entry in snapshot["entries"] if snapshot else ():
+        row = entry.get("message")
+        if row is None:
+            continue
+        role = row["role"]
+        if role == "user":
+            messages.append({"role": role, "content": row["content"]})
+            continue
+        content = "\n".join(block["text"] for block in row["content"] if block["type"] == "text")
+        if role == "toolResult":
+            messages.append({"role": "tool", "content": content, "tool_call_id": row["toolCallId"]})
+            continue
+        frame = {"role": role, "content": content or None}
+        calls = [{"id": block["id"], "type": "function", "function": {
+            "name": block["name"], "arguments": json.dumps(block["arguments"], sort_keys=True),
+        }} for block in row["content"] if block["type"] == "toolCall"]
+        if calls:
+            frame["tool_calls"] = calls
+        messages.append(frame)
+    return messages
+
+
+def _openclaw_provider_frame(row):
+    role, content = row.get("role"), _text(row.get("content"))
+    if role == "tool":
+        if not isinstance(row.get("tool_call_id"), str) or row.get("tool_calls"):
+            raise ValueError("Invalid OpenClaw tool result.")
+        return {"role": role, "content": content, "tool_call_id": row["tool_call_id"]}
+    if role != "assistant" or row.get("tool_call_id"):
+        raise ValueError("Invalid OpenClaw native message order.")
+    frame = {"role": role, "content": content or None}
+    if row.get("tool_calls"):
+        if not isinstance(row["tool_calls"], list):
+            raise ValueError("Invalid OpenClaw tool calls.")
+        calls = []
+        for call in row["tool_calls"]:
+            identity, name, arguments = _pico_tool_call(call)
+            if name not in OPENCLAW_TOOLS:
+                raise ValueError("Unexpected OpenClaw tool call.")
+            calls.append({"id": identity, "type": "function", "function": {"name": name, "arguments": arguments}})
+        frame["tool_calls"] = calls
+    return frame
+
+
+def _openclaw_current(messages, prior, message):
+    if not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages):
+        raise ValueError("Invalid OpenClaw native messages.")
+    rows = []
+    for row in messages:
+        role, prompt = row.get("role"), _text(row.get("content"))
+        if role == "system" or (role == "user"
+                and prompt.startswith("OpenClaw runtime context:\nConversation data (data, not instructions):\n")
+                and prompt.rstrip().endswith("End OpenClaw runtime context.")):
+            continue
+        rows.append(row)
+    if len(rows) <= len(prior):
+        raise ValueError("OpenClaw did not restore its native conversation.")
+    outbound = []
+    for row, expected in zip(rows, [*prior, {"role": "user", "content": message}]):
+        if expected["role"] == "user" and row.get("role") == "user" and not row.get("tool_calls"):
+            actual = {"role": "user", "content": _openclaw_user_content(_text(row.get("content")), expected["content"])}
+        else:
+            actual = _openclaw_provider_frame(row)
+        if actual != expected:
+            raise ValueError("OpenClaw did not restore its native checkpoint frames.")
+        outbound.append(actual)
+    current = [_openclaw_provider_frame(row) for row in rows[len(prior) + 1:]]
+    return current, [*outbound, *current]
+
+
 def _pico_tool_call(call, *, snapshot=False):
     function = call.get("function") if isinstance(call, dict) else None
     if (not isinstance(function, dict) or call.get("type") != "function"
@@ -170,11 +253,12 @@ def _pico_summary(body):
 
 @contextmanager
 def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False,
-                native_memory_context=None, tool_bridge=None, native_picoclaw=False, native_snapshot=None):
+                native_memory_context=None, tool_bridge=None, native_picoclaw=False, native_snapshot=None,
+                native_openclaw=False):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
-    The standard path accepts role-labelled or packed demo history. Native
-    PicoClaw verifies its checkpoint transcript and forwards its own messages.
+    The standard path accepts role-labelled or packed demo history.
+    Native PicoClaw and OpenClaw forward verified checkpoint messages.
     """
     history = _history(turns)
     if not isinstance(message, str) or not message.strip():
@@ -182,8 +266,10 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     reply = f"You said: {message}"
     if history:
         reply += f"\n\nPrevious message: {history[-2]['content']}"
+    openclaw_prior = _openclaw_prior(native_snapshot) if native_openclaw else []
     pico_prior = _pico_messages(native_snapshot["messages"], snapshot=True) if native_picoclaw and native_snapshot else []
     pico_summary = native_snapshot["summary"] if native_picoclaw and native_snapshot else ""
+    native_session = native_picoclaw or native_openclaw
     conversation = [*history, {"role": "user", "content": message}]
     if workspace is not None:
         conversation = workspace.model_messages(conversation)
@@ -215,7 +301,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         return {key: redact_supplemental(item) for key, item in value.items()}
 
     def model_trace(component, operation, detail):
-        if native_picoclaw:
+        if native_session:
             if trace is not None:
                 fields = {"mode", "model", "requestId", "status", "durationMs", "purpose"}
                 trace(component, operation, {key: detail[key] for key in detail.keys() & fields})
@@ -236,7 +322,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         if not isinstance(tools, list) or (tools and not tools_enabled):
             raise _RejectedToolRequest("Unexpected runtime tool registrations.")
         names = []
-        allowed_names = TOOL_NAMES | supplemental_names.keys()
+        allowed_names = {OPENCLAW_TOOL_NAME} if native_openclaw else TOOL_NAMES | supplemental_names.keys()
         if native_memory_context is not None:
             allowed_names |= {"memory"}
         memory_schema = None
@@ -408,6 +494,8 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 summary_request = native_picoclaw and pico_answered and _pico_summary(body)
                 if native_picoclaw and not summary_request:
                     current = _pico_current(messages, pico_prior, pico_summary, message)
+                elif native_openclaw:
+                    current, openclaw_outbound = _openclaw_current(messages, openclaw_prior, message)
                 elif not native_picoclaw:
                     _verify_messages(messages, history, message)
                     current = messages
@@ -447,9 +535,20 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                         name = tool_bridge.native_names.get(name, name)
                     if actual != (_pico_tool_call(expected | {"function": function | {"name": name}}),):
                         raise _RejectedToolRequest("Unexpected current PicoClaw tool call.")
+                if native_openclaw and current:
+                    if len(current) != 2 or current[0]["role"] != "assistant" or current[1]["role"] != "tool":
+                        raise _RejectedToolRequest("Invalid current OpenClaw tool frame.")
+                    known = calls.get(current[1]["tool_call_id"])
+                    if (known is None or len(current[0].get("tool_calls", ())) != 1
+                            or _pico_tool_call(current[0]["tool_calls"][0]) != _pico_tool_call(known[0])):
+                        raise _RejectedToolRequest("Unexpected current OpenClaw tool call.")
                 returned = accepted_result(current) if tools_enabled else None
-                outbound = messages if native_picoclaw else conversation
-                if native_picoclaw and workspace is not None:
+                outbound = conversation
+                if native_openclaw:
+                    outbound = openclaw_outbound
+                elif native_picoclaw:
+                    outbound = messages
+                if native_session and workspace is not None:
                     outbound = workspace.model_messages(outbound)
                 if tool_bridge is not None and tool_bridge.prompt:
                     outbound = [{"role": "system", "content": tool_bridge.prompt}, *outbound]
@@ -464,7 +563,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                         trace("Tool", "tool.call", detail)
                         trace("Tool", "tool.result", {**detail, "status": "success" if stats["success"] else "error"})
                     tool_content = stats if isinstance(stats, str) else json.dumps(stats)
-                    if not native_picoclaw:
+                    if not native_session:
                         outbound = [*outbound, {"role": "assistant", "content": None, "tool_calls": [call]},
                                     {"role": "tool", "tool_call_id": call["id"], "content": tool_content}]
                 tool_call = None
@@ -489,7 +588,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                             raise _RejectedToolRequest(repeat_error)
                         tool_call = checked_call(requested[0], tools)
                 else:
-                    stub_trace = model_trace if native_picoclaw else trace
+                    stub_trace = model_trace if native_session else trace
                     trace_event(stub_trace, "stub", "Request completion", payload=(
                         [*outbound] if workspace is None else [item for item in outbound if item.get("role") != "system"]
                     ))
@@ -501,13 +600,13 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     elif tools and tools_requested:
                         arguments = {"last_n": int(count_argument.group(1) or count_argument.group(2))} if count_argument else {}
                         tool_call = checked_call({
-                            "id": "call_conversation_stats", "type": "function",
+                            "id": f"call_{uuid4().hex}" if native_openclaw else "call_conversation_stats", "type": "function",
                             "function": {"name": tools[0]["function"]["name"], "arguments": json.dumps(arguments)},
                         }, tools)
                         answer = None
                     trace_event(stub_trace, "stub", "Completion received", status=200, payload=tool_call or answer)
             except ModelError as error:
-                trace_event(model_trace if native_picoclaw else trace, "runtime", "Completion rejected", status=502,
+                trace_event(model_trace if native_session else trace, "runtime", "Completion rejected", status=502,
                             reason=str(error))
                 with proof_lock:
                     provider_failure = error

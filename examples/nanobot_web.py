@@ -43,6 +43,7 @@ from nanobot_turn import DemoModel
 from demo_trace import DemoTrace
 from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool_trace
 from nanobot_session import export_completed_turn, memory_sessions, restore_completed_session
+from openclaw_checkpoint import OpenClawCheckpointTransport, run_snapshot_turn as run_openclaw_native_turn
 from repository import ActionbaseRepository, MemberRepository, RepositoryError, RepositoryMemory
 from runtime_workspace import MAX_FILE_BYTES, MAX_WORKSPACE_REQUEST, WORKSPACE_FILES, decode_workspace, runtime_workspace
 from tenant_auth import BASIC_CHALLENGE, TenantAccess
@@ -88,7 +89,8 @@ RUNTIME_NAMES = {
     "browser-use": "Browser Use",
 }
 CHECKPOINT_TRANSPORTS = {
-    "nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport, "browser-use": BrowserUseCheckpointTransport,
+    "nanobot": NanobotCheckpointTransport, "picoclaw": PicoClawCheckpointTransport,
+    "openclaw": OpenClawCheckpointTransport, "browser-use": BrowserUseCheckpointTransport,
 }
 RUNTIME_TOOL_CAPABILITIES = {
     "nanobot": ("conversation_stats", ("live",)),
@@ -553,7 +555,7 @@ class Conversation:
                 tools += FILE_TOOL_INVENTORY
             elif name == "hermes":
                 tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
-            elif name == "openclaw":
+            elif name == "openclaw" and self.checkpoint_runtime != "openclaw":
                 tools.extend({**spec, "nativeName": openclaw_memory.NATIVE_NAMES[spec["name"]], "providers": ["live"]}
                              for spec in openclaw_memory.SPECS)
             elif name == "picoclaw":
@@ -631,13 +633,15 @@ class Conversation:
                         restored["checkpointTurn"] = plan.checkpoint_turn
                         if runtime == "nanobot":
                             restored["gapMessages"] = len(native_gap)
-                    elif runtime in {"picoclaw", "browser-use"}:
+                    elif runtime in {"picoclaw", "openclaw", "browser-use"}:
                         native_state = self.checkpoints.load_snapshot(turn_number - 1)
                     else:
                         native_state = self.checkpoints.load_chain(turn_number - 1)
                     if runtime == "picoclaw":
                         restored["restoredMessages"] = len(native_state["messages"]) if native_state is not None else 0
                         restored["hasSummary"] = native_state is not None and bool(native_state["summary"])
+                    elif runtime == "openclaw":
+                        restored["restoredEntries"] = len(native_state["entries"]) if native_state is not None else 0
                     elif runtime == "browser-use":
                         restored["stage"] = native_state["task"]["stage"] if native_state is not None else "new"
                     else:
@@ -691,6 +695,12 @@ class Conversation:
                     _, executable = self.external_runtimes[runtime]
                     event_id, payload, workspace_receipt, completed_turn = run_browser_use_turn(
                         message, executable, prior=native_state, trace=runtime_trace,
+                    )
+                elif self.checkpoint_runtime == "openclaw":
+                    _, executable = self.external_runtimes[runtime]
+                    event_id, payload, workspace_receipt, completed_turn = run_openclaw_native_turn(
+                        message, history, executable, prior=native_state, provider=provider,
+                        trace=runtime_trace, workspace=workspace,
                     )
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
                     _, executable = self.external_runtimes[runtime]
@@ -1216,6 +1226,8 @@ def main():
     selected_runtimes = tenant_runtimes.values() if tenant_ids else (fallback_runtime,)
     if (args.mixed_native or "picoclaw" in selected_runtimes) and "picoclaw" not in runtimes:
         parser.error("Native PicoClaw requires --runtime picoclaw=EXECUTABLE with the pinned session runner")
+    if "openclaw" in selected_runtimes and "openclaw" not in runtimes:
+        parser.error("Native OpenClaw requires --runtime openclaw=EXECUTABLE with the pinned session runner")
     if "browser-use" in selected_runtimes:
         executable = which(str(args.browser_use_python.expanduser())) if args.browser_use_python is not None else None
         if not executable:

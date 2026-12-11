@@ -1,19 +1,21 @@
 # Actionbase Agent Store
 
-Actionbase Agent Store is a shared store for Claw and custom conversation
-runtimes. A runtime can restart with an empty workspace and load a member's
-saved profile and recent turns through one Actionbase API. The goal is one
-database for stateless, multi-tenant services, including memory and application
-state.
+Actionbase Agent Store gives Claw and custom agent runtimes one member-scoped
+API for workspace, conversation history, and memory. A runtime can restart
+with an empty workspace and load the member's saved context. The store uses
+Redis for recent turns and Kafka to buffer writes and replay them into SlateDB.
+The goal is one database for stateless, multi-tenant agent services, including
+application state.
 
 This is an experimental personal project developed separately from official
 Actionbase releases. Actionbase v3 API parity is in progress.
 [Upstream discussion · kakao/actionbase#516](https://github.com/kakao/actionbase/issues/516)
 
-The local demo scopes data by member ID and assumes one writer per member.
-Hosted use requires tenant authentication and write coordination.
-The [runtime capability matrix](examples/runtime-capabilities.md) records
-which recovery and memory behaviors are verified.
+The local demo defaults to one writer per member. Hosted demos can require
+member login and coordinate writers across processes. A member lease admits
+one attempt before the model runs. Other members can proceed independently.
+[Member login](examples/README.md#require-a-login-per-member) ·
+[Writer coordination contract](contracts/README.md#coordinated-conversation-writers)
 
 Actionbase stores workspace profiles in `agent_store.workspace`, durable
 turns in `agent_store.conversation_turns`, and ZeroClaw's keyed memories
@@ -100,10 +102,28 @@ second runtime with `--runtime NAME=EXECUTABLE`. Select that runtime in the
 chat and ask about the previous turn. The [demo guide](examples/README.md)
 covers runtime setup, live models, and turn traces.
 
-The default multi-runtime demo restores chat history for display and uses recent
-messages as context. An experimental [completed nanobot session mode](contracts/README.md#completed-nanobot-sessions)
-resumes native tool context from Actionbase after a cold restart. It requires a
-fresh member, a nanobot-only demo, and a private token on both hosts.
+The default multi-runtime demo restores recent chat as context. The optional
+native modes restore completed nanobot or PicoClaw sessions with a fixed runtime
+per member. Both Actionbase and PostgreSQL also support switching between
+those two runtimes in one conversation while each keeps its native state.
+[Fixed runtime sessions](examples/README.md#use-different-native-runtimes-in-one-demo) ·
+[Same-member switching](examples/README.md#switch-native-runtimes-within-one-conversation) ·
+[Mixed-runtime browser contract](contracts/mixed_native_browser.py)
+
+Run the demo with PostgreSQL for standalone persistence and writer admission.
+The browser contract compares chat, workspace recovery, and member isolation.
+The bounded Browser Use example runs two catalog stages and restores the
+selection after restart on either backend.
+[PostgreSQL setup](examples/README.md#run-with-postgresql) ·
+[Browser parity contract](contracts/backend_parity_browser.py) ·
+[Browser Use contract](contracts/README.md#browser-use-on-actionbase-and-postgresql)
+
+The fixed OpenClaw 2026.12.7 mode restores the completed read-only
+conversation statistics tool result from a private checkpoint after restart
+on either backend.
+[OpenClaw setup](examples/README.md#resume-completed-openclaw-sessions) ·
+[Native checkpoint contract](contracts/README.md#native-openclaw-checkpoints) ·
+[Runtime capability matrix](examples/runtime-capabilities.md)
 
 ## Example: save a nanobot turn
 

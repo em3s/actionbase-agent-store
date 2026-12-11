@@ -160,6 +160,7 @@ internal fun requireCheckpointScope(runtime: String, format: String) {
         "nanobot" -> NANOBOT_CHECKPOINT_FORMAT
         "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT
         "browser-use" -> BROWSER_USE_CHECKPOINT_FORMAT
+        "openclaw" -> OPENCLAW_CHECKPOINT_FORMAT
         else -> null
     }
     if (format != supportedFormat) {
@@ -196,6 +197,8 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
                 storage.isObject && storage.fieldNames().asSequence().toSet() == setOf("selectedItem") &&
                 item != null && BROWSER_USE_ITEM.matches(item) && storage.path("selectedItem").textValue() == item
         ) { "Invalid Browser Use checkpoint snapshot" }
+    } else if (format == OPENCLAW_CHECKPOINT_FORMAT) {
+        validateOpenClawCheckpoint(state)
     }
 }
 
