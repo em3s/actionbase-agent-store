@@ -68,6 +68,7 @@ internal class TurnAdmission(
                 "claim" -> claim(scope, body)
                 "recover" -> recover(scope, body)
                 "settle" -> settle(scope, body)
+                "resume-checkpoint" -> resumeCheckpoint(scope, body, sessionAuthorized)
                 "stop" -> stop(scope, body)
                 "receipt" -> receipt(scope, body)
                 "start" -> start(scope, body)
@@ -199,6 +200,40 @@ internal class TurnAdmission(
             conflictStatus = 503, requestGuard = scope.requestGuard(request.identity, record),
             requireEmptyToolCheckpoint = true)
         return interrupted.interrupted()
+    }
+
+    private fun resumeCheckpoint(scope: Member, body: JsonNode, authorized: Boolean): Map<String, Any> {
+        if (!authorized) throw HttpFailure(401, "Session authentication required")
+        requireFields(body, identityFields + setOf("throughTurn", "format"))
+        val format = body.text("format")
+        require(format == TURN_TOOL_CHECKPOINT_FORMAT || format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT)
+        val request = ClaimRequest(identity(body), throughTurn(body), ifUnseen = false)
+        val stored = scope.storedRequest(request, validatePresence = true) ?: pendingOutcome()
+        val recorded = stored.attempt
+        recorded.terminalReceipt()?.let { return it }
+        val active = scope.load(CURRENT, validatePresence = true) ?: pendingOutcome()
+        val attempt = active.attempt
+        if (attempt.identity.requestId != request.identity.requestId || attempt.eventId != recorded.eventId) pendingOutcome()
+        checkRequest(attempt, request)
+        attempt.terminalReceipt()?.let { return it }
+        if (recorded.status !in renewablePhases && recorded.status != Phase.RELEASED) pendingOutcome()
+        if (attempt.toolCheckpointDigest == null ||
+            (recorded.toolCheckpointDigest != null && (recorded.toolCheckpointDigest != attempt.toolCheckpointDigest ||
+                recorded.workspaceRevision != attempt.workspaceRevision))) pendingOutcome()
+
+        val lease = scope.lease(active)
+        when (attempt.status) {
+            Phase.READY, Phase.RUNNING -> if (lease == null || lease.deadline > clock.millis()) pendingOutcome()
+            Phase.RELEASED -> if (lease != null || attempt.hasEffects || attempt.workspaceRevision != null) pendingOutcome()
+            else -> pendingOutcome()
+        }
+        val toolGuard = scope.resumeToolGuard(attempt, format)
+        if (head.read(scope.id.toString()).getValue("throughTurn") != attempt.throughTurn) changedIdentity()
+
+        val resumed = attempt.copy(status = Phase.READY, ownerToken = newToken())
+        scope.save(active, resumed, saveRequest = true, leaseChange = LeaseChange(lease, nextDeadline()),
+            conflictStatus = 503, requestGuard = scope.requestGuard(request.identity, stored), toolCheckpointGuard = toolGuard)
+        return withLease(resumed.grant())
     }
 
     private fun stop(scope: Member, body: JsonNode): Map<String, Any> {
@@ -706,10 +741,28 @@ internal class TurnAdmission(
         }
 
         fun readToolCheckpoint(active: Stored, lease: Lease): Map<String, Any> {
-            val attempt = active.attempt
-            val bytes = storage.get(toolKey)
+            val result = decodeToolCheckpoint(active.attempt, storage.get(toolKey))
+            requireLiveLease(lease)
+            if (!storage.get(currentKey).contentEquals(active.bytes) || !storage.get(leaseKey).contentEquals(lease.bytes)) {
+                throw HttpFailure(409, "Turn admission changed concurrently")
+            }
+            return result
+        }
+
+        fun resumeToolGuard(attempt: Attempt, format: String): StorageGuard {
+            val bytes = storage.get(toolKey) ?: pendingOutcome()
+            val state = decodeToolCheckpoint(attempt, bytes)
+            if (state["format"] != format) changedIdentity()
+            if (format == TURN_TOOL_WRITE_CHECKPOINT_FORMAT) {
+                val revision = attempt.workspaceRevision ?: pendingOutcome()
+                if (revision <= 0 || workspaces.read(id.toString()).revision < revision) pendingOutcome()
+            } else if (attempt.hasEffects || attempt.workspaceRevision != null) pendingOutcome()
+            return StorageGuard(toolKey, bytes)
+        }
+
+        private fun decodeToolCheckpoint(attempt: Attempt, bytes: ByteArray?): Map<String, Any> {
             val digest = attempt.toolCheckpointDigest
-            val result: Map<String, Any> = try {
+            return try {
                 if (digest == null) {
                     check(bytes == null)
                     mapOf("status" to "absent")
@@ -719,10 +772,12 @@ internal class TurnAdmission(
                     val state = props.text("state")
                     val revision = attempt.workspaceRevision
                     val format = if (attempt.hasRecoverableWrite) TURN_TOOL_WRITE_CHECKPOINT_FORMAT else TURN_TOOL_CHECKPOINT_FORMAT
+                    val through = props.path("through_turn")
                     check(row.path("source").longValue() == id && row.path("target") == toolTarget &&
                         row.path("version").longValue() == attempt.turnNumber &&
                         props.text("event_id") == attempt.eventId && props.text("request_id") == attempt.identity.requestId &&
-                        props.text("input_hash") == attempt.identity.inputHash && props.path("through_turn").longValue() == attempt.throughTurn &&
+                        props.text("input_hash") == attempt.identity.inputHash && through.isIntegralNumber &&
+                        through.canConvertToLong() && through.longValue() == attempt.throughTurn &&
                         props.text("format") == format && toolCheckpointHash(state, revision) == digest)
                     buildMap {
                         put("format", format)
@@ -733,11 +788,6 @@ internal class TurnAdmission(
             } catch (_: Exception) {
                 throw HttpFailure(503, "Stored tool checkpoint is unavailable")
             }
-            requireLiveLease(lease)
-            if (!storage.get(currentKey).contentEquals(active.bytes) || !storage.get(leaseKey).contentEquals(lease.bytes)) {
-                throw HttpFailure(409, "Turn admission changed concurrently")
-            }
-            return result
         }
 
         fun save(
@@ -748,6 +798,7 @@ internal class TurnAdmission(
             conflictStatus: Int = 409,
             requestGuard: StorageGuard? = null,
             requireEmptyToolCheckpoint: Boolean = false,
+            toolCheckpointGuard: StorageGuard? = null,
         ): Stored {
             val version = (before?.version ?: 0) + 1
             val current = encode(CURRENT, version, attempt)
@@ -761,6 +812,7 @@ internal class TurnAdmission(
             val guards = buildList {
                 add(StorageGuard(currentKey, before?.bytes))
                 requestGuard?.let { add(it) }
+                toolCheckpointGuard?.let { add(it) }
                 if (requireEmptyToolCheckpoint) add(StorageGuard(toolKey, null))
                 if (leaseChange != null) add(StorageGuard(leaseKey, leaseChange.prior?.bytes))
                 if (clearTool) add(StorageGuard(toolKey, toolBytes))

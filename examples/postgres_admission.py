@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
+from hmac import compare_digest
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from repository import RepositoryError
+from nanobot_inflight import FORMAT as READ_FORMAT, WRITE_FORMAT
 from turn_admission import AdmissionError, EVENT_ID, _failure
 
 
@@ -211,6 +213,56 @@ class PostgresAdmission:
                 return self._terminal(self._retire(connection, row, retain_read=True))
             message = "Turn attempt is already running" if row["status"] == "running" else "Another turn attempt is unresolved"
             raise _failure(409, "recover", message)
+
+    def resume_checkpoint(self, identity, through_turn, format_name):
+        request_id, input_hash = self._identity(identity, through_turn)
+        if format_name not in (READ_FORMAT, WRITE_FORMAT):
+            raise AdmissionError(400, "Invalid native checkpoint format.")
+        uncertain = AdmissionError(503, "The native checkpoint is unconfirmed.", delivery_uncertain=True)
+        with self._transaction(existing_member=True) as (connection, head):
+            row = self._find(connection, request_id) if head is not None else None
+            if row is None:
+                raise uncertain
+            self._check(row, input_hash, through_turn)
+            if row["status"] in TERMINAL:
+                return self._terminal(row)
+            if head != through_turn:
+                raise AdmissionError(409, "Conversation head changed.")
+            expired = row["status"] in ACTIVE and row["live"] is False and row["owner_token"] is not None
+            released = row["status"] == "released" and row["owner_token"] is None and row["deadline"] is None
+            active = self._active(connection)
+            if not (expired or released) or (active is not None and active["request_id"] != request_id):
+                raise uncertain
+            revision = row["tool_checkpoint_revision"]
+            stored = connection.execute("""
+                SELECT request_id, input_hash, through_turn, event_id, format, state
+                FROM agent_demo.turn_tool_checkpoints WHERE member_id = %s
+            """, (self.member,)).fetchone()
+            digest = row["tool_checkpoint_digest"]
+            if (stored is None or not isinstance(digest, bytes)
+                    or stored[:4] != (request_id, input_hash, through_turn, row["event_id"])
+                    or stored[4] not in (READ_FORMAT, WRITE_FORMAT)
+                    or not compare_digest(sha256(stored[5]).digest(), digest)):
+                raise uncertain
+            writes = stored[4] == WRITE_FORMAT
+            if row["has_effects"] != writes or (revision is not None) != writes or (writes and revision < 1):
+                raise uncertain
+            if writes:
+                current_revision, = connection.execute(
+                    "SELECT workspace_revision FROM agent_demo.members WHERE member_id = %s", (self.member,),
+                ).fetchone()
+                if current_revision < revision:
+                    raise uncertain
+            if stored[4] != format_name:
+                raise AdmissionError(409, "Native checkpoint format does not match.")
+            owner = str(uuid4())
+            connection.execute("""
+                UPDATE agent_demo.turn_attempts
+                SET status = 'ready', owner_token = %s, deadline = clock_timestamp() + %s * interval '1 second'
+                WHERE member_id = %s AND request_id = %s
+            """, (owner, self.lease_seconds, self.member, request_id))
+            return {"status": "ready", "ownerToken": owner, "eventId": row["event_id"],
+                    "turnNumber": through_turn + 1, **self.schedule}
 
     def stop(self, identity, through_turn):
         request_id, input_hash = self._identity(identity, through_turn)

@@ -35,7 +35,7 @@ MAX_PROGRESS_EVENTS = 64
 MAX_PROGRESS_CHARACTERS = 16_384
 MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-ACTIONS = r"execute|execute-if-unseen|reconcile|stop|turns/(?P<request_id>[0-9a-f]{32})"
+ACTIONS = r"execute|execute-if-unseen|resume-checkpoint|reconcile|stop|turns/(?P<request_id>[0-9a-f]{32})"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
 OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories|approval-result|stop-approval-result)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
@@ -182,7 +182,9 @@ def _stop(conversation, provider, request, *, approval_identity=None):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     fingerprint_input = message if approval_identity is None else approval_identity
-    fingerprint_mode = provider if approval_identity is None else f"{provider}:{service_approval.DOMAIN}"
+    fingerprint_mode = "live:recover-write" if conversation.recovery_mode == "write" else provider
+    if approval_identity is not None:
+        fingerprint_mode = f"{provider}:{service_approval.DOMAIN}"
     identity = {"requestId": request_id,
                 "inputHash": request_fingerprint(fingerprint_input, conversation.checkpoint_runtime, fingerprint_mode)}
     try:
@@ -200,11 +202,11 @@ def _reconcile(conversation, provider, request):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     settle = getattr(conversation.admission, "settle", None)
-    if (settle is None or conversation.recovery_mode is not None
-            or getattr(conversation, "inflight_checkpoint", None) is not None):
+    if settle is None:
         return _unknown(request_id, turn)
+    mode = "live:recover-write" if conversation.recovery_mode == "write" else provider
     identity = {"requestId": request_id,
-                "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, provider)}
+                "inputHash": request_fingerprint(message, conversation.checkpoint_runtime, mode)}
     try:
         receipt = settle(identity, through)
     except AdmissionError as error:
@@ -216,7 +218,8 @@ def _reconcile(conversation, provider, request):
     return _terminal_receipt(conversation, request_id, turn, receipt, expected_message=message)
 
 
-def _execute(conversation, provider, request, *, progress=None, approval_identity=None, if_unseen=False):
+def _execute(conversation, provider, request, *, progress=None, approval_identity=None, if_unseen=False,
+             resume_checkpoint=False):
     request_id, through, message = (request[name] for name in ("requestId", "throughTurn", "message"))
     turn = through + 1
     try:
@@ -226,6 +229,8 @@ def _execute(conversation, provider, request, *, progress=None, approval_identit
             options = {"progress": progress} if progress is not None else {}
             if if_unseen:
                 options["if_unseen"] = True
+            if resume_checkpoint:
+                options["resume_checkpoint"] = True
             receipt = conversation.append(message, through, conversation.checkpoint_runtime, provider, request_id, **options)
     except RepositoryError as error:
         if error.delivery_uncertain:
@@ -253,8 +258,13 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
         raise ValueError("Live progress requires a configured live model provider.")
     for conversation in scopes.values():
         if (conversation.checkpoint_runtime is None or conversation.admission is None
-                or conversation.mixed_checkpoints is not None or conversation.recovery_mode is not None):
+                or conversation.mixed_checkpoints is not None):
             raise ValueError("Service execution requires admission and one fixed completed-native runtime per scope.")
+        if conversation.recovery_mode is not None and (
+            not agent_scopes or provider != "live" or conversation.checkpoint_runtime != "nanobot"
+            or getattr(conversation, "inflight_checkpoint", None) is None
+        ):
+            raise ValueError("Service tool recovery requires a fixed live nanobot owner-agent scope.")
         if provider == "live" and (conversation.provider is None or conversation.checkpoint_runtime == "browser-use"):
             raise ValueError("Each service scope must support the configured model mode.")
 
@@ -546,11 +556,12 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                                                include_admission=include_admission)
                 stop_progress(scope, body)
                 return self.respond(status, body)
-            if self.command != "POST" or action not in ("execute", "execute-if-unseen", "reconcile", "stop"):
+            if self.command != "POST" or action not in ("execute", "execute-if-unseen", "resume-checkpoint",
+                                                        "reconcile", "stop"):
                 return self.respond(405, {"status": "not_sent"})
             if url.query:
                 return self.respond(400, {"status": "not_sent"})
-            if action == "reconcile" and len(self.headers.get_all("Content-Type", [])) > 1:
+            if action in ("reconcile", "resume-checkpoint") and len(self.headers.get_all("Content-Type", [])) > 1:
                 return self.respond(400, {"status": "not_sent"})
             try:
                 request = self.read_json(MAX_REQUEST_BYTES)
@@ -580,10 +591,14 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 status, body = _stop(conversation, provider, request)
                 stop_progress(scope, body)
                 return self.respond(status, body)
-            if action == "reconcile":
+            if action in ("reconcile", "resume-checkpoint"):
                 if self.headers.get_all("Accept", []) == ["text/event-stream"]:
                     return self.respond(406, {"status": "not_sent"})
-                return self.respond(*_reconcile(conversation, provider, request))
+                if action == "reconcile":
+                    return self.respond(*_reconcile(conversation, provider, request))
+                if conversation.recovery_mode is None:
+                    return self.respond(*_unknown(request_id, through + 1))
+                return self.respond(*_execute(conversation, provider, request, resume_checkpoint=True))
             if_unseen = action == "execute-if-unseen"
             if self.headers.get_all("Accept", []) == ["text/event-stream"]:
                 if if_unseen or not live_progress:

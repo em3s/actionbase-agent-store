@@ -202,6 +202,29 @@ admission environment variables and the PostgreSQL DSN described above.
 Use `--actionbase-url URL` if the authority listens on a different address
 from `http://127.0.0.1:8080`.
 
+##### Resume a saved nanobot tool result
+
+For a fixed nanobot owner/agent binding with `--service-provider live`, opt in
+with `--service-recover-nanobot OWNER/AGENT=read|write`. Choose one mode per
+scope. It covers one managed read or write per turn on `USER.md` or
+`memory/MEMORY.md`. Keep the same binding, mode, and configured model when
+restarting the host.
+
+After a worker exits, send `POST /resume-checkpoint` under the same owner/agent
+route with the original JSON `requestId`, `throughTurn`, and `message`, and
+the same agent bearer. The authority regrants the exact request only after
+confirming lease expiry and a matching durable tool checkpoint. The new
+process restores the saved result in memory and continues with tools disabled.
+A saved write keeps its original workspace revision. The host uses no
+persistent local session for this recovery.
+
+Read the exact receipt for the final result. If recovery remains unconfirmed,
+keep the original request and retry the exact recovery route. Use
+`/reconcile` for ordinary recorded requests without this recovery profile.
+
+Run `uv run --no-env-file contracts/service_resume_checkpoint.py --backend both --mode both --layout both`
+against disposable authorities configured with a short admission lease.
+
 ##### Read and replace an agent workspace
 
 With owner/agent bindings, use `GET` or `PUT` on

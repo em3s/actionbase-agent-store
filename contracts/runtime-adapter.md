@@ -62,6 +62,13 @@ committed effects and the accepted cursor. Reconciliation does not grant
 ownership or invoke a model. Recoverable tool attempts keep their
 checkpoint-specific recovery semantics.
 
+For a configured in-flight recovery profile, an authority may regrant the
+exact expired request only after verifying its private tool checkpoint. The
+host validates the saved frame again under the new owner before continuing
+with tools disabled. A missing or invalid checkpoint leaves the outcome
+unconfirmed without replaying the original tool. The authority remains the
+source of recovery state across host restarts.
+
 ## Adapter requirements
 
 [`MemberRepository`](../examples/repository.py) covers head and bounded

@@ -42,7 +42,7 @@ from hermes_checkpoint import HermesCheckpointTransport
 from mixed_checkpoint import FORMATS as MIXED_NATIVE_FORMATS, MixedCheckpointTransport
 from nanobot_checkpoint import CheckpointError, NanobotCheckpointTransport, PicoClawCheckpointTransport, TOKEN_ENV
 from nanobot_inflight import (
-    FORMAT as READ_FORMAT, SAFE_PATHS, WRITE_FORMAT, NanobotInflightTransport,
+    FORMAT as READ_FORMAT, SAFE_PATHS, WRITE_FORMAT, NanobotInflightTransport, ReadBoundaryError,
     capture_read, capture_write, continue_saved_read, hydrate_read, managed_write_fields, resume_projection,
     run_admitted_read_input,
 )
@@ -256,7 +256,8 @@ class WorkspaceContextBuilder(ContextBuilder):
 
 
 async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_workspace, replace_workspace,
-                      *, native_chain=None, native_gap=(), inflight=None, recovery_mode=None):
+                      *, native_chain=None, native_gap=(), inflight=None, recovery_mode=None,
+                      require_checkpoint=False):
     root = runtime_workspace.root
     workspace = root / "workspace"
     workspace.mkdir()
@@ -296,6 +297,8 @@ async def run_nanobot(message, turns, provider, trace, runtime_workspace, read_w
                 workspace_receipt = {"revision": saved_tool["workspaceRevision"], "files": [path]}
         if trace:
             trace("Runtime", f"Check native {recovery_mode} checkpoint", {"restored": saved_tool is not None})
+    if require_checkpoint and saved_tool is None:
+        raise ReadBoundaryError("The saved native checkpoint is unavailable.", status=503, preserve_attempt=True)
     model = WebDemoModel(message, provider, trace, runtime_workspace, recovery_mode=recovery_mode,
                          resuming=saved_tool is not None)
     tools = ToolRegistry()
@@ -726,11 +729,16 @@ class Conversation:
         }
 
     def append(self, message, through_turn, runtime=None, provider_mode="demo", request_id=None, *,
-               progress=None, if_unseen=False):
+               progress=None, if_unseen=False, resume_checkpoint=False):
         if if_unseen and (self.admission is None or request_id is None):
             raise RequestError(HTTPStatus.BAD_REQUEST, "An unseen-only turn requires admission and a request ID.")
         if runtime is None:
             runtime = self.checkpoint_runtime or "nanobot"
+        if resume_checkpoint and (if_unseen or self.admission is None or request_id is None
+                                  or self.inflight_checkpoint is None or self.recovery_mode not in ("read", "write")
+                                  or runtime != "nanobot" or provider_mode != "live"):
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "The native checkpoint is unconfirmed.",
+                               delivery_uncertain=True)
         if self.mixed_checkpoints is not None and runtime not in MIXED_NATIVE_FORMATS:
             raise RequestError(HTTPStatus.CONFLICT, "Mixed native mode only supports nanobot and PicoClaw.")
         if self.checkpoint_runtime is not None and runtime != self.checkpoint_runtime:
@@ -750,7 +758,7 @@ class Conversation:
                 validate_prompt(message, through_turn)
             except ValueError as error:
                 raise RequestError(HTTPStatus.BAD_REQUEST, str(error)) from None
-        if not self.lock.acquire(blocking=not if_unseen):
+        if not self.lock.acquire(blocking=not (if_unseen or resume_checkpoint)):
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
                                delivery_uncertain=True)
         try:
@@ -770,14 +778,16 @@ class Conversation:
             if self.provider and self.provider.api_key in message:
                 raise RequestError(HTTPStatus.BAD_REQUEST, "A message cannot contain the server API key.")
             turn_number = through_turn + 1
-            action = "POST execute-if-unseen" if if_unseen else "POST /api/turns"
+            action = ("POST resume-checkpoint" if resume_checkpoint else
+                      "POST execute-if-unseen" if if_unseen else "POST /api/turns")
             with self.trace.step("Browser → Demo", action,
                                  runtime=runtime, turnNumber=turn_number) as observed:
                 if self.admission is None:
                     result = self._append_turn(message, turn_number, runtime, provider_mode, provider, request_id)
                 else:
                     result = self._append_admitted(message, through_turn, runtime, provider_mode, provider, request_id,
-                                                   progress=progress, if_unseen=if_unseen)
+                                                   progress=progress, if_unseen=if_unseen,
+                                                   resume_checkpoint=resume_checkpoint)
                 observed["status"] = 202
                 return result
         finally:
@@ -835,7 +845,7 @@ class Conversation:
 
     def execute_turn(self, message, turn_number, runtime, provider_mode, provider, request_id,
                      prepared, write_workspace, *, write_memory=None, admitted_attempt=None, progress=None,
-                     approval_result=False):
+                     approval_result=False, require_checkpoint=False):
         native_state, history, workspace_state, native_gap = prepared
         workspace_receipt = None
         completed_turn = None
@@ -892,7 +902,7 @@ class Conversation:
                     event_id, payload, workspace_receipt, completed_turn = asyncio.run(run_nanobot(
                         message, history, provider, runtime_trace, workspace,
                         self.read_workspace, write_workspace, native_chain=native_state, native_gap=native_gap,
-                        inflight=inflight, recovery_mode=self.recovery_mode,
+                        inflight=inflight, recovery_mode=self.recovery_mode, require_checkpoint=require_checkpoint,
                     ))
                 elif runtime in self.completed_adapters:
                     adapter = self.completed_adapters[runtime]
@@ -946,7 +956,7 @@ class Conversation:
         }, workspace_receipt, completed_turn
 
     def _append_admitted(self, message, through_turn, runtime, provider_mode, provider, request_id, *,
-                         progress=None, approval_identity=None, if_unseen=False):
+                         progress=None, approval_identity=None, if_unseen=False, resume_checkpoint=False):
         # Keep existing fingerprints for ordinary and read recovery requests.
         mode = "live:recover-write" if self.recovery_mode == "write" else provider_mode
         if approval_identity is not None:
@@ -962,17 +972,23 @@ class Conversation:
             # first claim may execute an unseen-only turn.
             raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
                                delivery_uncertain=True)
-        if attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
+        if resume_checkpoint or attempt is None or attempt.identity != identity or attempt.through_turn != through_turn:
             try:
-                with self.trace.step(self.storage_component, "Claim turn", mode="admitted",
+                action = "Regrant native checkpoint" if resume_checkpoint else "Claim turn"
+                with self.trace.step(self.storage_component, action, mode="admitted",
                                      turnNumber=through_turn + 1) as observed:
-                    grant = (self.admission.claim(identity, through_turn, if_unseen=True)
-                             if if_unseen else self.admission.claim(identity, through_turn))
+                    if resume_checkpoint:
+                        format_name = WRITE_FORMAT if self.recovery_mode == "write" else READ_FORMAT
+                        grant = self.admission.resume_checkpoint(identity, through_turn, format_name)
+                    elif if_unseen:
+                        grant = self.admission.claim(identity, through_turn, if_unseen=True)
+                    else:
+                        grant = self.admission.claim(identity, through_turn)
                     observed["status"] = grant["status"]
                     if "eventId" in grant:
                         observed["eventId"] = grant["eventId"]
             except AdmissionError as error:
-                if if_unseen and error.status != HTTPStatus.CONFLICT:
+                if (if_unseen or resume_checkpoint) and error.status != HTTPStatus.CONFLICT:
                     raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
                                        delivery_uncertain=True) from None
                 raise RequestError(error.status, str(error), delivery_uncertain=error.delivery_uncertain) from None
@@ -980,7 +996,12 @@ class Conversation:
                 raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Turn outcome is not confirmed.",
                                    delivery_uncertain=True)
             if grant["status"] == "completed":
+                if resume_checkpoint:
+                    self.local_admission = None
                 return self._admission_result(grant, runtime)
+            if resume_checkpoint and grant["status"] == "interrupted":
+                self.local_admission = None
+                self._interrupt_admission(grant["hasEffects"])
             self._check_recovered_interruption(grant)
             attempt = LocalAdmission(identity, through_turn, grant, runtime)
             self.local_admission = attempt
@@ -996,6 +1017,8 @@ class Conversation:
                 interval = self.admission.start(identity, attempt.owner)
             except AdmissionError as error:
                 if error.reason == "lease-ended":
+                    if resume_checkpoint:
+                        self._retry_native_tool()
                     return self._recover_fenced(attempt)
                 if error.status == 409:
                     self.local_admission = None
@@ -1018,18 +1041,20 @@ class Conversation:
                             writes.workspace if self.recovery_mode != "write" else None,
                             write_memory=writes.memory if self.recovery_mode != "write" else None,
                             admitted_attempt=attempt, progress=authorized_progress if progress is not None else None,
-                            approval_result=approval_identity is not None,
+                            approval_result=approval_identity is not None, require_checkpoint=resume_checkpoint,
                         )
                 except Exception as error:
                     failure = error
                 finally:
                     writes.close()
             if heartbeat.fenced.is_set():
+                if resume_checkpoint:
+                    self._retry_native_tool()
                 return self._recover_fenced(attempt)
             if failure is not None:
                 return self._fail_admission(attempt, failure)
             attempt.phase = "completed-run"
-        return self._complete_admission(attempt, runtime)
+        return self._complete_admission(attempt, runtime, resume_checkpoint=resume_checkpoint)
 
     @staticmethod
     def _interrupt_admission(has_effects):
@@ -1097,7 +1122,7 @@ class Conversation:
         self.local_admission = None
         raise attempt.failure
 
-    def _complete_admission(self, attempt, runtime):
+    def _complete_admission(self, attempt, runtime, *, resume_checkpoint=False):
         event, workspace_receipt, checkpoint = attempt.result
         workspace_revision = workspace_receipt["revision"] if workspace_receipt is not None else None
         try:
@@ -1111,6 +1136,8 @@ class Conversation:
                 except AdmissionError as error:
                     if error.status != 409:
                         raise
+                    if resume_checkpoint:
+                        self._retry_native_tool()
                     if error.reason == "lease-ended":
                         if self.inflight_checkpoint is not None:
                             return self._recover_fenced(attempt)
@@ -1468,6 +1495,8 @@ def main():
                         help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
     parser.add_argument("--service-agent", action="append", default=[], metavar="OWNER/AGENT=MEMBER_ID:RUNTIME",
                         help="Bind one explicitly provisioned member and runtime to an owner and agent service route.")
+    parser.add_argument("--service-recover-nanobot", action="append", default=[], metavar="OWNER/AGENT=read|write",
+                        help="Allow one recoverable managed nanobot tool on a fixed live service scope.")
     parser.add_argument("--service-keyed-memory", action="store_true",
                         help="Allow one exact keyed memory read in fixed ZeroClaw owner and agent service turns.")
     parser.add_argument("--service-calendar-file", type=Path, metavar="FILE",
@@ -1513,6 +1542,18 @@ def main():
                 or args.native_runtime is not None or args.tenant_native_runtime):
             parser.error("--service-agent requires --service-auth-file and exclusive member and native runtime bindings")
         tenant_ids, bindings = configure_service_agents(parser, args.service_agent)
+    service_recovery = {}
+    for setting in args.service_recover_nanobot:
+        scope, _, mode = setting.partition("=")
+        if (not args.service_agent or bindings.get(scope) != "nanobot" or scope in service_recovery
+                or mode not in ("read", "write") or args.service_provider != "live"):
+            parser.error("use --service-recover-nanobot OWNER/AGENT=read|write once per fixed live nanobot service agent")
+        service_recovery[scope] = mode
+    if service_recovery:
+        if provider is None or len(provider.model) > 128:
+            parser.error("--service-recover-nanobot requires a configured live model name of at most 128 characters")
+        if args.backend == "actionbase" and not (os.getenv(TOKEN_ENV) and os.getenv(ADMISSION_TOKEN_ENV)):
+            parser.error(f"--service-recover-nanobot requires {TOKEN_ENV} and {ADMISSION_TOKEN_ENV}")
     if args.service_keyed_memory and (not args.service_agent or set(bindings.values()) != {"zeroclaw"}):
         parser.error("--service-keyed-memory requires fixed ZeroClaw --service-agent bindings")
     for option, path in (("--service-calendar-file", args.service_calendar_file),
@@ -1585,13 +1626,13 @@ def main():
 
         dsn = os.getenv("ACTIONBASE_DEMO_POSTGRES_DSN")
 
-        def scoped_repository(member, native_runtime):
-            checkpoints_runtime = native_runtime if native_requested or args.recovery_mode else None
+        def scoped_repository(member, native_runtime, recovery_mode):
+            checkpoints_runtime = native_runtime if native_requested or recovery_mode else None
             return PostgresRepository(dsn, member, checkpoints_runtime=checkpoints_runtime, admission=True,
-                                      mixed_native=args.mixed_native, recover_nanobot_read=args.recovery_mode == "read",
-                                      recover_nanobot_write=args.recovery_mode == "write")
+                                      mixed_native=args.mixed_native, recover_nanobot_read=recovery_mode == "read",
+                                      recover_nanobot_write=recovery_mode == "write")
     else:
-        def scoped_repository(member, native_runtime):
+        def scoped_repository(member, native_runtime, recovery_mode):
             admission = TurnAdmission.from_environment(args.base_url, member)
             if args.mixed_native:
                 mixed = MixedCheckpointTransport(args.base_url, member, os.environ[TOKEN_ENV],
@@ -1629,17 +1670,18 @@ def main():
             parser.error(str(error))
 
     def scoped_conversation(member, native_runtime, scope=None):
-        repository = scoped_repository(member, native_runtime)
+        recovery_mode = service_recovery.get(scope, args.recovery_mode)
+        repository = scoped_repository(member, native_runtime, recovery_mode)
         inflight = None
-        if args.recovery_mode is not None:
+        if recovery_mode is not None:
             if args.backend == "postgres":
                 inflight = repository.inflight_checkpoint
             else:
-                format_name = WRITE_FORMAT if args.recovery_mode == "write" else READ_FORMAT
+                format_name = WRITE_FORMAT if recovery_mode == "write" else READ_FORMAT
                 inflight = NanobotInflightTransport(args.base_url, member, os.environ[TOKEN_ENV],
                                                     os.environ[ADMISSION_TOKEN_ENV], format_name=format_name)
         return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight,
-                            recovery_mode=args.recovery_mode, service_keyed_memory=args.service_keyed_memory,
+                            recovery_mode=recovery_mode, service_keyed_memory=args.service_keyed_memory,
                             calendar_callback=calendar_callbacks.get(scope),
                             calendar_proposal_callback=proposal_callbacks.get(scope))
 

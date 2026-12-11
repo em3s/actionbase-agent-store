@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from runtime_workspace import MAX_WORKSPACE_REQUEST
-from nanobot_checkpoint import CheckpointError, checkpoint_attachment
+from nanobot_checkpoint import CheckpointError, TOKEN_ENV as SESSION_TOKEN_ENV, checkpoint_attachment
 from tenant_auth import unique_fields
 
 
@@ -49,7 +49,8 @@ def _failure(status, path, message):
         if path == "recover" and message == "Another turn attempt is unresolved":
             return AdmissionError(503, "This turn remains pending. Reload history or retry this request.",
                                   delivery_uncertain=True)
-        if path in {"claim", "recover", "stop", "receipt", "settle"} and message == "Turn admission changed concurrently":
+        if (path in {"claim", "recover", "stop", "receipt", "settle", "resume-checkpoint"}
+                and message == "Turn admission changed concurrently"):
             return AdmissionError(503, "Actionbase could not confirm the turn. Reload history or retry this request.",
                                   delivery_uncertain=True)
         if path == "workspace" and message != "Workspace revision changed":
@@ -75,7 +76,7 @@ def _failure(status, path, message):
 
 
 class TurnAdmission:
-    def __init__(self, base_url, member_id, token, *, timeout=10):
+    def __init__(self, base_url, member_id, token, *, timeout=10, session_token=None):
         endpoint = urlsplit(base_url)
         if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
                 or endpoint.username is not None or endpoint.query or endpoint.fragment):
@@ -86,15 +87,21 @@ class TurnAdmission:
             raise ValueError("Configure a valid bearer credential for turn admission.")
         self._url = f"{base_url.rstrip('/')}/agent-store/internal/v1/admission/{member_id}"
         self._token = token
+        self._session_token = session_token
         self._timeout = timeout
 
     @classmethod
     def from_environment(cls, base_url, member_id):
         token = os.getenv(TOKEN_ENV)
-        return cls(base_url, member_id, token) if token is not None else None
+        return cls(base_url, member_id, token, session_token=os.getenv(SESSION_TOKEN_ENV)) if token is not None else None
 
     def _request(self, method, path, *, body=None, owner=None, limit=MAX_RECEIPT_BYTES, timeout=None):
         headers = {"Authorization": f"Bearer {self._token}"}
+        if path == "resume-checkpoint":
+            token = self._session_token
+            if not isinstance(token, str) or not token or any(not 33 <= ord(char) <= 126 for char in token):
+                raise AdmissionError(503, "Actionbase could not authorize native checkpoint recovery.")
+            headers["X-Actionbase-Session"] = f"Bearer {token}"
         if owner is not None:
             headers["X-Actionbase-Owner"] = owner
         data = None
@@ -122,7 +129,8 @@ class TurnAdmission:
         try:
             if len(data) > limit:
                 raise ValueError
-            if path == "settle" or (path == "receipt" and body is not None and body.get("includeAdmission") is True):
+            if (path in ("settle", "resume-checkpoint")
+                    or (path == "receipt" and body is not None and body.get("includeAdmission") is True)):
                 value = json.loads(data, object_pairs_hook=unique_fields)
             else:
                 value = json.loads(data)
@@ -138,8 +146,17 @@ class TurnAdmission:
         if if_unseen:
             body["ifUnseen"] = True
         status, result = self._request("POST", "claim", body=body)
+        return self._claim_result(status, result, through_turn, allow_terminal=not if_unseen)
+
+    def resume_checkpoint(self, identity, through_turn, format_name):
+        status, result = self._request("POST", "resume-checkpoint", body={
+            **identity, "throughTurn": through_turn, "format": format_name,
+        })
+        return self._claim_result(status, result, through_turn, allow_terminal=True)
+
+    def _claim_result(self, status, result, through_turn, *, allow_terminal):
         if status == 200:
-            if not if_unseen and result.get("status") in ("completed", "interrupted", "stopped"):
+            if allow_terminal and result.get("status") in ("completed", "interrupted", "stopped"):
                 return self._terminal(result, through_turn)
             if (result.keys() == {"status", "ownerToken", "eventId", "turnNumber"} | LEASE_FIELDS
                     and result["status"] == "ready" and self._matches_turn(result, through_turn)

@@ -242,7 +242,7 @@ private fun route(
             require(exchange.requestURI.rawQuery.isNullOrEmpty()) { "Unexpected query parameters" }
             if (relayFailed && action !in setOf("release", "stop", "receipt")) throw HttpFailure(503, "Kafka relay stopped")
             val toolCheckpoint = action == "tool-checkpoint-save" || action == "tool-checkpoint-read"
-            val sessionAuthorized = (action == "tail" || toolCheckpoint) &&
+            val sessionAuthorized = (action == "tail" || action == "resume-checkpoint" || toolCheckpoint) &&
                 checkpointEndpoint?.authorized(exchange.requestHeaders["X-Actionbase-Session"]?.singleOrNull()) == true
             val limit = if (toolCheckpoint) MAX_TOOL_CHECKPOINT_REQUEST_BYTES else MAX_ADMISSION_REQUEST_BYTES
             return endpoint.call(member, action, exchange.body(conversationEventReader, limit),
