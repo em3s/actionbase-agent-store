@@ -78,6 +78,15 @@ internal class AgentMemory(
     }
 
     fun recall(member: String, params: Map<String, String>): Map<String, List<MemoryEntry>> {
+        if ("key" in params) {
+            require(params.keys == setOf("runtime", "key")) { "Exact recall requires only runtime and key" }
+            val scope = scope(member, params)
+            val key = memoryKey(params.getValue("key"))
+            val rowKey = scope.rowKey(json.nodeFactory.textNode(scope.target(key)))
+            val entry = storage.get(rowKey)?.let { decode(it, scope).entry }
+            check(entry == null || entry.key == key) { "Stored memory key does not match" }
+            return mapOf("memories" to listOfNotNull(entry))
+        }
         require(params.keys.all { it in recallFields }) { "Unexpected recall parameter" }
         val scope = scope(member, params)
         val limit = params["limit"]?.let {

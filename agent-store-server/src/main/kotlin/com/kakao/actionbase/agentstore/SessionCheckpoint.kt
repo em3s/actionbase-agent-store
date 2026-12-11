@@ -156,6 +156,7 @@ internal class SessionCheckpointEndpoint(
 }
 
 internal fun requireCheckpointScope(runtime: String, format: String) {
+    if (runtime == "zeroclaw" && format == ZEROCLAW_MEMORY_CHECKPOINT_FORMAT) return
     val supportedFormat = when (runtime) {
         "nanobot" -> NANOBOT_CHECKPOINT_FORMAT
         "picoclaw" -> PICOCLAW_CHECKPOINT_FORMAT
@@ -203,8 +204,8 @@ private fun validateCheckpointState(state: JsonNode, format: String) {
         validateOpenClawCheckpoint(state)
     } else if (format == HERMES_CHECKPOINT_FORMAT) {
         validateHermesCheckpoint(state)
-    } else if (format == ZEROCLAW_CHECKPOINT_FORMAT) {
-        validateZeroClawCheckpoint(state)
+    } else if (format == ZEROCLAW_CHECKPOINT_FORMAT || format == ZEROCLAW_MEMORY_CHECKPOINT_FORMAT) {
+        validateZeroClawCheckpoint(state, format)
     }
 }
 

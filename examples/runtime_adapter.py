@@ -99,6 +99,7 @@ class RuntimeTurn:
     workspace: RuntimeWorkspace
     workspace_access: WorkspaceAccess | None = None
     progress: Callable[[dict], None] | None = None
+    recall_memory: Callable[[dict], dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,12 @@ def bind_completed_adapter(runtime, executable) -> RuntimeAdapter:
         snapshot_runner = import_module(module[runtime]).run_snapshot_turn
 
         def runner(executable, turn):
-            options = {"progress": turn.progress} if runtime == "zeroclaw" and turn.progress is not None else {}
+            options = {}
+            if runtime == "zeroclaw":
+                if turn.progress is not None:
+                    options["progress"] = turn.progress
+                if turn.recall_memory is not None:
+                    options["recall_memory"] = turn.recall_memory
             return snapshot_runner(turn.message, turn.history, executable, prior=turn.prior,
                                    provider=turn.provider, trace=turn.trace, workspace=turn.workspace, **options)
 

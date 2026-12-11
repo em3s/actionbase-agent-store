@@ -196,6 +196,42 @@ Run `uv run --no-env-file contracts/agent_workspace.py --backend both` with
 the disposable Actionbase authority, tokens, and PostgreSQL DSN described
 above.
 
+##### Manage an agent's keyed memory
+
+Use the configured owner/agent bearer on
+`/agent-store/service/v1/owners/{owner}/agents/{agent}/memories`. The app
+authorizes the user for the agent. The route uses the agent's fixed runtime
+scope. Keyed entries are separate from the managed workspace `MEMORY.md` file.
+
+- `GET` returns `{memories: [...]}`. Use an optional `query` for literal
+  case-insensitive matching against key, content, or category, and `limit`
+  from 0 to 100 (default 5). Results are ordered by most recent update.
+  Use `?key=...` alone for an exact lookup, which returns zero or one entry.
+- `POST` upserts a JSON `{key, content, category?}` and returns the current
+  entry, including `createdAt` and `updatedAt`. The default category is `core`.
+- `DELETE` takes a JSON body `{key}` and returns `{removed: true}` if the exact
+  entry existed, or `{removed: false}` if it was already missing. Write
+  requests use no query string.
+
+Lengths are measured in UTF-8 bytes. Keys and categories allow up to 256
+bytes, content up to 16 KiB, and JSON write bodies up to 128 KiB. Successful
+requests return HTTP 200 with `Cache-Control: no-store`.
+
+With fixed ZeroClaw `--service-agent` bindings, opt in to
+`--service-keyed-memory` to offer one bounded, read-only
+`agent_store__memory_get` call per turn. It takes `{key}` and returns
+`{key, content, category}` or `{key, missing: true}`. An existing fixed
+ZeroClaw statistics session can continue in this mode. Keep the flag
+enabled when resuming a keyed-memory checkpoint.
+
+Later lookups of a deleted key return `missing`. A result saved in an
+earlier checkpoint remains part of that session's native history. The
+service progress stream exposes only statistics tool notifications.
+
+Run `uv run --no-env-file contracts/agent_memories.py --backend both` with
+the disposable Actionbase authority, tokens, and PostgreSQL DSN described
+above.
+
 #### Preview live ZeroClaw text
 
 With the [pinned ZeroClaw runner](#resume-completed-zeroclaw-sessions), set

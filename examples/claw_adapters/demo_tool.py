@@ -33,7 +33,8 @@ def conversation_stats(turns, arguments):
 
 
 @contextmanager
-def demo_tool_server(turns, trace=None, *, native_name=NAME, workspace_tools=(), workspace_dispatch=None):
+def demo_tool_server(turns, trace=None, *, native_name=NAME, workspace_tools=(), workspace_dispatch=None,
+                     include_stats=True, workspace_result_text=json.dumps):
     """Expose conversation stats and optional scoped workspace tools via loopback MCP."""
     workspace_names = {tool["name"] for tool in workspace_tools}
     if workspace_names and (workspace_dispatch is None or NAME in workspace_names):
@@ -78,11 +79,12 @@ def demo_tool_server(turns, trace=None, *, native_name=NAME, workspace_tools=(),
                     "serverInfo": {"name": "agent-store-demo", "version": "1"},
                 }
             elif method == "tools/list":
-                result = {"tools": [{
+                stats = [{
                     "name": NAME, "description": DESCRIPTION, "inputSchema": PARAMETERS,
                     "annotations": {"readOnlyHint": True},
-                }, *workspace_tools]}
-            elif method == "tools/call" and isinstance(params, dict) and params.get("name") == NAME:
+                }] if include_stats else []
+                result = {"tools": [*stats, *workspace_tools]}
+            elif include_stats and method == "tools/call" and isinstance(params, dict) and params.get("name") == NAME:
                 arguments = params.get("arguments", {})
                 started = monotonic()
                 try:
@@ -105,7 +107,7 @@ def demo_tool_server(turns, trace=None, *, native_name=NAME, workspace_tools=(),
                 except (UnicodeError, ValueError):
                     result = {"isError": True, "content": [{"type": "text", "text": "Invalid workspace tool arguments."}]}
                 else:
-                    result = {"content": [{"type": "text", "text": json.dumps(value)}]}
+                    result = {"content": [{"type": "text", "text": workspace_result_text(value)}]}
             elif method == "ping":
                 result = {}
             else:

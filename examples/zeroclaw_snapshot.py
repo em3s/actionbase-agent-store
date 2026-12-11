@@ -5,9 +5,11 @@ import re
 
 
 FORMAT = "zeroclaw-0.9.0-snapshot-v1"
+MEMORY_FORMAT = "zeroclaw-0.9.0-memory-snapshot-v1"
 MAX_STATE_BYTES = 128 * 1024
 MAX_HISTORY = 256
 TOOL_NAME = "demo__conversation_stats"
+MEMORY_TOOL_NAME = "agent_store__memory_get"
 _CALL_ID = re.compile(r"[A-Za-z0-9_:-]{1,128}")
 _MEDIA = re.compile(r"\[(?:IMAGE|FILE|VIDEO|AUDIO):", re.I)
 
@@ -38,16 +40,38 @@ def _arguments(text):
     return json.dumps(arguments, sort_keys=True)
 
 
-def _tool_call(call):
+def _memory_text(value, maximum):
+    if not isinstance(value, str) or len(value.encode("utf-8")) > maximum:
+        raise ValueError("Invalid ZeroClaw memory text.")
+    return value
+
+
+def memory_key(value):
+    key = _memory_text(value, 256)
+    if not key or key.startswith("p|"):
+        raise ValueError("Invalid ZeroClaw memory key.")
+    return key
+
+
+def _tool_call(call, allow_memory):
     if (not isinstance(call, dict) or call.keys() != {"id", "name", "arguments"}
-            or not isinstance(call["id"], str) or not _CALL_ID.fullmatch(call["id"])
-            or call["name"] != TOOL_NAME):
+            or not isinstance(call["id"], str) or not _CALL_ID.fullmatch(call["id"])):
         raise ValueError("Unexpected ZeroClaw native tool.")
-    arguments = _arguments(call["arguments"])
-    return {"id": call["id"], "type": "function", "function": {"name": TOOL_NAME, "arguments": arguments}}
+    name, raw = call["name"], call["arguments"]
+    if name == TOOL_NAME:
+        arguments = _arguments(raw)
+    elif allow_memory and name == MEMORY_TOOL_NAME:
+        _memory_text(raw, 2048)
+        fields = json.loads(raw, object_pairs_hook=unique_fields)
+        if not isinstance(fields, dict) or fields.keys() != {"key"}:
+            raise ValueError("Invalid ZeroClaw memory arguments.")
+        arguments = json.dumps({"key": memory_key(fields["key"])}, sort_keys=True)
+    else:
+        raise ValueError("Unexpected ZeroClaw native tool.")
+    return {"id": call["id"], "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
-def _assistant(content):
+def _assistant(content, allow_memory):
     try:
         value = json.loads(content, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
@@ -57,14 +81,14 @@ def _assistant(content):
             relaxed = None
         if isinstance(relaxed, dict) and "tool_calls" in relaxed:
             raise ValueError("Invalid ZeroClaw assistant tool frame.") from None
-        return {"role": "assistant", "content": content}
+        return {"role": "assistant", "content": _text(content)}
     if not isinstance(value, dict) or "tool_calls" not in value:
-        return {"role": "assistant", "content": content}
+        return {"role": "assistant", "content": _text(content)}
     if (value.keys() != {"content", "tool_calls"}
             or not isinstance(value["tool_calls"], list) or len(value["tool_calls"]) != 1):
         raise ValueError("Invalid ZeroClaw assistant tool frame.")
     return {"role": "assistant", "content": (_text(value["content"]) or None) if value["content"] is not None else None,
-            "tool_calls": [_tool_call(value["tool_calls"][0])]}
+            "tool_calls": [_tool_call(value["tool_calls"][0], allow_memory)]}
 
 
 def _tool_result(content, call):
@@ -73,6 +97,18 @@ def _tool_result(content, call):
                                                              {"tool_call_id", "content", "attachments"})
             or result.get("attachments", []) != [] or result["tool_call_id"] != call["id"]):
         raise ValueError("Unexpected ZeroClaw tool result.")
+    if call["function"]["name"] == MEMORY_TOOL_NAME:
+        text = _memory_text(result["content"], MAX_STATE_BYTES)
+        value = json.loads(text, object_pairs_hook=unique_fields)
+        key = json.loads(call["function"]["arguments"])["key"]
+        if not isinstance(value, dict) or value.get("key") != key:
+            raise ValueError("Invalid ZeroClaw memory result key.")
+        if value.keys() == {"key", "content", "category"}:
+            _memory_text(value["content"], 16 * 1024)
+            _memory_text(value["category"], 256)
+        elif value.keys() != {"key", "missing"} or value["missing"] is not True:
+            raise ValueError("Invalid ZeroClaw memory result.")
+        return {"role": "tool", "tool_call_id": call["id"], "content": text}
     text = _text(result["content"])
     if len(text) > 256:
         raise ValueError("Invalid ZeroClaw statistics result.")
@@ -87,7 +123,7 @@ def _tool_result(content, call):
 
 def validate_snapshot(state):
     if (not isinstance(state, dict) or state.keys() != {"format", "version", "history", "history_has_trim_breadcrumb"}
-            or state["format"] != FORMAT or type(state["version"]) is not int or state["version"] != 2
+            or state["format"] not in (FORMAT, MEMORY_FORMAT) or type(state["version"]) is not int or state["version"] != 2
             or state["history_has_trim_breadcrumb"] is not False
             or not isinstance(state["history"], list) or not 2 <= len(state["history"]) <= MAX_HISTORY):
         raise ValueError("Invalid ZeroClaw native session snapshot.")
@@ -98,7 +134,10 @@ def validate_snapshot(state):
     for row in state["history"]:
         if not isinstance(row, dict) or row.keys() != {"role", "content"} or row["role"] != need:
             raise ValueError("Invalid ZeroClaw native message order.")
-        content = _text(row["content"])
+        allow_memory = state["format"] == MEMORY_FORMAT
+        opaque = allow_memory and (need == "assistant" or
+                                   need == "tool" and call["function"]["name"] == MEMORY_TOOL_NAME)
+        content = _memory_text(row["content"], MAX_STATE_BYTES) if opaque else _text(row["content"])
         if need == "user":
             if not content.strip():
                 raise ValueError("Empty ZeroClaw input.")
@@ -106,7 +145,7 @@ def validate_snapshot(state):
         elif need == "tool":
             frame, need = _tool_result(content, call), "assistant"
         else:
-            frame = _assistant(content)
+            frame = _assistant(content, allow_memory)
             if frame.get("tool_calls"):
                 if call is not None:
                     raise ValueError("Only one ZeroClaw tool call per turn is supported.")
@@ -125,13 +164,14 @@ def validate_snapshot(state):
     return messages
 
 
-def _provider_frame(row):
+def _provider_frame(row, allow_memory):
     if not isinstance(row, dict):
         raise ValueError("Invalid ZeroClaw provider frame.")
     role, content = row.get("role"), row.get("content")
     if (role == "tool" and row.keys() - {"name"} == {"role", "content", "tool_call_id"}
-            and row.get("name", TOOL_NAME) == TOOL_NAME):
-        return {"role": role, "content": _text(content), "tool_call_id": row["tool_call_id"]}
+            and (row.get("name", TOOL_NAME) == TOOL_NAME or allow_memory and row.get("name") == MEMORY_TOOL_NAME)):
+        return {"role": role, "content": _memory_text(content, MAX_STATE_BYTES) if allow_memory else _text(content),
+                "tool_call_id": row["tool_call_id"]}
     if (role == "assistant" and row.keys() - {"content"} == {"role", "tool_calls"}
             and isinstance(row["tool_calls"], list) and len(row["tool_calls"]) == 1):
         call = row["tool_calls"][0]
@@ -139,19 +179,24 @@ def _provider_frame(row):
                 or not isinstance(call["function"], dict) or call["function"].keys() != {"name", "arguments"}):
             raise ValueError("Invalid ZeroClaw provider call.")
         text = _text(content) or None if content is not None else None
-        return {"role": role, "content": text, "tool_calls": [_tool_call({"id": call["id"], **call["function"]})]}
+        return {"role": role, "content": text,
+                "tool_calls": [_tool_call({"id": call["id"], **call["function"]}, allow_memory)]}
     if role in {"user", "assistant"} and row.keys() == {"role", "content"}:
         return {"role": role, "content": _text(content)}
     raise ValueError("Invalid ZeroClaw provider frame.")
 
 
-def provider_context(messages, prior, message):
+def provider_context(messages, prior, message, *, allow_memory=False):
     if (not isinstance(messages, list) or not messages or not isinstance(messages[0], dict)
             or messages[0].get("role") != "system"):
         raise ValueError("ZeroClaw did not reconstruct its system frame.")
     restored = validate_snapshot(prior) if prior is not None else []
     expected = [*restored, {"role": "user", "content": message}]
-    outbound = [_provider_frame(row) for row in messages[1:]]
+    historical_memory = prior is not None and prior["format"] == MEMORY_FORMAT
+    outbound = [
+        _provider_frame(row, historical_memory if index < len(restored) else allow_memory)
+        for index, row in enumerate(messages[1:])
+    ]
     if outbound[:len(expected)] != expected:
         raise ValueError("ZeroClaw did not restore its native checkpoint frames.")
     return outbound[len(expected):], outbound

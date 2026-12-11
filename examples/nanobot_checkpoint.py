@@ -119,7 +119,7 @@ def checkpoint_attachment(runtime, state):
             raise CheckpointError(413, "limit", "The native ZeroClaw checkpoint exceeds its size limit.") from None
         except (TypeError, ValueError, RecursionError):
             raise CheckpointError(502, "invalid", "Invalid native ZeroClaw checkpoint data.") from None
-        format_name = zeroclaw_snapshot.FORMAT
+        format_name = state["format"]
     else:
         raise CheckpointError(409, "unsupported", "This runtime has no native session checkpoint support.")
     return {"runtime": runtime, "format": format_name, "state": state}
@@ -237,14 +237,15 @@ class SessionCheckpointTransport:
             raise CheckpointError(409, "unsupported", f"Native checkpoints require {self.runtime} for this turn.")
         return display["eventId"]
 
-    def _read_state(self, turn, event_id, deadline):
-        query = urlencode({"runtime": self.runtime, "format": self.format, "throughTurn": turn, "eventId": event_id})
+    def _read_state(self, turn, event_id, deadline, *, format_name=None):
+        requested_format = self.format if format_name is None else format_name
+        query = urlencode({"runtime": self.runtime, "format": requested_format, "throughTurn": turn, "eventId": event_id})
         status, record = self._request(f"{self._session_url}/checkpoint?{query}", read_checkpoint=True,
                                        response_limit=self.state_bytes + 4096, deadline=deadline)
         if (status != 200 or not isinstance(record, dict)
                 or record.keys() != {"runtime", "format", "turnNumber", "eventId", "state"}):
             raise CheckpointError(502, "invalid", "Actionbase returned an invalid native checkpoint record.")
-        if (record["runtime"] != self.runtime or record["format"] != self.format
+        if (record["runtime"] != self.runtime or record["format"] != requested_format
                 or type(record["turnNumber"]) is not int or record["turnNumber"] != turn
                 or record["eventId"] != event_id):
             raise CheckpointError(409, "stale", "The native checkpoint does not match the committed turn.")

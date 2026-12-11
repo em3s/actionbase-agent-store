@@ -94,7 +94,7 @@ class _PostgresCheckpointReads:
             raise CheckpointError(413, "limit", "The conversation window exceeds the restore limit.")
         return response.get("turns")
 
-    def _read_state(self, turn, event_id, deadline):
+    def _read_state(self, turn, event_id, deadline, *, format_name=None):
         if type(turn) is not int or not 1 <= turn <= self.max_turns or not _event_id(event_id):
             raise CheckpointError(409, "stale", "The native checkpoint does not match the stored turn.")
         try:
@@ -114,10 +114,11 @@ class _PostgresCheckpointReads:
         _time_remaining(deadline)
         if record is None:
             raise CheckpointError(409, "stale", "The native checkpoint does not match the stored turn.")
-        payload, runtime, format_name, state, digest = record
+        payload, runtime, stored_format, state, digest = record
         if _stored_payload(payload).get("runtime") != self.runtime:
             raise CheckpointError(409, "stale", "The native checkpoint does not match the stored turn.")
-        return _checkpoint_state(runtime, format_name, state, digest, self.runtime, self.format, self.state_bytes)
+        return _checkpoint_state(runtime, stored_format, state, digest, self.runtime,
+                                 self.format if format_name is None else format_name, self.state_bytes)
 
 
 def _stored_payload(payload):

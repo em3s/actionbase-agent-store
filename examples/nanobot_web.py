@@ -428,7 +428,7 @@ def explorer_parameters(query):
 
 class Conversation:
     def __init__(self, repository: MemberRepository, external_runtimes=None, provider=None, *,
-                 inflight_checkpoint=None, recovery_mode=None):
+                 inflight_checkpoint=None, recovery_mode=None, service_keyed_memory=False):
         self.repository = repository
         self.member_id = repository.member_id
         self.backend = repository.backend
@@ -442,6 +442,12 @@ class Conversation:
         self.provider = provider
         self.checkpoints = getattr(repository, "checkpoints", None)
         self.checkpoint_runtime = self.checkpoints.runtime if self.checkpoints is not None else None
+        self.service_keyed_memory = service_keyed_memory
+        if service_keyed_memory:
+            if (not isinstance(self.checkpoints, ZeroClawCheckpointTransport)
+                    or not callable(getattr(repository, "recall_memory", None))):
+                raise ValueError("Keyed memory requires fixed ZeroClaw and scoped memory reads.")
+            self.checkpoints.keyed_memory = True
         self.admission = getattr(repository, "admission", None)
         self.mixed_checkpoints = getattr(repository, "mixed_checkpoints", None)
         if self.mixed_checkpoints is not None and (self.admission is None or self.checkpoints is not None):
@@ -839,8 +845,11 @@ class Conversation:
                     adapter = self.completed_adapters[runtime]
                     access = (WorkspaceAccess(self.read_workspace, write_workspace)
                               if StorageProfile.WORKSPACE in adapter.requirements else None)
-                    result = adapter.run(RuntimeTurn(message, history, native_state, provider,
-                                                     runtime_trace, workspace, workspace_access=access, progress=progress))
+                    result = adapter.run(RuntimeTurn(
+                        message, history, native_state, provider, runtime_trace, workspace,
+                        workspace_access=access, progress=progress,
+                        recall_memory=self.repository.recall_memory if self.service_keyed_memory else None,
+                    ))
                     event_id, payload = result.event_id, result.payload
                     workspace_receipt, completed_turn = result.workspace_receipt, result.checkpoint
                 elif runtime in WORKSPACE_RUNTIME_ADAPTERS and provider is not None:
@@ -1384,6 +1393,8 @@ def main():
                         help="Serve only member-scoped Agent execution using bearer credentials from a private JSON file.")
     parser.add_argument("--service-agent", action="append", default=[], metavar="OWNER/AGENT=MEMBER_ID:RUNTIME",
                         help="Bind one explicitly provisioned member and runtime to an owner and agent service route.")
+    parser.add_argument("--service-keyed-memory", action="store_true",
+                        help="Allow one exact keyed memory read in fixed ZeroClaw owner and agent service turns.")
     parser.add_argument("--service-live-progress", action="store_true",
                         help="Allow opt-in SSE text previews for the fixed ZeroClaw service.")
     parser.add_argument("--service-provider", choices=("demo", "live"),
@@ -1423,6 +1434,8 @@ def main():
                 or args.native_runtime is not None or args.tenant_native_runtime):
             parser.error("--service-agent requires --service-auth-file and exclusive member and native runtime bindings")
         tenant_ids, bindings = configure_service_agents(parser, args.service_agent)
+    if args.service_keyed_memory and (not args.service_agent or set(bindings.values()) != {"zeroclaw"}):
+        parser.error("--service-keyed-memory requires fixed ZeroClaw --service-agent bindings")
     native_requested = bool(args.native_runtime or bindings)
     if args.service_provider is not None and args.service_auth_file is None:
         parser.error("--service-provider requires --service-auth-file")
@@ -1514,7 +1527,8 @@ def main():
                 format_name = WRITE_FORMAT if args.recovery_mode == "write" else READ_FORMAT
                 inflight = NanobotInflightTransport(args.base_url, member, os.environ[TOKEN_ENV],
                                                     os.environ[ADMISSION_TOKEN_ENV], format_name=format_name)
-        return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight, recovery_mode=args.recovery_mode)
+        return Conversation(repository, runtimes, provider, inflight_checkpoint=inflight,
+                            recovery_mode=args.recovery_mode, service_keyed_memory=args.service_keyed_memory)
 
     conversation = None
     try:

@@ -317,6 +317,16 @@ class PostgresRepository:
         return {"revision": revision + 1, "files": dict(files)}
 
     def recall_memory(self, query):
+        if isinstance(query, dict) and "key" in query:
+            runtime = memory_scope(query, {"runtime", "key"})
+            key = memory_key(query["key"])
+            with self.connection() as connection:
+                row = connection.execute(
+                    f"SELECT {MEMORY_COLUMNS} FROM agent_demo.memories "
+                    "WHERE member_id = %s AND runtime = %s AND key = %s",
+                    (self.member_id, runtime, key),
+                ).fetchone()
+            return {"memories": [memory_entry(row)] if row is not None else []}
         runtime = memory_scope(query, {"runtime", "query", "limit", "since", "until"})
         try:
             requested = query.get("limit", 5)

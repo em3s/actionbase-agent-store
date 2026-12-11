@@ -11,11 +11,13 @@ import re
 import stat
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from nanobot_checkpoint import MAX_CHAIN_SECONDS, _event_id, checkpoint_attachment
 from repository import RepositoryError
 from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace
+import service_memory
 from tenant_auth import MAX_FILE_BYTES, PASSWORD, unique_fields
 from turn_admission import AdmissionError, request_fingerprint
 from zeroclaw_snapshot import TOOL_NAME, _CALL_ID
@@ -34,7 +36,7 @@ MAX_PROGRESS_STREAMS = 8
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 ACTIONS = r"execute|stop|turns/(?P<request_id>[0-9a-f]{32})"
 ROUTE = re.compile(rf"{PREFIX}(?P<scope>{SLUG})/(?P<action>{ACTIONS})")
-OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace)")
+OWNER_ROUTE = re.compile(rf"{OWNER_PREFIX}(?P<owner>{SLUG})/agents/(?P<agent>{SLUG})/(?P<action>{ACTIONS}|workspace|memories)")
 BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43,128})")
 DUMMY_DIGEST = bytes(sha256().digest_size)
 
@@ -116,7 +118,11 @@ def _projection(conversation, request_id, turn, *, expected_message=None, expect
             return 409, {"status": "rejected", **_coordinates(request_id, turn)}
         # An accepted projection may be available in the hot cache before the
         # private checkpoint is durable. Read the exact sidecar before confirming.
-        state = conversation.checkpoints._read_state(turn, event_id, monotonic() + MAX_CHAIN_SECONDS)
+        checkpoints = conversation.checkpoints
+        read_state = getattr(checkpoints, "read_accepted_state", None)
+        if read_state is None:
+            read_state = checkpoints._read_state
+        state = read_state(turn, event_id, monotonic() + MAX_CHAIN_SECONDS)
         checkpoint_attachment(runtime, state)
     except (OSError, HTTPException, RuntimeError, ValueError, TypeError, KeyError, RepositoryError):
         return _unknown(request_id, turn)
@@ -377,6 +383,57 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
                 return self.respond(503, {"status": "unknown"})
             return self.respond(200, {"revision": saved_revision, "files": saved_files})
 
+        def memories(self, conversation, query):
+            if self.command not in ("GET", "POST", "DELETE"):
+                return self.respond(405, {"status": "not_sent"})
+            if len(self.headers.get_all("Content-Type", [])) > 1:
+                return self.respond(400, {"status": "not_sent"})
+            try:
+                if self.command == "GET":
+                    if (self.headers.get_all("Transfer-Encoding")
+                            or self.headers.get_all("Content-Length", []) not in ([], ["0"])):
+                        raise ValueError
+                    parameters = service_memory.recall_parameters(query)
+                else:
+                    if query:
+                        raise ValueError
+                    fields = service_memory.write_fields(
+                        self.command, self.read_json(service_memory.MAX_MEMORY_REQUEST),
+                    )
+            except OverflowError:
+                return self.respond(413, {"status": "not_sent"})
+            except (OSError, ValueError, RecursionError):
+                return self.respond(400, {"status": "not_sent"})
+
+            repository = conversation.repository
+            scope = {"runtime": conversation.checkpoint_runtime}
+            try:
+                if self.command == "GET":
+                    value = service_memory.recall_response(repository.recall_memory(scope | parameters), parameters)
+                elif self.command == "POST":
+                    value = service_memory.entry(repository.store_memory(fields, scope))
+                    if any(value[key] != field for key, field in fields.items()):
+                        raise ValueError
+                else:
+                    value = repository.forget_memory(scope | fields)
+                    if not isinstance(value, dict) or value.keys() != {"removed"} or type(value["removed"]) is not bool:
+                        raise ValueError
+            except HTTPError as error:
+                error.close()
+                return self.memory_error(error.code)
+            except RepositoryError as error:
+                return self.memory_error(error.status if not error.delivery_uncertain else 503)
+            except (OSError, HTTPException, RuntimeError, ValueError, TypeError, KeyError):
+                return self.respond(503, {"status": "unknown"})
+            return self.respond(200, value)
+
+        def memory_error(self, status):
+            if status == 409:
+                return self.respond(409, {"status": "conflict"})
+            if status in (400, 413):
+                return self.respond(status, {"status": "not_sent"})
+            return self.respond(503, {"status": "unknown"})
+
         def dispatch(self):
             try:
                 url = urlsplit(self.path)
@@ -396,6 +453,8 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
             conversation = scopes[scope]
             if action == "workspace":
                 return self.workspace(conversation.repository, url.query)
+            if action == "memories":
+                return self.memories(conversation, url.query)
             if self.command == "GET" and request_id is not None:
                 match = re.fullmatch(r"turn=([1-9][0-9]{0,18})", url.query)
                 if match is None or int(match[1]) > MAX_CURSOR:
@@ -446,5 +505,6 @@ def create_service_handler(scopes, access, provider, *, live_progress=False, age
 
         if agent_scopes:
             do_PUT = dispatch
+            do_DELETE = dispatch
 
     return Handler

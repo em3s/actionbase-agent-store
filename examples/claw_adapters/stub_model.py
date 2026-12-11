@@ -11,7 +11,8 @@ from uuid import uuid4
 
 from hermes_snapshot import TOOL_NAME as HERMES_STATS_TOOL, provider_context as hermes_provider_context
 from openclaw_snapshot import TOOL_NAME as OPENCLAW_TOOL_NAME, TOOLS as OPENCLAW_TOOLS
-from zeroclaw_snapshot import TOOL_NAME as ZEROCLAW_STATS_TOOL, provider_context as zeroclaw_provider_context
+from zeroclaw_snapshot import MEMORY_TOOL_NAME as ZEROCLAW_MEMORY_TOOL, TOOL_NAME as ZEROCLAW_STATS_TOOL
+from zeroclaw_snapshot import provider_context as zeroclaw_provider_context, unique_fields as zero_unique_fields
 
 from .demo_tool import DESCRIPTION, PARAMETERS, TOOL_NAMES, conversation_stats
 from .provider import ModelError, trace_event
@@ -288,6 +289,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     supplemental_calls = set()
     supplemental_names = {alias: name for name, alias in tool_bridge.native_names.items()} if tool_bridge else {}
     supplemental_specs = {item["name"]: item for item in tool_bridge.specs} if tool_bridge else {}
+    zero_memory_enabled = native_zeroclaw and ZEROCLAW_MEMORY_TOOL in supplemental_names
     repeat_error = ("The demo permits one read-only tool call per turn."
                     if native_memory_context is None and tool_bridge is None
                     else "The demo permits one tool call per turn.")
@@ -332,7 +334,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         elif native_hermes:
             allowed_names = {HERMES_STATS_TOOL}
         elif native_zeroclaw:
-            allowed_names = {ZEROCLAW_STATS_TOOL}
+            allowed_names = {ZEROCLAW_STATS_TOOL, ZEROCLAW_MEMORY_TOOL} if zero_memory_enabled else {ZEROCLAW_STATS_TOOL}
         if native_memory_context is not None:
             allowed_names |= {"memory"}
         memory_schema = None
@@ -402,8 +404,10 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     or function["name"] not in [item["function"]["name"] for item in tools]
                     or call["type"] != "function"):
                 raise ValueError
-            arguments = json.loads(function["arguments"])
             name = function["name"]
+            arguments = json.loads(function["arguments"], object_pairs_hook=zero_unique_fields if (
+                zero_memory_enabled and name == ZEROCLAW_MEMORY_TOOL
+            ) else None)
             if name in supplemental_specs:
                 if not isinstance(arguments, dict) or len(function["arguments"]) > 512 * 1024:
                     raise ValueError
@@ -424,9 +428,12 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
             # OpenClaw strips punctuation from returned tool IDs. Keep the
             # existing normalization for non-native demo adapters.
             identity = "call" + sha256(identity.encode()).hexdigest()[:24]
+        argument_text = json.dumps(arguments)
+        if zero_memory_enabled and name == ZEROCLAW_MEMORY_TOOL:
+            argument_text = json.dumps(arguments, ensure_ascii=False).replace("[", "\\u005b")
         known = {
             "id": identity, "type": "function",
-            "function": {"name": function["name"], "arguments": json.dumps(arguments)},
+            "function": {"name": function["name"], "arguments": argument_text},
         }
         with proof_lock:
             if calls:
@@ -564,7 +571,9 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                 elif native_hermes:
                     current, hermes_outbound = hermes_provider_context(messages, native_snapshot, message)
                 elif native_zeroclaw:
-                    current, zeroclaw_outbound = zeroclaw_provider_context(messages, native_snapshot, message)
+                    current, zeroclaw_outbound = zeroclaw_provider_context(
+                        messages, native_snapshot, message, allow_memory=zero_memory_enabled,
+                    )
                 elif not native_picoclaw:
                     _verify_messages(messages, history, message)
                     current = messages
