@@ -406,13 +406,13 @@ form.addEventListener("submit", async (event) => {
     accepted = true;
     throughTurn = result.throughTurn;
     setDelivery("accepted", "Sent · Waiting for history");
-    if (Number.isSafeInteger(result.workspaceRevision)) refreshWorkspaceAfterTurn();
+    if (Number.isSafeInteger(result.workspaceRevision)) refreshWorkspace();
     await refresh();
     if (!pendingTurn && Number.isSafeInteger(result.workspaceRevision)) {
       setStatus(`Workspace saved to Actionbase · Revision ${result.workspaceRevision}`);
     }
   } catch (error) {
-    refreshWorkspaceAfterTurn();
+    refreshWorkspace();
     if (!accepted) {
       setDelivery("failed", "Send failed");
       message.value = pendingTurn.draft;
