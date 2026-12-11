@@ -12,6 +12,8 @@ Actionbase releases. Actionbase v3 API parity is in progress.
 
 The local demo scopes data by member ID and assumes one writer per member.
 Hosted use requires tenant authentication and write coordination.
+The [runtime capability matrix](examples/runtime-capabilities.md) records
+which recovery and memory behaviors are verified.
 
 Actionbase stores workspace profiles in `agent_store.workspace` and durable
 turns in `agent_store.conversation_turns`. Both tables can be inspected

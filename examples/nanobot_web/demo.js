@@ -38,6 +38,7 @@ const agentView = document.querySelector("#agent-view");
 const agentActivity = document.querySelector("#agent-activity");
 const agentEmpty = document.querySelector("#agent-empty");
 const workspaceView = document.querySelector("#workspace-view");
+const capabilitiesView = document.querySelector("#capabilities-view");
 const workspaceEditors = [...workspaceView.querySelectorAll("[data-workspace-file]")];
 const workspaceSource = document.querySelector("#workspace-source");
 const workspaceStatus = document.querySelector("#workspace-status");
@@ -788,15 +789,18 @@ function selectTraceTab(tab) {
   }
   const agent = traceMode === "agent";
   const workspace = traceMode === "workspace";
-  traceView.hidden = agent || workspace;
-  traceDetailsSection.hidden = agent || workspace;
+  const capabilities = traceMode === "capabilities";
+  traceView.hidden = agent || workspace || capabilities;
+  traceDetailsSection.hidden = traceView.hidden;
   agentView.hidden = !agent;
   workspaceView.hidden = !workspace;
+  capabilitiesView.hidden = !capabilities;
   if (workspace) {
     refreshWorkspace();
     return;
   }
   cancelWorkspacePoll();
+  if (capabilities) return;
   if (agent) {
     renderAgentActivity();
     return;

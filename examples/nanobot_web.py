@@ -39,6 +39,7 @@ from demo_tools import ConversationStats, ToolTrace, WINDOW_SIZE, workspace_tool
 from nanobot_session import memory_sessions
 from runtime_workspace import MAX_WORKSPACE_REQUEST, decode_workspace, runtime_workspace
 from workspace_file_tools import WorkspaceFileTools, WorkspaceWriteError
+from claw_adapters import hermes
 from claw_adapters.demo_tool import conversation_stats
 from claw_adapters.provider import LiveProvider, ModelError
 
@@ -336,6 +337,8 @@ class Conversation:
         }] if providers else []
         if name == "nanobot" and live_enabled:
             tools += FILE_TOOL_INVENTORY
+        if name == "hermes" and live_enabled:
+            tools.append({**hermes.MEMORY_TOOL_SPEC, "providers": ["live"]})
         return {
             "id": name, "label": label, "enabled": enabled, "liveEnabled": live_enabled,
             "models": {
@@ -395,6 +398,12 @@ class Conversation:
                             message, history, provider, runtime_trace, workspace,
                             self.read_workspace, self.replace_workspace,
                         ))
+                    elif runtime == "hermes" and provider is not None:
+                        _, executable = self.external_runtimes[runtime]
+                        event_id, payload, workspace_receipt = hermes.run_workspace_turn(
+                            message, history, executable, provider=provider, trace=runtime_trace, workspace=workspace,
+                            read_workspace=self.read_workspace, replace_workspace=self.replace_workspace,
+                        )
                     else:
                         run_turn, executable = self.external_runtimes[runtime]
                         event_id, payload = run_turn(message, history, executable,

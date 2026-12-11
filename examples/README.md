@@ -7,6 +7,9 @@ through the same API. Choose **Local stub** for a deterministic demo.
 
 ## Runtime setup
 
+See the [runtime capability matrix](runtime-capabilities.md) for verified
+recovery, memory integration, and filesystem isolation by runtime.
+
 | Runtime | Tested version | What to pass to `--runtime` |
 | --- | --- | --- |
 | [nanobot](https://github.com/HKUDS/nanobot/releases/tag/v0.5.0) | 0.5.0 | Built in. |

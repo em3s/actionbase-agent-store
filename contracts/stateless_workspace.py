@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,19 @@ def stats_prompt(runtime):
 
 def stats_reply(runtime):
     return f"The read-only tool completed via {RUNTIME_LABELS[runtime]}."
+
+
+def hermes_profile(messages):
+    separator = "═" * 46
+    headings = {"MEMORY (your personal notes)": "MEMORY.md", "USER PROFILE (who the user is)": "USER.md"}
+    pattern = rf"(?:^|\n\n){separator}\n([^\n]+) \[\d+%[^\n]*\]\n{separator}\n"
+    for row in messages:
+        text = row.get("content")
+        if row["role"] != "system" or not isinstance(text, str) or not text.startswith(separator):
+            continue
+        parts = re.split(pattern, text)
+        return {headings[heading]: content for heading, content in zip(parts[1::2], parts[2::2], strict=True)}
+    return None
 
 
 def workspace_files(nonce):
@@ -179,6 +193,11 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         profiles = [json.loads(row["content"].partition("\n")[2]) for row in messages
                     if row["role"] == "system" and isinstance(row["content"], str)
                     and row["content"].startswith("Workspace documents restored from Actionbase. ")]
+        native = hermes_profile(messages)
+        if native is not None:
+            expected_native = {name: text for name, text in own.items() if name in {"MEMORY.md", "USER.md"} and text}
+            expect(native, expected_native, "Hermes sees exact documents via native memory blocks")
+            own = {name: text for name, text in own.items() if name not in {"MEMORY.md", "USER.md"}}
         expect(profiles, [own] if own else [], "runtime sees the exact current member documents")
         content = "\n".join(row["content"] for row in messages if isinstance(row.get("content"), str))
         for marker in (*foreign.values(), *self.host_files.values()):
@@ -204,6 +223,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         names = [tool["function"]["name"] for tool in request.get("tools") or []]
         stats_name = "conversation_stats" if runtime == "nanoclaw" else NATIVE_STATS[runtime]
         offered = {stats_name} | (NANOBOT_FILE_TOOLS if runtime == "nanobot" else set())
+        if runtime == "hermes":
+            offered.add("memory")
         if must_advertise:
             expect(set(names), offered, "runtime advertises its exact supported capabilities")
         expect(len(set(names)), len(names), "model tool names are unique")
@@ -363,6 +384,12 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
         saved_users = {write_alpha: f"{original_user}\n\n# Preferences\nTable format ({nonce})",
                        write_beta: f"# Preferences\nList format ({nonce})"}
         read_targets = {read_alpha: write_alpha, read_beta: write_beta}
+        hermes_writes = {"Keep a private work note about my reports.": ("alpha", f"alpha-hermes-note-{nonce}"),
+                         "Keep a private work note about my lists.": ("beta", f"beta-hermes-note-{nonce}")}
+        hermes_reads = {"Recall your saved note about reports.": "alpha",
+                        "Recall your saved note about lists.": "beta"}
+        hermes_entries = dict(hermes_writes.values())
+        pre_hermes = {}
 
         def fixture_tool(name, arguments, identity):
             return {"index": 0, "finish_reason": "tool_calls", "message": {
@@ -372,14 +399,14 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                 }],
             }}
 
-        def graph_user(client):
+        def graph_workspace(client):
             query = urlencode({"source": client.member, "target": "workspace"})
             path = "/graph/v3/databases/agent_store/tables/workspace/edges/get?" + query
             rows = actionbase_json(self.base_url, path)["edges"]
             expect(len(rows), 1, "the member workspace has one managed v3 edge row")
             row = rows[0]
             expect((row["source"], row["target"]), (client.member, "workspace"), "managed v3 workspace row identity")
-            return {"revision": row["version"], "user": row["properties"]["user"]}
+            return {"revision": row["version"], **row["properties"]}
 
         def respond(request):
             nonlocal calls
@@ -387,7 +414,29 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             user = next(row["content"] for row in reversed(messages) if row["role"] == "user")
             if user in {initial_prompt, peer_prompt}:
                 initial_overlap.wait()
-            if native_memory and (user in saved_users or user in read_targets or user == blocked_write):
+            if native_memory and user in hermes_writes:
+                tenant, entry = hermes_writes[user]
+                result = next((row for row in reversed(messages) if row["role"] == "tool"), None)
+                if result is None:
+                    self.check_tool_capability(request, "hermes", must_advertise=True)
+                    return fixture_tool("memory", {"target": "memory", "operations": [{"action": "add", "content": entry}]},
+                                        "parityHermesMemory")
+                stock = json.loads(result["content"])
+                expect((stock["success"], stock["done"], stock["target"], stock["entry_count"]),
+                       (True, True, "memory", 2), "Hermes returns a terminal native memory receipt")
+                expect(entry in json.dumps(stock), False, "native confirmation does not echo the workspace entry")
+                reply = "I saved my work note."
+            elif native_memory and user in hermes_reads:
+                tenant = hermes_reads[user]
+                entry = hermes_entries[tenant]
+                foreign = hermes_entries["beta" if tenant == "alpha" else "alpha"]
+                if entry not in (hermes_profile(messages) or {}).get("MEMORY.md", ""):
+                    return None
+                expect(any(entry in (row.get("content") or "") for row in messages if row["role"] != "system"),
+                       False, "Hermes recall does not obtain its marker from transcript messages")
+                expect(foreign in json.dumps(request, ensure_ascii=False), False, "Hermes never sees the other member's note")
+                reply = "I recalled my work note from native memory."
+            elif native_memory and (user in saved_users or user in read_targets or user == blocked_write):
                 results = [row for row in messages if row["role"] == "tool"]
                 steps = {
                     write_alpha: (("read_file", {"path": "USER.md"}),
@@ -416,7 +465,8 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                     reply = "I saved the protected workspace document."
                 else:
                     client = primary if user == write_alpha else peer
-                    expect(graph_user(client), {"revision": 3, "user": saved_users[user]},
+                    row = graph_workspace(client)
+                    expect((row["revision"], row["user"]), (3, saved_users[user]),
                            "the native write is durably visible through v3 before model success")
                     reply = "I saved the formatting preference."
             elif user == retry_prompt:
@@ -598,7 +648,24 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                             browser_expect(alpha.locator(".message-body").last).not_to_contain_text("I saved the protected")
                             workspace(alpha, primary, primary_files, peer_files, revision=revision)
                             workspace(beta, peer, peer_files, primary_files, revision=revision)
-                            for page, client, turns in ((alpha, primary, 3), (beta, peer, 2)):
+                            pre_hermes = {"alpha": primary_files.copy(), "beta": peer_files.copy()}
+                            for (prompt, (tenant, entry)), page, client, files in zip(
+                                hermes_writes.items(), (alpha, beta), (primary, peer), (primary_files, peer_files), strict=True,
+                            ):
+                                receipt = turn(page, client, worker, prompt, runtime="hermes")
+                                expect(receipt["workspaceRevision"], 4, "Hermes returns the committed workspace revision")
+                                browser_expect(page.locator(".message-body").last).to_have_text("I saved my work note.")
+                                browser_expect(page.locator("#status")).to_have_text("Workspace saved to Actionbase · Revision 4")
+                                files["MEMORY.md"] += f"\n§\n{entry}"
+                                outcomes = [event["detail"] for item in client.trace(receipt["throughTurn"])["turns"]
+                                            for event in item["events"]
+                                            if event["action"] == "tool.result" and event["detail"].get("name") == "memory"]
+                                expect([(event["nativeName"], event["status"]) for event in outcomes],
+                                       [("memory", "success")], "Hermes executes successfully through its native memory tool")
+                                expect(graph_workspace(client), {"revision": 4, **{name[:-3].lower(): text for name, text in files.items()}},
+                                       "v3 contains the exact new memory and unchanged other workspace files")
+                            revision = 4
+                            for page, client, turns in ((alpha, primary, 4), (beta, peer, 3)):
                                 page.reload(wait_until="domcontentloaded")
                                 browser_expect(page.locator("#member")).to_have_text(f"Member {client.member}")
                                 browser_expect(page.locator("#status")).to_have_text(f"{turns} turns from Agent Store.")
@@ -629,10 +696,19 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
                         if native_memory:
                             for page, client, prompt in ((alpha, primary, read_alpha), (beta, peer, read_beta)):
                                 expected_user = saved_users[read_targets[prompt]]
-                                expect(graph_user(client), {"revision": 3, "user": expected_user},
+                                row = graph_workspace(client)
+                                expect((row["revision"], row["user"]), (4, expected_user),
                                        "v3 shows the same user file after the cache and processes restart")
                                 turn(page, client, worker, prompt)
                                 browser_expect(page.locator(".message-body").last).to_have_text("I read the saved formatting preference.")
+                            for (prompt, tenant), page, client, files in zip(
+                                hermes_reads.items(), (alpha, beta), (primary, peer), (primary_files, peer_files), strict=True,
+                            ):
+                                receipt = turn(page, client, worker, prompt, runtime="hermes")
+                                expect("workspaceRevision" in receipt, False, "Hermes recall leaves the workspace unchanged")
+                                browser_expect(page.locator(".message-body").last).to_have_text("I recalled my work note from native memory.")
+                                expect(graph_workspace(client), {"revision": 4, **{name[:-3].lower(): text for name, text in files.items()}},
+                                       "Hermes reload reads the same v3 bytes and revision")
                         alpha_next = len(read_browser(alpha, primary)["stored"]) + 1
                         beta_next = len(read_browser(beta, peer)["stored"]) + 1
                         for runtime in RUNTIME_LABELS:
@@ -654,16 +730,20 @@ class StatelessWorkspaceContract(NanobotBrowserContract):
             if user == peer_prompt or peer_marker in wire:
                 own = peer_seed if user == peer_prompt else peer_files
                 if native_memory and user == write_beta:
-                    own = {name: text for name, text in own.items() if name != "USER.md"}
+                    own = {name: text for name, text in pre_hermes["beta"].items() if name != "USER.md"}
+                elif native_memory and user in hermes_writes:
+                    own = pre_hermes["beta"]
                 self.check_request(request, own, self.primary_files | {"saved": primary_files["MEMORY.md"],
-                                                                       "native": primary_files["USER.md"]})
+                                                                       "native": primary_files["USER.md"], "hermes": hermes_entries["alpha"]})
                 expect(retry_prompt in wire, False, "peer model receives no primary history")
             else:
                 own = self.primary_files if user in {initial_prompt, retry_prompt} else primary_files
                 if native_memory and user == write_alpha:
-                    own = {**own, "USER.md": self.primary_files["USER.md"]}
+                    own = {**pre_hermes["alpha"], "USER.md": self.primary_files["USER.md"]}
+                elif native_memory and (user in hermes_writes or user == blocked_write):
+                    own = pre_hermes["alpha"]
                 self.check_request(request, own, self.peer_files | {"saved": peer_files["MEMORY.md"],
-                                                                    "native": peer_files["USER.md"]})
+                                                                    "native": peer_files["USER.md"], "hermes": hermes_entries["beta"]})
                 expect(peer_marker in wire, False, "primary model receives no peer history")
         return {"before_restart": before, "after_restart": final, "failure": failed,
                 "tools": {"alpha": tools, "beta": peer_tool}}

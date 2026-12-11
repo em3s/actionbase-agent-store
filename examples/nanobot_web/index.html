@@ -67,6 +67,7 @@
             <button type="button" id="logs-tab" role="tab" aria-selected="false" aria-controls="trace-view" tabindex="-1" data-view="logs">Logs</button>
             <button type="button" id="agent-tab" role="tab" aria-selected="false" aria-controls="agent-view" tabindex="-1" data-view="agent">Agent &amp; tools</button>
             <button type="button" id="workspace-tab" role="tab" aria-selected="false" aria-controls="workspace-view" tabindex="-1" data-view="workspace">Workspace</button>
+            <button type="button" id="capabilities-tab" role="tab" aria-selected="false" aria-controls="capabilities-view" tabindex="-1" data-view="capabilities">Capabilities</button>
           </div>
           <div id="trace-view" role="tabpanel" aria-labelledby="timeline-tab">
             <div class="trace-columns" aria-hidden="true">
@@ -109,6 +110,97 @@
               <p id="workspace-status" role="status">Open the Workspace tab to load files.</p>
               <button id="workspace-save" type="button" disabled>Save</button>
             </div>
+          </section>
+          <section id="capabilities-view" role="tabpanel" aria-labelledby="capabilities-tab" hidden>
+            <p id="capability-legend" class="capability-legend">
+              <span><b class="capability-mark verified">O</b> Verified</span>
+              <span><b class="capability-mark partial">△</b> Partial</span>
+              <span><b class="capability-mark absent">X</b> Absent in demo</span>
+            </p>
+            <div class="capability-table-region" role="region" aria-label="Runtime capability matrix" aria-describedby="capability-legend" tabindex="0">
+              <table>
+                <thead><tr><th scope="col">Runtime</th>
+                  <th scope="col">Recent chat after restart</th>
+                  <th scope="col">Actionbase workspace read</th>
+                  <th scope="col">Native memory save</th>
+                  <th scope="col">Native memory edit</th>
+                  <th scope="col">Native memory remove</th>
+                  <th scope="col">Memory recall after restart</th>
+                  <th scope="col">Native session resume</th>
+                  <th scope="col">In-flight tool checkpoint</th>
+                  <th scope="col">Strict local file policy</th>
+                </tr></thead>
+                <tbody>
+                  <tr><th scope="row">nanobot</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. A native write created USER.md." title="Verified. A native write created USER.md.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. A native patch changed USER.md." title="Verified. A native patch changed USER.md.">O</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. Workspace writes are supported. Native removal is unverified." title="Partial. Workspace writes are supported. Native removal is unverified.">△</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. The native read retrieved USER.md after restart." title="Verified. The native read retrieved USER.md after restart.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. The strict nanobot turn passed the macOS kernel policy checks." title="Verified. The strict nanobot turn passed the macOS kernel policy checks.">O</span></td>
+                  </tr>
+                  <tr><th scope="row">OpenClaw</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native memory recall adapter." title="Absent. The demo has no native memory recall adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                  </tr>
+                  <tr><th scope="row">ZeroClaw</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo disables native persistent memory." title="Absent. The demo disables native persistent memory.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                  </tr>
+                  <tr><th scope="row">PicoClaw</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native memory recall adapter." title="Absent. The demo has no native memory recall adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                  </tr>
+                  <tr><th scope="row">Hermes Agent</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. A dedicated Redis and SlateDB contract verified native memory add." title="Verified. A dedicated Redis and SlateDB contract verified native memory add.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. A dedicated Redis and SlateDB contract verified native memory patching." title="Verified. A dedicated Redis and SlateDB contract verified native memory patching.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. A dedicated Redis and SlateDB contract verified native memory removal." title="Verified. A dedicated Redis and SlateDB contract verified native memory removal.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Browser parity verified cold memory recall in standalone and shared processes." title="Verified. Browser parity verified cold memory recall in standalone and shared processes.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. The macOS launcher policy is verified. Runtime coverage is pending." title="Partial. The macOS launcher policy is verified. Runtime coverage is pending.">△</span></td>
+                  </tr>
+                  <tr><th scope="row">NanoClaw</th>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Recent completed turns after restart and in a shared process." title="Verified. Recent completed turns after restart and in a shared process.">O</span></td>
+                    <td><span class="capability-mark verified" role="img" aria-label="Verified. Five saved workspace documents from Actionbase." title="Verified. Five saved workspace documents from Actionbase.">O</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native Actionbase memory write adapter." title="Absent. The demo has no native Actionbase memory write adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no native memory recall adapter." title="Absent. The demo has no native memory recall adapter.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo recreates runtime state from completed transcript." title="Absent. The demo recreates runtime state from completed transcript.">X</span></td>
+                    <td><span class="capability-mark absent" role="img" aria-label="Absent. The demo has no in-flight tool recovery adapter." title="Absent. The demo has no in-flight tool recovery adapter.">X</span></td>
+                    <td><span class="capability-mark partial" role="img" aria-label="Partial. A fresh container uses guest isolation. Equivalent host file policy is unverified." title="Partial. A fresh container uses guest isolation. Equivalent host file policy is unverified.">△</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="capability-note">Filesystem evidence covers strict nanobot execution, the optional macOS launcher, and NanoClaw guest isolation.</p>
           </section>
         </div>
       </aside>

@@ -89,7 +89,8 @@ def _verify_messages(messages, expected_history, message):
 
 
 @contextmanager
-def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False):
+def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None, workspace=None, tools_enabled=False,
+                native_memory_context=None):
     """Yield a loopback OpenAI base URL and require a verified completion call.
 
     Accepts structured chat history, the demo JSON prompt, or a role-labelled
@@ -105,10 +106,15 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
     if workspace is not None:
         conversation = workspace.model_messages(conversation)
     calls = {}
+    confirmed_memory = set()
+    repeat_error = ("The demo permits one read-only tool call per turn." if native_memory_context is None
+                    else "The demo permits one tool call per turn.")
 
     def model_trace(component, operation, detail):
         payload = detail.get("payload")
-        if workspace is not None and isinstance(payload, dict) and "messages" in payload:
+        if native_memory_context is not None and payload is not None:
+            detail = {**detail, "payload": "[Hermes memory turn omitted]"}
+        elif workspace is not None and isinstance(payload, dict) and "messages" in payload:
             payload = {**payload, "messages": [item for item in payload["messages"] if item.get("role") != "system"]}
             detail = {**detail, "payload": payload}
         if trace is not None:
@@ -121,17 +127,24 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         if not isinstance(tools, list) or (tools and not tools_enabled):
             raise _RejectedToolRequest("Unexpected runtime tool registrations.")
         names = []
+        allowed_names = TOOL_NAMES if native_memory_context is None else TOOL_NAMES | {"memory"}
+        memory_schema = None
         for item in tools:
             function = item.get("function") if isinstance(item, dict) else None
             name = function.get("name") if isinstance(function, dict) else None
-            if not isinstance(name, str) or name not in TOOL_NAMES or name in names:
+            if not isinstance(name, str) or name not in allowed_names or name in names:
                 raise _RejectedToolRequest("Unexpected runtime tool registration.")
             names.append(name)
-        if len(names) > 1:
+            if name == "memory":
+                if not isinstance(function.get("description"), str) or not isinstance(function.get("parameters"), dict):
+                    raise _RejectedToolRequest("Invalid Hermes memory schema.")
+                memory_schema = {"type": "function", "function": function}
+        stats_names = [name for name in names if name != "memory"]
+        if len(stats_names) > 1:
             raise _RejectedToolRequest("The demo permits one read-only tool.")
         return [{"type": "function", "function": {
             "name": name, "description": DESCRIPTION, "parameters": PARAMETERS,
-        }} for name in names]
+        }} for name in stats_names] + ([memory_schema] if memory_schema else [])
 
     def accepted_result(body):
         for item in reversed(body["messages"]):
@@ -152,6 +165,12 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     value = json.loads(_text(value))
             except (TypeError, ValueError):
                 value = None
+            if call["function"]["name"] == "memory":
+                if not isinstance(value, dict) or type(value.get("success")) is not bool:
+                    raise _RejectedToolRequest("Invalid Hermes memory result.")
+                with proof_lock:
+                    confirmed_memory.add(identity)
+                return call, value
             if value != expected:
                 raise _RejectedToolRequest("Runtime tool result did not match Agent Store history.")
             return call, expected
@@ -165,7 +184,12 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     or call["type"] != "function"):
                 raise ValueError
             arguments = json.loads(function["arguments"])
-            expected = conversation_stats(turns, arguments)
+            if function["name"] == "memory":
+                if not isinstance(arguments, dict) or len(function["arguments"]) > 64 * 1024:
+                    raise ValueError
+                expected = None
+            else:
+                expected = conversation_stats(turns, arguments)
         except (AttributeError, KeyError, TypeError, ValueError):
             raise _RejectedToolRequest("The model requested an invalid tool call.") from None
         # OpenClaw strips punctuation from returned tool IDs. Use one
@@ -177,7 +201,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
         }
         with proof_lock:
             if calls:
-                raise _RejectedToolRequest("The demo permits one read-only tool call per turn.")
+                raise _RejectedToolRequest(repeat_error)
             calls[identity] = known, expected
         return known
 
@@ -243,9 +267,17 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     raise _RejectedToolRequest("The runtime did not expose the read-only demo tool.")
                 returned = accepted_result(body) if tools_enabled else None
                 outbound = conversation
+                if native_memory_context is not None:
+                    memory = native_memory_context()
+                    if memory:
+                        outbound = [{"role": "system", "content": memory}, *outbound]
                 if returned is not None:
                     call, stats = returned
-                    outbound = [*conversation, {"role": "assistant", "content": None, "tool_calls": [call]},
+                    if call["function"]["name"] == "memory" and trace is not None:
+                        detail = {"name": "memory", "nativeName": "memory", "callId": call["id"]}
+                        trace("Tool", "tool.call", detail)
+                        trace("Tool", "tool.result", {**detail, "status": "success" if stats["success"] else "error"})
+                    outbound = [*outbound, {"role": "assistant", "content": None, "tool_calls": [call]},
                                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(stats)}]
                 tool_call = None
                 answer = reply
@@ -264,7 +296,7 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
                     requested = completion.get("toolCalls", [])
                     if requested:
                         if len(requested) != 1 or returned is not None:
-                            raise _RejectedToolRequest("The demo permits one read-only tool call per turn.")
+                            raise _RejectedToolRequest(repeat_error)
                         tool_call = checked_call(requested[0], tools)
                 else:
                     trace_event(trace, "stub", "Request completion", payload=(
@@ -332,6 +364,9 @@ def openai_stub(message, turns, *, model="demo-model", provider=None, trace=None
             with proof_lock:
                 if rejection:
                     raise RuntimeError(f"Local model rejected the runtime request: {rejection}")
+                if any(call["function"]["name"] == "memory" and identity not in confirmed_memory
+                       for identity, (call, _) in calls.items()):
+                    raise RuntimeError("Hermes did not return the native memory tool result.")
                 if not verified:
                     raise RuntimeError("The runtime did not complete a verified call to the local model")
         finally:
